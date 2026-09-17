@@ -8780,6 +8780,60 @@ fn ci_branch_mode_flags_a_queue_symlinked_on_the_trunk() {
     assert!(!text.contains("no task names"), "{text}");
 }
 
+#[test]
+fn ci_refuses_a_shallow_clone_rather_than_misjudge_it() {
+    let r = Repo::new("cishallow");
+    r.ok(&r.main, &["add", "x", "branch:a/x"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    r.commit_in(&wt, "f", "1\n");
+    r.commit_in(&wt, "g", "2\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["accept", "1"]);
+    let forge = r.root.join("forge.git");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            r.main.to_str().unwrap(),
+            forge.to_str().unwrap(),
+        ],
+    );
+    let check = ["ci", "--branch", "a/x", "--head", "origin/a/x"];
+    let full = ci_clone(&r, &forge, "ci");
+    r.ok(&full, &check);
+
+    // A CI's default checkout: one commit deep, so the branch's tip reads as a root
+    // commit adding every file. Refused naming the fix, never judged.
+    let shallow = r.root.join("ci-shallow");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            "--depth",
+            "1",
+            "--no-single-branch",
+            &format!("file://{}", forge.display()),
+            shallow.to_str().unwrap(),
+        ],
+    );
+    r.git(&shallow, &["checkout", "-q", "--detach", "origin/a/x"]);
+    let err = r.refuses(&shallow, &check);
+    assert!(
+        err.contains("shallow") && err.contains("fetch-depth: 0"),
+        "{err}"
+    );
+    let push = ["ci", "--ref", "refs/heads/a/x", "--head", "origin/a/x"];
+    assert!(r.refuses(&shallow, &push).contains("shallow"));
+
+    // Full history fetched, the same clone passes.
+    r.git(&shallow, &["fetch", "-q", "--unshallow", "origin"]);
+    r.ok(&shallow, &check);
+}
+
 /// A CI job's clone of a forge: detached at the change request, the trunk fetched.
 fn ci_clone(r: &Repo, forge: &Path, name: &str) -> PathBuf {
     let dir = r.root.join(name);

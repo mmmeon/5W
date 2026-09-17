@@ -406,7 +406,10 @@ the same command runs under any CI, in a server hook, and by hand:
 - **A plain range** (neither `--ref` nor `--branch`): every commit in it carries no queue edits,
   whether or not the trunk holds it.
 
-A missing or all-zero `--base` means the merge-base with the trunk. The checkout needs full history.
+A missing or all-zero `--base` means the merge-base with the trunk. The checkout needs full history
+(`fetch-depth: 0` on GitHub Actions, `GIT_DEPTH: "0"` on GitLab, as the examples in `ci/` set): in a
+shallow clone the branch's tip reads as a commit adding every file and merge-bases go missing, so a
+check there refuses, naming the fix, instead of reporting findings a full clone would not.
 `--head`, `--base` and `--trunk` must each name one commit: a negation such as `^HEAD` or a range is
 refused, not read as an empty range that passes having checked nothing, or as a trunk with an empty
 queue that passes an unreviewed branch (`accept --at` and `audit --since` refuse it too). Without

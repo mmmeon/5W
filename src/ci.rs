@@ -101,6 +101,14 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         bail!("--ref is a push, --branch a change request: give one");
     }
     let p = &repo.primary;
+    // A shallow clone cuts history at its boundary: a tip there reads as a root
+    // commit adding every file, and merge-bases go missing. Findings from it would
+    // be false, and a pass untrustworthy.
+    if git::opt(p, &["rev-parse", "--is-shallow-repository"]).as_deref() == Some("true") {
+        bail!(
+            "ci: this clone is shallow and the check reads history — fetch full history (`git fetch --unshallow`; fetch-depth: 0, GIT_DEPTH: 0)"
+        );
+    }
     // A symbolic ref pushed to moves what it points at: judge that ref.
     let refname = match refname {
         Some(r) => {
