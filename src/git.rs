@@ -805,9 +805,19 @@ pub fn config(dir: &Path, key: &str) -> Option<String> {
     opt(dir, &["config", key])
 }
 
+/// Every key matching `pattern`, as `<key> <value>` lines.
+pub fn config_matching(dir: &Path, pattern: &str) -> Option<String> {
+    opt(dir, &["config", "--get-regexp", pattern])
+}
+
 /// Set a config key in this repository.
 pub fn config_set(dir: &Path, key: &str, value: &str) -> Res<()> {
     git(dir, &["config", key, value]).map(|_| ())
+}
+
+/// Drop a whole config section, if it is there.
+pub fn config_remove_section(dir: &Path, section: &str) {
+    let _ = raw(dir, &["config", "--remove-section", section], &[], None);
 }
 
 /// What `origin/HEAD` points at, as a full ref name.
@@ -904,6 +914,11 @@ pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
     ok(dir, &["merge-base", "--is-ancestor", a, b])
 }
 
+/// The best common ancestor of `a` and `b`.
+pub fn merge_base(dir: &Path, a: &str, b: &str) -> Res<String> {
+    git(dir, &["merge-base", a, b])
+}
+
 /// Every best common ancestor of `a` and `b`, one per line.
 pub fn merge_bases(dir: &Path, a: &str, b: &str) -> Option<String> {
     opt(dir, &["merge-base", "--all", a, b])
@@ -940,4 +955,132 @@ pub fn last_touch(dir: &Path, rev: &str, path: &str) -> Option<String> {
         dir,
         &["log", "--first-parent", "--format=%H", rev, "--", path],
     )
+}
+
+/// Git's own judgement of `name` as a branch name, with its reason.
+pub fn check_branch_name(dir: &Path, name: &str) -> Res<String> {
+    git(dir, &["check-ref-format", "--branch", name])
+}
+
+/// Create `branch` at `from`.
+pub fn create_branch(dir: &Path, branch: &str, from: &str) -> Res<()> {
+    git(dir, &["branch", branch, from]).map(|_| ())
+}
+
+/// Check `branch` out in a worktree at `path`.
+pub fn worktree_add(dir: &Path, path: &Path, branch: &str) -> Res<()> {
+    git(dir, &["worktree", "add", &path.to_string_lossy(), branch]).map(|_| ())
+}
+
+/// Remove the worktree at `path`; `force` takes one with changes in it.
+pub fn worktree_remove(dir: &Path, path: &Path, force: bool) -> Res<()> {
+    let p = path.to_string_lossy();
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&p);
+    git(dir, &args).map(|_| ())
+}
+
+/// Delete `branch`, but only while it still points at `tip`.
+pub fn delete_branch_at(dir: &Path, branch: &str, tip: &str) -> Res<()> {
+    git(
+        dir,
+        &["update-ref", "-d", &format!("refs/heads/{branch}"), tip],
+    )
+    .map(|_| ())
+}
+
+/// Every local branch as `<sha> <full ref>`.
+pub fn branch_tips(dir: &Path) -> Option<String> {
+    opt(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/heads",
+        ],
+    )
+}
+
+/// Every local branch, by full ref name.
+pub fn branch_refs(dir: &Path) -> Res<String> {
+    git(dir, &["for-each-ref", "--format=%(refname)", "refs/heads"])
+}
+
+/// `<commit> <parent>...` for every commit on a branch but not on `rev`.
+pub fn tips_outside(dir: &Path, rev: &str) -> Option<String> {
+    opt(dir, &["rev-list", "--parents", "--branches", "--not", rev])
+}
+
+/// Each path changed between `from` and `to` (the worktree when `to` is None),
+/// as `--raw -z` records it: mode, blob and status per path, names unabbreviated.
+pub fn raw_diff(dir: &Path, from: &str, to: Option<&str>) -> Res<String> {
+    let mut args = vec![
+        "diff",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--full-index",
+        "--no-abbrev",
+        from,
+    ];
+    args.extend(to);
+    git(dir, &args)
+}
+
+/// The names of changed files, NUL-separated: staged against HEAD, or working
+/// against the index.
+pub fn changed_names_z(dir: &Path, cached: bool) -> Res<String> {
+    let mut args = vec!["diff"];
+    if cached {
+        args.push("--cached");
+    }
+    args.extend(["--name-only", "-z", "--no-renames"]);
+    git(dir, &args)
+}
+
+/// Untracked files git does not ignore, NUL-separated.
+pub fn untracked(dir: &Path) -> Res<String> {
+    git(dir, &["ls-files", "-o", "--exclude-standard", "-z"])
+}
+
+/// Hash `text` as a blob without writing it.
+pub fn hash_object_stdin(dir: &Path, text: &str) -> Res<Out> {
+    raw(dir, &["hash-object", "--stdin"], &[], Some(text))
+}
+
+/// Hash the file at `path` as a blob without writing it.
+pub fn hash_object(dir: &Path, path: &str) -> Res<Out> {
+    raw(dir, &["hash-object", "--", path], &[], None)
+}
+
+/// Hash each file named on `list`, one path a line.
+pub fn hash_object_paths(dir: &Path, list: &str) -> Res<Out> {
+    raw(dir, &["hash-object", "--stdin-paths"], &[], Some(list))
+}
+
+/// Which of the objects named on `query` this repository has, one answer a line.
+pub fn objects_present(dir: &Path, query: &str) -> Res<Out> {
+    raw(
+        dir,
+        &["cat-file", "--batch-check=%(objectname)"],
+        &[],
+        Some(query),
+    )
+}
+
+/// Take `paths` out of the index, leaving the working files alone.
+pub fn unstage(dir: &Path, paths: &[&str], env: &[(&str, &str)]) -> Res<Out> {
+    let mut args = vec!["rm", "--cached", "-q", "--ignore-unmatch", "--"];
+    args.extend(paths);
+    raw(dir, &args, env, None)
+}
+
+/// Put `paths` back to HEAD, in the index and the working tree both.
+pub fn restore_from_head(dir: &Path, paths: &[&str], env: &[(&str, &str)]) -> Res<Out> {
+    let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
+    args.extend(paths);
+    raw(dir, &args, env, None)
 }

@@ -169,7 +169,7 @@ fn flags(
 fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     let (branch, seen, from) = flags(repo, "new", rest, &["--from", "--install"])?;
     let branch = branch.ok_or("usage: 5w wt new <branch> [--from <parent>] [--install]")?;
-    git::git(&repo.primary, &["check-ref-format", "--branch", &branch])
+    git::check_branch_name(&repo.primary, &branch)
         .map_err(|_| format!("not a valid branch name: {branch}"))?;
     if git::branch_exists(&repo.primary, &branch) {
         bail!("branch {branch} already exists (use: 5w wt add {branch})");
@@ -187,28 +187,19 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     crate::lint::say_note();
     // Branch off the parent's tip and record the lineage git-town reads. Not
     // `git town append`: that moves the current worktree onto the child.
-    git::git(&repo.primary, &["branch", &branch, &parent])?;
-    git::git(
+    git::create_branch(&repo.primary, &branch, &parent)?;
+    git::config_set(
         &repo.primary,
-        &[
-            "config",
-            &format!("git-town-branch.{branch}.parent"),
-            &parent,
-        ],
+        &format!("git-town-branch.{branch}.parent"),
+        &parent,
     )?;
-    git::git(
+    git::config_set(
         &repo.primary,
-        &[
-            "config",
-            &format!("git-town-branch.{branch}.branchtype"),
-            "feature",
-        ],
+        &format!("git-town-branch.{branch}.branchtype"),
+        "feature",
     )?;
     fs::create_dir_all(repo.wt_root()).map_err(|e| e.to_string())?;
-    git::git(
-        &repo.primary,
-        &["worktree", "add", &dir.to_string_lossy(), &branch],
-    )?;
+    git::worktree_add(&repo.primary, &dir, &branch)?;
     link(repo, &dir)?;
     if seen.iter().any(|s| s == "--install") {
         install(repo, &dir)?;
@@ -239,10 +230,7 @@ pub fn add_worktree(repo: &Repo, branch: &str, do_install: bool) -> Res<()> {
     }
     crate::lint::say_note();
     fs::create_dir_all(repo.wt_root()).map_err(|e| e.to_string())?;
-    git::git(
-        &repo.primary,
-        &["worktree", "add", &dir.to_string_lossy(), branch],
-    )?;
+    git::worktree_add(&repo.primary, &dir, branch)?;
     link(repo, &dir)?;
     if do_install {
         install(repo, &dir)?;
@@ -292,14 +280,7 @@ pub fn stack_notes(repo: &Repo) -> Vec<String> {
     use std::collections::{HashMap, HashSet};
     let p = &repo.primary;
     let trunk = &repo.trunk;
-    let Some(refs) = git::opt(
-        p,
-        &[
-            "for-each-ref",
-            "--format=%(objectname) %(refname)",
-            "refs/heads",
-        ],
-    ) else {
+    let Some(refs) = git::branch_tips(p) else {
         return Vec::new();
     };
     let tips: HashMap<&str, &str> = refs
@@ -310,13 +291,9 @@ pub fn stack_notes(repo: &Repo) -> Vec<String> {
     if !tips.contains_key(trunk.as_str()) {
         return Vec::new();
     }
-    let config = git::opt(
+    let config = git::config_matching(
         p,
-        &[
-            "config",
-            "--get-regexp",
-            r"^git-town(-branch\..*\.(parent|branchtype)|\.perennial-branches)$",
-        ],
+        r"^git-town(-branch\..*\.(parent|branchtype)|\.perennial-branches)$",
     )
     .unwrap_or_default();
     let mut parent: HashMap<&str, &str> = HashMap::new();
@@ -335,17 +312,7 @@ pub fn stack_notes(repo: &Repo) -> Vec<String> {
         }
     }
     // Every commit on a branch and not on the trunk, with its parents.
-    let walk = git::opt(
-        p,
-        &[
-            "rev-list",
-            "--parents",
-            "--branches",
-            "--not",
-            &format!("refs/heads/{trunk}"),
-        ],
-    )
-    .unwrap_or_default();
+    let walk = git::tips_outside(p, &format!("refs/heads/{trunk}")).unwrap_or_default();
     let graph: HashMap<&str, Vec<&str>> = walk
         .lines()
         .filter_map(|l| {
@@ -436,12 +403,11 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
     let wts = git::worktrees(p)?;
     let primary = fs::canonicalize(p).unwrap_or(p.clone());
     let cwd = fs::canonicalize(&repo.cwd).unwrap_or(repo.cwd.clone());
-    let branches: Vec<String> =
-        git::git(p, &["for-each-ref", "--format=%(refname)", "refs/heads"])?
-            .lines()
-            .filter_map(|r| r.strip_prefix("refs/heads/"))
-            .map(String::from)
-            .collect();
+    let branches: Vec<String> = git::branch_refs(p)?
+        .lines()
+        .filter_map(|r| r.strip_prefix("refs/heads/"))
+        .map(String::from)
+        .collect();
     let parents: BTreeMap<&str, String> = branches
         .iter()
         .map(|b| {
@@ -470,7 +436,7 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
             continue;
         };
         let range = format!("refs/heads/{parent}..refs/heads/{b}");
-        if git::opt(p, &["rev-list", "--count", &range]).as_deref() != Some("0") {
+        if git::count_opt(p, &range).as_deref() != Some("0") {
             continue;
         }
         if busy.contains(b) {
@@ -565,20 +531,11 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         }
         if let Some(dir) = w {
             unlink(repo, dir)?;
-            git::git(p, &["worktree", "remove", &dir.to_string_lossy()])?;
+            git::worktree_remove(p, dir, false)?;
         }
         // Deleted only if the branch still points where it was checked.
-        git::git(p, &["update-ref", "-d", &format!("refs/heads/{b}"), tip])?;
-        let _ = git::raw(
-            p,
-            &[
-                "config",
-                "--remove-section",
-                &format!("git-town-branch.{b}"),
-            ],
-            &[],
-            None,
-        );
+        git::delete_branch_at(p, b, tip)?;
+        git::config_remove_section(p, &format!("git-town-branch.{b}"));
         println!("removed {b} {}", at(w));
     }
     println!("wt prune: removed {} branch(es)", go.len());
@@ -609,10 +566,7 @@ fn worktree_blocker(repo: &Repo, dir: &Path) -> Option<String> {
 /// Branches a rebase or bisect in any worktree is working on. Their worktree shows
 /// detached meanwhile, so the branch would otherwise look free.
 fn busy_branches(repo: &Repo) -> Res<std::collections::BTreeSet<String>> {
-    let common = PathBuf::from(git::git(
-        &repo.primary,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?);
+    let common = PathBuf::from(git::common_dir(&repo.primary)?);
     let mut dirs = vec![common.clone()];
     if let Ok(rd) = fs::read_dir(common.join("worktrees")) {
         dirs.extend(rd.flatten().map(|e| e.path()));
@@ -821,13 +775,7 @@ pub fn remove(repo: &Repo, branch: &str, force: bool) -> Res<()> {
     if n > 0 {
         println!("wt: unlinked {n} artifact(s)");
     }
-    let d = dir.to_string_lossy();
-    let mut args = vec!["worktree", "remove"];
-    if force {
-        args.push("--force");
-    }
-    args.push(&d);
-    git::git(&repo.primary, &args)?;
+    git::worktree_remove(&repo.primary, &dir, force)?;
     println!("wt: removed {} (branch {branch} kept)", dir.display());
     Ok(())
 }
@@ -860,23 +808,8 @@ fn raw_changes(out: &str) -> Changes {
 fn branch_changes(repo: &Repo, branch: &str) -> Res<Changes> {
     let p = &repo.primary;
     let tip = format!("refs/heads/{branch}");
-    let mb = git::git(
-        p,
-        &["merge-base", &format!("refs/heads/{}", repo.trunk), &tip],
-    )?;
-    let out = git::git(
-        p,
-        &[
-            "diff",
-            "--raw",
-            "-z",
-            "--no-renames",
-            "--full-index",
-            "--no-abbrev",
-            &mb,
-            &tip,
-        ],
-    )?;
+    let mb = git::merge_base(p, &format!("refs/heads/{}", repo.trunk), &tip)?;
+    let out = git::raw_diff(p, &mb, Some(&tip))?;
     Ok(raw_changes(&out))
 }
 
@@ -884,35 +817,21 @@ fn branch_changes(repo: &Repo, branch: &str) -> Res<Changes> {
 /// working file hashed as `git add` would stage it (and nothing written). An error
 /// is any reason the changes cannot be compared or discarded safely.
 fn working_changes(dir: &Path) -> Res<Changes> {
-    let names = |args: &[&str]| -> Res<std::collections::HashSet<String>> {
-        Ok(git::git(dir, args)?
+    let names = |cached: bool| -> Res<std::collections::HashSet<String>> {
+        Ok(git::changed_names_z(dir, cached)?
             .split('\0')
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect())
     };
-    let staged = names(&["diff", "--cached", "--name-only", "-z", "--no-renames"])?;
-    let unstaged = names(&["diff", "--name-only", "-z", "--no-renames"])?;
+    let staged = names(true)?;
+    let unstaged = names(false)?;
     if let Some(p) = staged.intersection(&unstaged).next() {
         bail!("{p} is partly staged");
     }
-    let raw = git::git(
-        dir,
-        &[
-            "diff",
-            "--raw",
-            "-z",
-            "--no-renames",
-            "--full-index",
-            "--no-abbrev",
-            "HEAD",
-        ],
-    )?;
+    let raw = git::raw_diff(dir, "HEAD", None)?;
     let mut v = raw_changes(&raw);
-    for p in git::git(dir, &["ls-files", "-o", "--exclude-standard", "-z"])?
-        .split('\0')
-        .filter(|s| !s.is_empty())
-    {
+    for p in git::untracked(dir)?.split('\0').filter(|s| !s.is_empty()) {
         let old = v.remove(p).and_then(|(o, _)| o);
         v.insert(p.to_string(), (old, Some((String::new(), String::new()))));
     }
@@ -958,12 +877,7 @@ fn working_changes(dir: &Path) -> Res<Changes> {
         let meta = fs::symlink_metadata(&file).map_err(|e| format!("{p}: {e}"))?;
         if meta.file_type().is_symlink() {
             let target = fs::read_link(&file).map_err(|e| format!("{p}: {e}"))?;
-            let o = git::raw(
-                dir,
-                &["hash-object", "--stdin"],
-                &[],
-                Some(&target.to_string_lossy()),
-            )?;
+            let o = git::hash_object_stdin(dir, &target.to_string_lossy())?;
             if !o.ok {
                 bail!("cannot hash {p}");
             }
@@ -978,7 +892,7 @@ fn working_changes(dir: &Path) -> Res<Changes> {
             *n = (mode.into(), String::new());
             if p.starts_with('"') || p.contains('\r') {
                 // --stdin-paths would read these as C-quoted or strip the CR.
-                let o = git::raw(dir, &["hash-object", "--", p], &[], None)?;
+                let o = git::hash_object(dir, p)?;
                 if !o.ok {
                     bail!("cannot hash {p}");
                 }
@@ -992,7 +906,7 @@ fn working_changes(dir: &Path) -> Res<Changes> {
     }
     if !plain.is_empty() {
         let list: String = plain.iter().map(|(p, _)| format!("{p}\n")).collect();
-        let o = git::raw(dir, &["hash-object", "--stdin-paths"], &[], Some(&list))?;
+        let o = git::hash_object_paths(dir, &list)?;
         let shas: Vec<&str> = o.stdout.lines().collect();
         if !o.ok || shas.len() != plain.len() {
             bail!("cannot hash the changed files");
@@ -1007,15 +921,12 @@ fn working_changes(dir: &Path) -> Res<Changes> {
 /// Branches whose tips hold every changed path as the checkout does: one git call
 /// for all of them, so the full diff runs only for the few that could be a copy.
 fn candidates(repo: &Repo, work: &Changes) -> Res<Vec<String>> {
-    let branches: Vec<String> = git::git(
-        &repo.primary,
-        &["for-each-ref", "--format=%(refname)", "refs/heads"],
-    )?
-    .lines()
-    .filter_map(|r| r.strip_prefix("refs/heads/"))
-    .filter(|b| *b != repo.trunk)
-    .map(String::from)
-    .collect();
+    let branches: Vec<String> = git::branch_refs(&repo.primary)?
+        .lines()
+        .filter_map(|r| r.strip_prefix("refs/heads/"))
+        .filter(|b| *b != repo.trunk)
+        .map(String::from)
+        .collect();
     // cat-file reads a line each, stripping a trailing CR: such a path is left to
     // the full comparison rather than asked about wrongly.
     let work: Vec<_> = work.iter().filter(|(p, _)| !p.contains('\r')).collect();
@@ -1028,12 +939,7 @@ fn candidates(repo: &Repo, work: &Changes) -> Res<Vec<String>> {
             query.push_str(&format!("refs/heads/{b}:{p}\n"));
         }
     }
-    let o = git::raw(
-        &repo.primary,
-        &["cat-file", "--batch-check=%(objectname)"],
-        &[],
-        Some(&query),
-    )?;
+    let o = git::objects_present(&repo.primary, &query)?;
     let lines: Vec<&str> = o.stdout.lines().collect();
     if !o.ok || lines.len() != branches.len() * work.len() {
         bail!("git cat-file --batch-check: {}", o.stderr.trim());
@@ -1132,17 +1038,13 @@ fn discard_copy(repo: &Repo, branch: &str) -> Res<()> {
         .map(|(p, _)| p.as_str())
         .collect();
     if !added.is_empty() {
-        let mut args = vec!["rm", "--cached", "-q", "--ignore-unmatch", "--"];
-        args.extend(&added);
-        let o = git::raw(&dir, &args, &env, None)?;
+        let o = git::unstage(&dir, &added, &env)?;
         if !o.ok {
             bail!("git rm --cached: {}", o.stderr.trim());
         }
     }
     if !tracked.is_empty() {
-        let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
-        args.extend(&tracked);
-        let o = git::raw(&dir, &args, &env, None)?;
+        let o = git::restore_from_head(&dir, &tracked, &env)?;
         if !o.ok {
             bail!("git restore: {}", o.stderr.trim());
         }
@@ -1174,17 +1076,14 @@ fn setup(repo: &Repo) -> Res<()> {
         println!("wt: pre-commit hook not installed: {e}");
     }
     // Keeps a stack consistent even when rebasing by hand.
-    git::git(p, &["config", "rebase.updateRefs", "true"])?;
+    git::config_set(p, "rebase.updateRefs", "true")?;
     if git::has_git_town() {
-        git::git(p, &["config", "git-town.main-branch", &repo.trunk])?;
+        git::config_set(p, "git-town.main-branch", &repo.trunk)?;
         if !repo.cfg.perennial.is_empty() {
-            git::git(
+            git::config_set(
                 p,
-                &[
-                    "config",
-                    "git-town.perennial-branches",
-                    &repo.cfg.perennial.join(" "),
-                ],
+                "git-town.perennial-branches",
+                &repo.cfg.perennial.join(" "),
             )?;
         }
         for (k, v) in [
@@ -1194,7 +1093,7 @@ fn setup(repo: &Repo) -> Res<()> {
             ("git-town.share-new-branches", "no"),
             ("git-town.unknown-branch-type", "feature"),
         ] {
-            git::git(p, &["config", k, v])?;
+            git::config_set(p, k, v)?;
         }
         println!("wt: git and git-town configured (trunk {})", repo.trunk);
     } else {
