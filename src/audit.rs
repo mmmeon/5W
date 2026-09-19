@@ -445,37 +445,8 @@ fn outside_why(repo: &Repo, subject: &str, files: &[String]) -> Vec<String> {
 
 fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u64, Task>)> {
     let names = [repo.cfg.file.as_str(), repo.cfg.archive.as_str()];
-    let base = [
-        "log",
-        "--first-parent",
-        "--diff-merges=first-parent",
-        "--reverse",
-        "--no-renames",
-        "--no-color",
-        "--no-ext-diff",
-        // A queue with a NUL in it is still text; a binary diff has no lines.
-        "--text",
-    ];
-    let mut args: Vec<&str> = base.to_vec();
-    args.extend([
-        "-p",
-        "-U0",
-        "--format=%x01%x025w %H %ct %s",
-        trunk_ref,
-        "--",
-    ]);
-    args.extend(names);
-    let log = git::git(&repo.primary, &args)?;
-    let mut args: Vec<&str> = base.to_vec();
-    args.extend([
-        "--full-diff",
-        "--name-only",
-        "--format=%x01%H",
-        trunk_ref,
-        "--",
-    ]);
-    args.extend(names);
-    let touched_files = git::git(&repo.primary, &args)?;
+    let log = git::queue_log(&repo.primary, trunk_ref, &names, true)?;
+    let touched_files = git::queue_log(&repo.primary, trunk_ref, &names, false)?;
     let mut list: Vec<(&str, Vec<String>)> = Vec::new();
     for l in touched_files.lines().filter(|l| !l.is_empty()) {
         match (l.strip_prefix('\x01'), list.last_mut()) {
@@ -808,17 +779,12 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
             let Some(sha) = git::rev(&repo.primary, s) else {
                 bail!("--since {s}: not a commit or a date (YYYY-MM-DD)")
             };
-            let time = git::git(&repo.primary, &["log", "-1", "--format=%ct", &sha])?
-                .parse()
-                .unwrap_or(0);
+            let time = git::commit_time(&repo.primary, &sha)?.parse().unwrap_or(0);
             let set = match &trunk_ref {
-                Some(t) => git::git(
-                    &repo.primary,
-                    &["rev-list", "--first-parent", &format!("{sha}..{t}")],
-                )?
-                .lines()
-                .map(String::from)
-                .collect(),
+                Some(t) => git::first_parents(&repo.primary, &format!("{sha}..{t}"))?
+                    .lines()
+                    .map(String::from)
+                    .collect(),
                 None => HashSet::new(),
             };
             Since::Commits(set, time)

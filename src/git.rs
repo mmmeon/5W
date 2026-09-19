@@ -756,3 +756,38 @@ pub fn hooks_dir(dir: &Path) -> Option<String> {
 pub fn toplevel(dir: &Path) -> Option<String> {
     opt(dir, &["rev-parse", "--show-toplevel"])
 }
+
+/// The committer time of `sha`, seconds since the epoch.
+pub fn commit_time(dir: &Path, sha: &str) -> Res<String> {
+    git(dir, &["log", "-1", "--format=%ct", sha])
+}
+
+/// The first-parent line of `range`, newest first.
+pub fn first_parents(dir: &Path, range: &str) -> Res<String> {
+    git(dir, &["rev-list", "--first-parent", range])
+}
+
+/// The first-parent history of `paths` on `rev`, oldest first, as `audit`
+/// replays it. `patch`: each commit's own diff at zero context, under
+/// `%x01%x025w <sha> <time> <subject>`; otherwise every path each commit
+/// touched, under `%x01<sha>`, the queue's own included.
+pub fn queue_log(dir: &Path, rev: &str, paths: &[&str], patch: bool) -> Res<String> {
+    let mut args = vec![
+        "log",
+        "--first-parent",
+        "--diff-merges=first-parent",
+        "--reverse",
+        "--no-renames",
+        "--no-color",
+        "--no-ext-diff",
+        // A queue with a NUL in it is still text; a binary diff has no lines.
+        "--text",
+    ];
+    args.extend(match patch {
+        true => ["-p", "-U0", "--format=%x01%x025w %H %ct %s"].as_slice(),
+        false => ["--full-diff", "--name-only", "--format=%x01%H"].as_slice(),
+    });
+    args.extend([rev, "--"]);
+    args.extend(paths);
+    git(dir, &args)
+}
