@@ -767,6 +767,39 @@ pub fn first_parents(dir: &Path, range: &str) -> Res<String> {
     git(dir, &["rev-list", "--first-parent", range])
 }
 
+/// A config value; `None` when the key is unset.
+pub fn config(dir: &Path, key: &str) -> Option<String> {
+    opt(dir, &["config", key])
+}
+
+/// Set a config key in this repository.
+pub fn config_set(dir: &Path, key: &str, value: &str) -> Res<()> {
+    git(dir, &["config", key, value]).map(|_| ())
+}
+
+/// What `origin/HEAD` points at, as a full ref name.
+pub fn origin_head(dir: &Path) -> Option<String> {
+    opt(dir, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+}
+
+/// Stage `paths`, and nothing else.
+pub fn stage(dir: &Path, paths: &[String]) -> Res<()> {
+    let mut args = vec!["add", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    git(dir, &args).map(|_| ())
+}
+
+/// Commit `paths` with `message`. On an unborn branch a pathspec commit is
+/// refused, so there everything staged is committed instead.
+pub fn commit_paths(dir: &Path, message: &str, paths: &[String]) -> Res<()> {
+    let mut args = vec!["commit", "-q", "-m", message, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    if rev(dir, "HEAD").is_none() {
+        args.truncate(4);
+    }
+    git(dir, &args).map(|_| ())
+}
+
 /// The first-parent history of `paths` on `rev`, oldest first, as `audit`
 /// replays it. `patch`: each commit's own diff at zero context, under
 /// `%x01%x025w <sha> <time> <subject>`; otherwise every path each commit

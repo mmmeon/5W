@@ -202,9 +202,9 @@ fn init(repo: &Repo) -> Res<()> {
     // worktree is checked out; `.5w.toml` alone is read only from main or the primary.
     if !repo.bare
         && trunk != "main"
-        && git::opt(&repo.primary, &["config", "5w.trunk"]).as_deref() != Some(trunk.as_str())
+        && git::config(&repo.primary, "5w.trunk").as_deref() != Some(trunk.as_str())
     {
-        git::git(&repo.primary, &["config", "5w.trunk", &trunk])?;
+        git::config_set(&repo.primary, "5w.trunk", &trunk)?;
         println!("init: git config 5w.trunk {trunk}");
     }
     let checkout = git::worktree_of(&repo.primary, &trunk)?;
@@ -246,17 +246,8 @@ fn init(repo: &Repo) -> Res<()> {
         println!("init: the primary worktree is not on {trunk}; commit these there yourself");
         return Ok(());
     }
-    let mut add = vec!["add", "--"];
-    add.extend(created.iter().map(|s| s.as_str()));
-    git::git(p, &add)?;
-    let mut commit = vec!["commit", "-q", "-m", "chore(tasks): adopt 5W", "--"];
-    commit.extend(created.iter().map(|s| s.as_str()));
-    let unborn = git::rev(p, "HEAD").is_none();
-    if unborn {
-        // No commit yet: a pathspec commit is refused on an unborn branch.
-        commit.truncate(4);
-    }
-    git::git(p, &commit)?;
+    git::stage(p, &created)?;
+    git::commit_paths(p, "chore(tasks): adopt 5W", &created)?;
     println!("init: committed on {trunk}");
     Ok(())
 }
@@ -271,7 +262,7 @@ fn init(repo: &Repo) -> Res<()> {
 fn init_trunk(repo: &Repo) -> Res<String> {
     let named = repo.cfg.trunk.is_some()
         || std::env::var("FIVEW_TRUNK").is_ok_and(|s| !s.is_empty())
-        || git::opt(&repo.primary, &["config", "5w.trunk"]).is_some_and(|s| !s.is_empty());
+        || git::config(&repo.primary, "5w.trunk").is_some_and(|s| !s.is_empty());
     if named || repo.bare {
         return Ok(repo.trunk.clone());
     }
@@ -280,12 +271,12 @@ fn init_trunk(repo: &Repo) -> Res<String> {
         git::rev(p, &format!("refs/heads/{b}")).is_some()
             || git::rev(p, &format!("refs/remotes/origin/{b}")).is_some()
     };
-    let origin = git::opt(p, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+    let origin = git::origin_head(p)
         .and_then(|r| r.strip_prefix("refs/remotes/origin/").map(String::from))
         .filter(|b| !b.is_empty() && exists(b))
         .map(|b| (b, "origin/HEAD"));
     let other = origin.or_else(|| {
-        git::opt(p, &["config", "git-town.main-branch"])
+        git::config(p, "git-town.main-branch")
             .filter(|b| !b.is_empty() && exists(b))
             .map(|b| (b, "git-town.main-branch"))
     });
