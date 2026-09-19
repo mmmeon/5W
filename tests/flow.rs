@@ -912,6 +912,7 @@ fn a_refusal_anywhere_in_a_batch_commits_nothing() {
         ("ship a/one\n", "batch line 1: ship is not a batch edit"),
         ("accept 1\nadd \"open\n", "batch line 2: unclosed \""),
         ("add x --body -\n", "give --body its text inline"),
+        ("set 1 body -\n", "give the body its text inline"),
         ("\n", "usage: 5w batch"),
     ] {
         let (ok, out) = r.batch(input);
@@ -10956,4 +10957,31 @@ fn set_body_waits_for_split_while_a_title_is_over_long() {
     r.ok(&r.main, &["split"]);
     r.ok(&r.main, &["set", "2", "body", "a note"]);
     assert!(r.tasks().contains("\n  a note\n"), "{}", r.tasks());
+}
+
+/// `batch` holds stdin, so a `set <id> body -` line in one would read EOF as an
+/// empty body and commit it over the real one. Refused while the batch is still
+/// being read, before anything runs.
+#[test]
+fn a_batch_line_cannot_take_a_body_from_stdin() {
+    let r = Repo::new("batchbody");
+    r.ok(
+        &r.main,
+        &["add", "keep me", "--body", "a body worth keeping"],
+    );
+    let before = r.tasks();
+
+    let (ok, out) = r.batch("set 1 body -\n");
+    assert!(!ok && out.contains("stdin holds the batch"), "{out}");
+    assert_eq!(r.tasks(), before);
+
+    // Inline, the same edit is an ordinary batch line.
+    let (ok, out) = r.batch("set 1 body 'a body worth having'\n");
+    assert!(ok, "{out}");
+    assert!(
+        r.tasks().contains("\n  a body worth having\n"),
+        "{}",
+        r.tasks()
+    );
+    r.lint_history();
 }

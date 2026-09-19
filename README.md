@@ -693,7 +693,8 @@ The queue is read by agents, so every read is priced in tokens.
   into a title and an indented body, by `add` and, for existing rows, by `5w split`. Lists print
   titles; `show`, `next` and `delegate` print bodies. `5w set <id> body <text|->` rewrites one whole
   — `-` reads stdin as `add --body` does, an empty text leaves none — in a commit like any other
-  re-field, refusing a closed row. While a title is still over `title_max` it refuses and names
+  re-field, refusing a closed row. Inside `5w batch`, which is itself reading stdin, both `-`
+  spellings are refused while the batch is still being read: give the text inline there. While a title is still over `title_max` it refuses and names
   `split`, whose job the tail of that title is: otherwise the two would disagree about where the
   title ends, and `split` would prepend the old tail to the body that replaced it.
 - **Output is compact off a terminal**, or with `FIVEW_AGENT=1`: one line per task

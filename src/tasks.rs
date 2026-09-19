@@ -2123,8 +2123,21 @@ fn batch(repo: &Repo, args: &[String]) -> Res<()> {
                 BATCH_COMMANDS.join(" ")
             );
         }
-        if words.windows(2).any(|w| w[0] == "--body" && w[1] == "-") {
-            bail!("batch line {at}: stdin holds the batch; give --body its text inline");
+        // `batch` is holding stdin, so a line that would read its value from
+        // there gets EOF — an empty body, committed over the real one. Both
+        // spellings that take `-` are refused before anything runs.
+        let from_stdin = words
+            .windows(2)
+            .any(|w| w[0] == "--body" && w[1] == "-")
+            .then_some("--body")
+            .or_else(|| {
+                (cmd == "set"
+                    && words.get(2).is_some_and(|f| f == "body")
+                    && words.get(3).is_some_and(|v| v == "-"))
+                .then_some("the body")
+            });
+        if let Some(what) = from_stdin {
+            bail!("batch line {at}: stdin holds the batch; give {what} its text inline");
         }
         lines.push((at, words));
     }
