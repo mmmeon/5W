@@ -10599,3 +10599,60 @@ fn audit_on_a_repository_with_no_history_is_an_empty_report() {
     }
     assert!(r.ok(&bare, &["audit"]).contains("no queue commits"));
 }
+
+/// A deletion of the trunk the config was read from, pushed to a non-bare job
+/// whose broken config names another trunk: still the trunk, still refused.
+#[test]
+fn a_non_bare_job_refuses_deleting_the_trunk_read_when_a_break_renames_it() {
+    let r = Repo::new("config-broken-rename-delete");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    assert!(cfg.contains("trunk = \"main\"") && cfg.contains("gate_trunk = false"));
+    r.git(&r.main, &["branch", "a/x"]);
+    let gated = cfg.replace("gate_trunk = false", "gate_trunk = true");
+    std::fs::write(r.main.join(".5w.toml"), &gated).unwrap();
+    r.git(
+        &r.main,
+        &["commit", "--no-verify", "-qam", "gate the trunk"],
+    );
+    // The break names another trunk, so `repo.trunk` is no longer the branch
+    // the config was read on.
+    let broken = gated.replace("trunk = \"main\"", "trunk = \"x\"") + "bogus = 1\n";
+    std::fs::write(r.main.join(".5w.toml"), &broken).unwrap();
+    r.git(
+        &r.main,
+        &["commit", "--no-verify", "-qam", "break the config"],
+    );
+    let forge = r.root.join("forge.git");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            r.main.to_str().unwrap(),
+            forge.to_str().unwrap(),
+        ],
+    );
+    let ci = ci_clone(&r, &forge, "ci");
+    let zeros = "0".repeat(40);
+    let o = r.cli(
+        &ci,
+        &[
+            "ci",
+            "--ref",
+            "refs/heads/main",
+            "--base",
+            "origin/main",
+            "--head",
+            &zeros,
+        ],
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        !o.status.success()
+            && err.contains("deleting refs/heads/main is refused under gate_trunk")
+            && !out.contains("nothing to check"),
+        "{out}{err}"
+    );
+}

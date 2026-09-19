@@ -266,8 +266,14 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     if zeros(&head) {
         // A deletion carries no commits. Under the gate the trunk's is refused: a
         // push re-creating it has no trunk to judge against, and would land anything.
-        let trunk_ref = format!("refs/heads/{}", repo.trunk);
-        let Some(r) = refname.filter(|r| *r == trunk_ref) else {
+        // Off a server, a break that renames the trunk leaves `repo.trunk` naming
+        // a branch that may not exist: the one being deleted is the branch the
+        // config was read on, and the gate is read from it (`read_trunk`).
+        let names = [
+            format!("refs/heads/{}", repo.trunk),
+            format!("refs/heads/{}", read_trunk(repo)),
+        ];
+        let Some(r) = refname.filter(|r| names.contains(r)) else {
             println!("5w ci: a deletion: nothing to check");
             return Ok(());
         };
