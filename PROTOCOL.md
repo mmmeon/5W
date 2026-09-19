@@ -72,8 +72,11 @@ Never:
   `chore(tasks): accept #<id>` with the same body, differing from the landed tip in the queue files
   alone. Its task is `[x] via:review`, the range holds only commits new in the push,
   and it adds exactly what `reviewed:` added. A push to the trunk is refused when it brings code no
-  such record covers, or deletes or rewinds the trunk. This ties code to an accepted row, not to a reviewer
-  other than the pusher: whoever may push an accept can accept their own change.
+  such record covers, or deletes or rewinds the trunk. No accept has to predate the push: the row is
+  read at the record, out of the push's own objects, so one push may carry the submit, the accept,
+  the code and the record together, by hand as much as through the tool. This ties code to an
+  accepted row, not to a reviewer other than the pusher: whoever may push an accept can accept their
+  own change.
 - A CI job may make the submit and accept edits for a change request (`5w ci --event`): the same
   edits, pushed to the trunk, from a job that runs nothing from the change request. Accept is then
   the forge's approval of the change request's tip, and the forge decides whose approval counts.

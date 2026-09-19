@@ -10656,3 +10656,57 @@ fn a_non_bare_job_refuses_deleting_the_trunk_read_when_a_break_renames_it() {
         "{out}{err}"
     );
 }
+
+/// The boundary `gate_trunk` draws, as *What the gate guarantees* states it: an
+/// accept that arrives in the same push as the code it approves counts, and the
+/// pusher may be the one who accepted. A landing made without ship, recorded by
+/// hand, is held to the same terms and to no more.
+#[test]
+fn a_push_carrying_its_own_submit_accept_and_hand_written_record_passes() {
+    let r = Repo::new("selfapprove");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace("gate_trunk = false", "gate_trunk = true"),
+    )
+    .unwrap();
+    r.git(&r.main, &["commit", "-qam", "gate the trunk"]);
+    // The server has the gate and nothing after it: everything below travels in
+    // one push.
+    let server = server_of(&r);
+    r.ok(&r.main, &["add", "code"]);
+    r.ok(&r.main, &["wt", "new", "f/x"]);
+    let wt = r.wt("f/x");
+    r.commit_in(&wt, "code.txt", "c\n");
+    r.ok(&wt, &["submit", "1"]);
+    // Whoever pushes accepts their own change; nobody else is asked.
+    r.ok(&r.main, &["accept", "1"]);
+    let reviewed = r
+        .line(1)
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("reviewed:"))
+        .unwrap()
+        .to_string();
+
+    // Landed without ship: rebased, fast-forwarded and recorded by hand.
+    r.git(&wt, &["rebase", "-q", "main"]);
+    let base = r.git(&r.main, &["rev-parse", "main"]);
+    r.git(&r.main, &["merge", "--ff-only", "-q", "f/x"]);
+    let tip = r.git(&r.main, &["rev-parse", "main"]);
+    r.git(
+        &r.main,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            &format!("chore(tasks): land #1\n\nLanded: {base}..{tip}"),
+        ],
+    );
+    let (ok, err) = push_to(&r, &["main", &format!("{reviewed}:refs/5w/reviewed/1")]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        r.git(&server, &["rev-parse", "main"]),
+        r.git(&r.main, &["rev-parse", "main"])
+    );
+}

@@ -289,8 +289,16 @@ commits; merge instead, or ship again.
   server has, and can reset to before the gate was on. A trunk update whose old tip is not below the
   new one is refused when the old tip has `gate_trunk` on (read as above). Turn
   the gate off through a shipped change first.
-- **What it does not check.** Who reviewed: the accept may arrive in the same push as the landing,
-  and who may push one is the queue's own trust (see *Forge events*). A forge's merge button records no landing; its
+- **The accept may ride in the same push.** The server never asks that an accepted row predate the
+  push. It reads the row at the record, out of the push's own objects, so one push may carry the
+  submit, an accept naming the pusher's own commit, the code, a matching record and
+  `refs/5w/reviewed/<id>` together, and pass — written by hand for a landing made without ship as
+  much as written by ship, which makes the accept the record itself. That is the boundary, not a
+  hole in it: `gate_trunk` ties code on the trunk to an accepted row and to nothing about who wrote
+  that row. A second pair of eyes is bought elsewhere — by who may push the trunk at all, by a
+  forge's required approvals, by a server hook that judges who signed the accept.
+- **What it does not check.** Who reviewed: who may push an accept is the queue's own trust (see
+  *Forge events*). A forge's merge button records no landing; its
   push job goes red after the fact, which only a server hook prevents. Coverage is of the range's
   net change, as ship's check is, and one accepted change may land more than once.
 
