@@ -948,6 +948,12 @@ A project using 5W drifts in three places, and each is covered:
   `5w doctor` notes a stale or hand-edited copy and a pin older than the running binary;
   `5w update-files` rewrites them in the worktree you stand in (hooks in place), and `--pin` raises
   `requires` — left uncommitted, to review like any change.
+  **It replaces PROTOCOL.md only when that file says it came from an older 5w.** A stamp equal to
+  this binary's is another build of the same version — a repository's own against a released one —
+  and no stamp is a hand edit; either could hold the newer text, so it refuses, names what the
+  replacement would move (`-12 +3 lines`) and leaves the whole run undone, the pin included.
+  `--force` replaces it anyway. `doctor` names `--force` wherever that is the command that would
+  work, since its own advice must not cause the drift it reports.
 
 Nothing checks for new releases in the background: agents often run offline, and a private
 repository should not call out on its own. Asking is explicit:

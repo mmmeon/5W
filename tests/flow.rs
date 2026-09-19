@@ -1411,7 +1411,7 @@ fn a_refusal_that_once_appended_a_usage_block_is_one_line() {
         (
             &r.main,
             &["update-files", "extra"],
-            "update-files takes only --pin, not \"extra\" (5w update-files --help)",
+            "update-files takes only --pin and --force, not \"extra\" (5w update-files --help)",
         ),
         (
             &r.main,
@@ -10769,5 +10769,75 @@ fn a_forced_ship_of_a_submitted_row_records_no_landing_and_says_so() {
     assert_ne!(
         r.git(&server, &["rev-parse", "main"]),
         r.git(&r.main, &["rev-parse", "main"])
+    );
+}
+
+/// `update-files` replaces PROTOCOL.md only when the file says it came from an
+/// older 5w. A stamp equal to this version, or none, could be a hand edit or a
+/// build of the same version carrying newer text — it cannot tell, so it
+/// refuses rather than lose whichever it is, and writes nothing else either.
+#[test]
+fn update_files_refuses_a_protocol_it_cannot_date() {
+    let r = Repo::new("updatefiles-guard");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let pin = cfg
+        .lines()
+        .find(|l| l.starts_with("requires = "))
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace(&pin, "requires = \"0.0.1\""),
+    )
+    .unwrap();
+    r.git(&r.main, &["commit", "-qam", "an older pin"]);
+    let proto = std::fs::read_to_string(r.main.join("PROTOCOL.md")).unwrap();
+    let edited = format!("{proto}- A rule this 5w does not know.\n");
+    std::fs::write(r.main.join("PROTOCOL.md"), &edited).unwrap();
+
+    // Same stamp, different text: refused, naming the flag that overrides it.
+    let args = ["update-files", "--pin"];
+    let err = refusal(&r.cli(&r.main, &args), &args);
+    assert!(
+        err.contains("PROTOCOL.md") && err.contains("--force"),
+        "{err}"
+    );
+    // And nothing at all was written — not even the pin it was asked for.
+    assert_eq!(
+        std::fs::read_to_string(r.main.join("PROTOCOL.md")).unwrap(),
+        edited
+    );
+    assert!(
+        std::fs::read_to_string(r.main.join(".5w.toml"))
+            .unwrap()
+            .contains("requires = \"0.0.1\"")
+    );
+
+    // A copy stamped by a newer 5w is refused naming that version.
+    let rest = edited.split_once('\n').unwrap().1.to_string();
+    let newer = format!("<!-- 5w 99.0.0 protocol -->\n{rest}");
+    std::fs::write(r.main.join("PROTOCOL.md"), &newer).unwrap();
+    let err = refusal(&r.cli(&r.main, &args), &args);
+    assert!(err.contains("99.0.0") && err.contains("--force"), "{err}");
+
+    // doctor names the flag that will actually work on that state.
+    r.git(&r.main, &["commit", "-qam", "a newer protocol"]);
+    let doc = r.ok(&r.main, &["doctor"]);
+    assert!(doc.contains("update-files --force"), "{doc}");
+
+    // --force takes it, and does the rest of the run with it.
+    let out = r.ok(&r.main, &["update-files", "--pin", "--force"]);
+    assert!(
+        out.contains("updated PROTOCOL.md") && out.contains("requires"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(r.main.join("PROTOCOL.md")).unwrap(),
+        proto
+    );
+    assert!(
+        !std::fs::read_to_string(r.main.join(".5w.toml"))
+            .unwrap()
+            .contains("requires = \"0.0.1\"")
     );
 }

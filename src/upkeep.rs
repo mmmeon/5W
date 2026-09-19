@@ -72,6 +72,40 @@ fn stamp(text: &str, marker: &str) -> Option<String> {
     })
 }
 
+/// Why `update-files` will not replace the PROTOCOL.md that is there. It can
+/// prove its own text is the newer one only when the file says it came from an
+/// older 5w. A stamp equal to this version is a build of the same version
+/// carrying a different template — this repository's own build against a
+/// released one — and no stamp is a hand edit; either could be the newer text,
+/// and a silent overwrite loses whichever it is.
+fn undatable(have: &str, want: &str) -> Option<String> {
+    let moved = changed(have, want);
+    match stamp(have, "protocol").as_deref() {
+        Some(v) if parse_version(v) < parse_version(VERSION) => None,
+        Some(v) if v == VERSION => Some(format!(
+            "PROTOCOL.md here is stamped {VERSION}, as this 5w is, but its text differs ({moved}) — this 5w cannot tell which is newer; `5w update-files --force` replaces it"
+        )),
+        Some(v) => Some(format!(
+            "PROTOCOL.md here is from 5w {v} and this is {VERSION}: replacing it would go backwards ({moved}) — install {v}, or `5w update-files --force`"
+        )),
+        None => Some(format!(
+            "PROTOCOL.md here carries no 5w stamp, so this 5w cannot tell whether its own text is newer ({moved}) — `5w update-files --force` replaces it"
+        )),
+    }
+}
+
+/// What replacing `have` with `want` would move, for a refusal to name: lines
+/// one holds and the other does not, blank ones left out.
+fn changed(have: &str, want: &str) -> String {
+    let count = |a: &str, b: &str| {
+        let keep: std::collections::HashSet<&str> = b.lines().collect();
+        a.lines()
+            .filter(|l| !l.trim().is_empty() && !keep.contains(l))
+            .count()
+    };
+    format!("-{} +{} lines", count(have, want), count(want, have))
+}
+
 pub fn hook_script(repo: &Repo, kind: &str) -> String {
     if kind == "pre-receive" {
         let (shebang, rest) = PRE_RECEIVE.split_once('\n').unwrap_or((PRE_RECEIVE, ""));
@@ -106,11 +140,19 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
     if let Some(p) = repo.committed_file("PROTOCOL.md")?
         && p != protocol_text()
     {
-        let from = stamp(&p, "protocol").unwrap_or_else(|| "an unstamped version".into());
-        out.push(if from == VERSION {
-            "PROTOCOL.md was edited by hand; `5w update-files` restores 5w's text".into()
-        } else {
-            format!("PROTOCOL.md is from {from}; this is {VERSION} — `5w update-files`")
+        // The advice has to be the command that works: `update-files` refuses
+        // to replace a copy it cannot date, so name `--force` where it would.
+        out.push(match stamp(&p, "protocol").as_deref() {
+            Some(v) if parse_version(v) < parse_version(VERSION) => {
+                format!("PROTOCOL.md is from {v}; this is {VERSION} — `5w update-files`")
+            }
+            Some(v) if v == VERSION => "PROTOCOL.md was edited by hand, or written by another build of this version; `5w update-files --force` restores 5w's text".into(),
+            Some(v) => format!(
+                "PROTOCOL.md is from {v} and this is {VERSION}, so it is the newer copy — `5w update-files --force` replaces it anyway"
+            ),
+            None => format!(
+                "PROTOCOL.md carries no 5w stamp; this is {VERSION} — `5w update-files --force` restores 5w's text"
+            ),
         });
     }
     for kind in ["pre-commit", "pre-receive"] {
@@ -127,16 +169,19 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
     Ok(out)
 }
 
-/// `5w update-files [--pin]`: rewrite what 5w installed, in the worktree you
-/// stand in, and leave it for you to review and commit.
+/// `5w update-files [--pin] [--force]`: rewrite what 5w installed, in the
+/// worktree you stand in, and leave it for you to review and commit. A
+/// PROTOCOL.md it cannot prove is older than its own stops the whole run
+/// (`undatable`), so a refusal writes nothing at all — not the pin either.
 pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
     let pin = args.iter().any(|a| a == "--pin");
-    if let Some(a) = args.iter().find(|a| *a != "--pin") {
+    let force = args.iter().any(|a| a == "--force");
+    if let Some(a) = args.iter().find(|a| *a != "--pin" && *a != "--force") {
         if a.starts_with('-') {
             return Err(crate::tasks::unknown_flag(repo, "update-files", a));
         }
         bail!(
-            "update-files takes only --pin, not {a:?} ({} update-files --help)",
+            "update-files takes only --pin and --force, not {a:?} ({} update-files --help)",
             repo.cfg.cmd_tasks
         );
     }
@@ -145,9 +190,19 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
     let top = Path::new(&top);
     let mut changed = Vec::new();
 
+    // Judged before anything is written: a run that refuses leaves the worktree
+    // exactly as it was.
     let proto = top.join("PROTOCOL.md");
-    if fs::read_to_string(&proto).ok().as_deref() != Some(protocol_text().as_str()) {
-        fs::write(&proto, protocol_text()).map_err(|e| e.to_string())?;
+    let have = fs::read_to_string(&proto).ok();
+    let want = protocol_text();
+    let stale = have.as_deref() != Some(want.as_str());
+    if let Some(t) = have.filter(|_| stale && !force)
+        && let Some(why) = undatable(&t, &want)
+    {
+        bail!("{why}");
+    }
+    if stale {
+        fs::write(&proto, &want).map_err(|e| e.to_string())?;
         changed.push("PROTOCOL.md".to_string());
     }
 
