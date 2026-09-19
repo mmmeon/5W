@@ -288,7 +288,9 @@ commits; merge instead, or ship again.
   `--sync` or `--squash` it is not on the trunk: keep its branch pushed, or push it with the trunk
   (`git push origin main <sha>:refs/5w/reviewed/11`) — ship names it.
 - **Only a `via:review` row lands under the gate.** `--force`, or a task closed without review,
-  records no landing, and the push is refused.
+  records no landing, and the push is refused. A row `--force` leaves submitted authorises nothing
+  either: a record naming a row that is not `[x] via:review` is one the server refuses, and the
+  trunk it reached could then not be pushed at all.
 - **The trunk cannot be deleted or rewound** under the gate: a push re-creating it would have no
   trunk to be judged against, and a force push to an older commit judges nothing, drops landings the
   server has, and can reset to before the gate was on. A trunk update whose old tip is not below the

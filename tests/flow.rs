@@ -10726,3 +10726,48 @@ fn a_push_carrying_its_own_submit_accept_and_hand_written_record_passes() {
         r.git(&r.main, &["rev-parse", "main"])
     );
 }
+
+/// `--force` ships what no review authorised, so it closes nothing and records
+/// nothing: a record naming a row still `[~]` is one a gated server refuses,
+/// which would strand the trunk it was pushed to.
+#[test]
+fn a_forced_ship_of_a_submitted_row_records_no_landing_and_says_so() {
+    let r = Repo::new("forcesubmitted");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace("gate_trunk = false", "gate_trunk = true"),
+    )
+    .unwrap();
+    r.git(&r.main, &["commit", "-qam", "gate the trunk"]);
+    let server = server_of(&r);
+    r.ok(&r.main, &["add", "code"]);
+    r.ok(&r.main, &["wt", "new", "f/x"]);
+    let wt = r.wt("f/x");
+    r.commit_in(&wt, "code.txt", "c\n");
+    r.ok(&wt, &["submit", "1"]);
+
+    // Nobody accepted it: forced through, the row stays as it was.
+    let out = r.ok(&r.main, &["ship", "f/x", "--force"]);
+    assert!(out.contains("no review authorised f/x"), "{out}");
+    assert!(!out.contains("landing of #1 recorded"), "{out}");
+    assert!(r.line(1).starts_with("- [~] #1"), "{}", r.line(1));
+    assert!(r.main.join("code.txt").exists());
+    let log = r.git(&r.main, &["log", "--format=%s", "-4"]);
+    assert!(
+        !log.contains("land #1") && !log.contains("accept #1"),
+        "{log}"
+    );
+
+    // And the push is refused for want of a record, as the notice said — not
+    // for a record that names a row the server will not take.
+    let (ok, err) = push_to(&r, &["main"]);
+    assert!(
+        !ok && err.contains("no landing record covers") && !err.contains("covers nothing"),
+        "{err}"
+    );
+    assert_ne!(
+        r.git(&server, &["rev-parse", "main"]),
+        r.git(&r.main, &["rev-parse", "main"])
+    );
+}

@@ -6,7 +6,8 @@
 //! - **Ship closes what it lands.** A row still `[~]` is held to what was
 //!   submitted, landed, and then accepted by a commit on top of the landing, so
 //!   the trunk never moves under the branch and `reviewed:` names a commit the
-//!   trunk holds. Under `gate_trunk` that close is the landing record.
+//!   trunk holds. Under `gate_trunk` that close is the landing record. A row
+//!   `--force` does not close authorises nothing, and is recorded nowhere.
 //! - **The reviewed change is the change that lands.** `accept` records the
 //!   commit it reviewed; ship compares the patch-id of what the branch adds now
 //!   against what it added then. A clean rebase passes; a commit added after the
@@ -404,15 +405,12 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             .all(|n| n == repo.cfg.file || n == repo.cfg.archive)
     };
     let sync = sync || queue_ahead;
-    let mut authorised = verify_reviewed(
-        repo,
-        &all,
-        &rows,
-        &branch,
+    let mut v = Verify {
         force,
-        behind && sync,
-        &mut notices,
-    )?;
+        quiet: behind && sync,
+        closing,
+    };
+    let mut authorised = verify_reviewed(repo, &all, &rows, &branch, &v, &mut notices)?;
 
     if behind {
         if !sync {
@@ -452,7 +450,8 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
                 w.display()
             );
         }
-        match verify_reviewed(repo, &all, &rows, &branch, force, false, &mut notices) {
+        v.quiet = false;
+        match verify_reviewed(repo, &all, &rows, &branch, &v, &mut notices) {
             Ok(a) => authorised = a,
             Err(e) => {
                 // The rebase bought nothing; do not leave the branch rewritten.
@@ -723,6 +722,15 @@ pub fn ignored_files(repo: &Repo, w: &std::path::Path) -> Res<Vec<String>> {
         .collect())
 }
 
+/// How `verify_reviewed` runs: `force` notes what it would otherwise refuse,
+/// `quiet` says the checks again after a rebase without repeating their lines,
+/// and `closing` is the one submitted row this ship will accept.
+struct Verify {
+    force: bool,
+    quiet: bool,
+    closing: Option<u64>,
+}
+
 /// The reviewed change is the change that lands: compare what the branch adds
 /// now with what it added at the reviewed commit (`git::change_id`), so a clean
 /// rebase passes and anything added or altered after the review does not.
@@ -732,10 +740,14 @@ fn verify_reviewed(
     all: &[queue::Task],
     rows: &[queue::Task],
     branch: &str,
-    force: bool,
-    quiet: bool,
+    v: &Verify,
     notices: &mut Vec<String>,
 ) -> Res<Option<(u64, String)>> {
+    let &Verify {
+        force,
+        quiet,
+        closing,
+    } = v;
     let p = &repo.primary;
     let trunk = &repo.trunk;
     let tasks = &repo.cfg.cmd_tasks;
@@ -749,15 +761,23 @@ fn verify_reviewed(
             notices.push(n);
         }
     };
+    // The rows that authorise this landing: every accepted one, and the one
+    // ship is about to close. A submitted row ship will *not* close — --force
+    // through the gate — authorises nothing: a landing record naming a row that
+    // is still `[~]` is one the server refuses, and the trunk it reached could
+    // then not be pushed at all.
     for t in rows
         .iter()
-        .filter(|t| matches!(t.state, State::Done | State::Review))
+        .filter(|t| t.state == State::Done || Some(t.id) == closing)
     {
-        // An accepted row is held to the commit it recorded as reviewed; a
-        // submitted one, which this ship is about to accept, to what was
-        // submitted. Either way the change that lands is the change that was
-        // read, and the row records the commit that landed it.
+        // An accepted row is held to the commit it recorded as reviewed; the one
+        // being closed, to what was submitted. Either way the change that lands
+        // is the change that was read, and the row records what landed it.
         let pending = t.state == State::Review;
+        let how = |what: &str| match pending {
+            true => format!("closing #{} as submitted at {what}", t.id),
+            false => format!("authorised by #{} via:review at {what}", t.id),
+        };
         match if pending { &t.submitted } else { &t.reviewed } {
             None if pending => say!("ship: closing #{} (no submitted commit recorded)", t.id),
             None => say!(
@@ -768,12 +788,7 @@ fn verify_reviewed(
             Some(r) => {
                 let why = match git::recorded(p, r) {
                     git::Recorded::Commit(c) if c == tip => {
-                        match pending {
-                            true => say!("ship: closing #{} as submitted at {}", t.id, short(r)),
-                            false => {
-                                say!("ship: authorised by #{} via:review at {}", t.id, short(r))
-                            }
-                        }
+                        say!("ship: {}", how(short(r)));
                         authorised.get_or_insert((t.id, c));
                         continue;
                     }
@@ -814,17 +829,12 @@ fn verify_reviewed(
                 };
                 if now == then {
                     authorised.get_or_insert((t.id, record.clone()));
-                    say!(
-                        "ship: authorised by #{} via:review at {} (rebased since; same change)",
-                        t.id,
-                        short(r)
-                    );
+                    say!("ship: {} (rebased since; same change)", how(short(r)));
                 } else if let Some(under) = landed_under(repo, all, &reviewed, &now, trunk, true)? {
                     authorised.get_or_insert((t.id, record.clone()));
                     say!(
-                        "ship: authorised by #{} via:review at {} (on #{under}, which landed; same change)",
-                        t.id,
-                        short(r)
+                        "ship: {} (on #{under}, which landed; same change)",
+                        how(short(r))
                     );
                 } else if force {
                     note(format!(
