@@ -106,9 +106,14 @@ stays for a reviewer who is not the one shipping — a restricted lane, a landin
 machine — and ship lands an already-accepted row exactly as before. Neither closes a row someone
 never submitted; both refuse a branch that gained commits after it was read.
 
-A round of reviews batches: `5w accept 14 15 16` accepts each in turn — every check, one commit
-each — and stops at the first refusal, naming what was accepted and what was not tried (`--at`
-names one commit, so it takes one id). `5w ship --accepted --sync` then ships every branch an
+A round of reviews batches: `5w accept 14 15 16` checks each id as it would alone and commits them
+as one, `chore(tasks): accept #14, accept #15, accept #16`, which `lint` and `audit` read as three
+edits. **All or nothing**, as `5w batch` is: a refusal anywhere names the id it stopped at and
+commits nothing, so a round read as a whole is never half-landed (`--at` names one commit, so it
+takes one id; a row named twice is refused, since a commit edits a row once). `reject` keeps its
+single id — its reason is free text, and a second number before it would be swallowed by it — so a
+round of rejections, each with its own reason, is `5w batch`'s job below, as is a round's new rows,
+since `add` takes one text. `5w ship --accepted --sync` then ships every branch an
 accepted task names that still exists, parents before their children (from the recorded stack),
 each exactly as `ship <branch>` would, and stops at the first refusal with the branch it stopped at
 and what already landed. The run reaches a server in one push, judged by the trunk's config before

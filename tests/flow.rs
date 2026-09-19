@@ -685,7 +685,7 @@ fn commits_after_submit_block_accept_until_reviewed() {
 }
 
 #[test]
-fn accept_takes_several_ids_one_commit_each_and_stops_at_a_refusal() {
+fn accept_takes_several_ids_in_one_commit_and_a_refusal_commits_nothing() {
     let r = Repo::new("batchaccept");
     for (n, b) in [(1, "a/one"), (2, "a/two"), (3, "a/three"), (4, "a/four")] {
         r.ok(&r.main, &["add", &format!("task {n}")]);
@@ -696,28 +696,44 @@ fn accept_takes_several_ids_one_commit_each_and_stops_at_a_refusal() {
             r.ok(&wt, &["submit", &n.to_string()]);
         }
     }
-    let before = r.git(&r.main, &["rev-list", "--count", "main"]);
-    // #3 was never submitted: #1 and #2 are accepted, #4 is not tried.
+    let count = || {
+        r.git(&r.main, &["rev-list", "--count", "main"])
+            .parse::<u32>()
+            .unwrap()
+    };
+    let before = count();
+    // #3 was never submitted: the round is read as a whole, so it is refused
+    // whole — #1 and #2 are not left accepted by a commit nobody asked for.
     let out = r.fails(&r.main, &["accept", "1", "2", "3", "4"]);
-    assert!(out.contains("never submitted"), "{out}");
     assert!(
-        out.contains("accepted #1 #2") && out.contains("not tried #4"),
+        out.contains("never submitted") && out.contains("nothing accepted"),
         "{out}"
     );
+    assert!(r.line(1).starts_with("- [~] #1"), "{}", r.line(1));
+    assert!(r.line(2).starts_with("- [~] #2"), "{}", r.line(2));
+    assert!(r.line(4).starts_with("- [~] #4"), "{}", r.line(4));
+    assert_eq!(count(), before);
+
+    // The rest are one commit, its subject naming every row it changes.
+    let out = r.ok(&r.main, &["accept", "1", "2", "4"]);
+    assert!(
+        out.contains("chore(tasks): accept #1, accept #2, accept #4"),
+        "{out}"
+    );
+    assert_eq!(count(), before + 1);
     assert!(r.line(1).starts_with("- [x] #1") && r.line(1).contains("reviewed:"));
     assert!(r.line(2).starts_with("- [x] #2"));
-    assert!(r.line(4).starts_with("- [~] #4"));
-    let after = r.git(&r.main, &["rev-list", "--count", "main"]);
-    assert_eq!(
-        after.parse::<u32>().unwrap(),
-        before.parse::<u32>().unwrap() + 2
-    );
-    // --at names one reviewed commit, so it takes one id.
+    assert!(r.line(4).starts_with("- [x] #4"));
+    // --at names one reviewed commit, so it takes one id; a row named twice
+    // would be two edits of one row in a commit, which lint reads as neither.
     assert!(
         r.fails(&r.main, &["accept", "4", "1", "--at", "a/four"])
             .contains("one id")
     );
-    r.ok(&r.main, &["accept", "4"]);
+    assert!(
+        r.fails(&r.main, &["accept", "3", "3"])
+            .contains("named twice")
+    );
     r.lint_history();
 }
 

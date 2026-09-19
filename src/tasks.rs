@@ -1594,26 +1594,28 @@ fn accept(repo: &Repo, args: &[String]) -> Res<()> {
     if at.is_some() && ids.len() > 1 {
         bail!("--at names one reviewed commit: accept one id with it");
     }
-    // Each id is its own accept, with every check and its own commit. The
-    // first refusal stops the rest, as ship does: what follows may depend on it.
-    let mut accepted: Vec<u64> = Vec::new();
-    for (n, &id) in ids.iter().enumerate() {
-        if let Err(e) = accept_one(repo, id, at.as_deref(), force, None) {
-            // In a batch nothing is committed, so there is nothing to tally.
-            if ids.len() == 1 || store::batching() {
-                return Err(e);
+    if let Some(d) = ids
+        .iter()
+        .enumerate()
+        .find_map(|(n, id)| ids[..n].contains(id).then_some(id))
+    {
+        bail!("#{d} is named twice — a commit edits a row once");
+    }
+    // Every id is checked as it would be alone, and the round is one commit, as
+    // `batch` makes one: its subject names each row, its body holds each edit's
+    // own message. All or nothing — a refusal at the third id must not leave the
+    // first two accepted, since the round was read as a whole.
+    if ids.len() > 1 && !store::batching() {
+        return store::batch(repo, || {
+            for &id in &ids {
+                accept_one(repo, id, at.as_deref(), force, None)
+                    .map_err(|e| format!("{e}; nothing accepted"))?;
             }
-            let done = match accepted.is_empty() {
-                true => "none accepted".to_string(),
-                false => format!("accepted {}", ids_str(&accepted)),
-            };
-            let rest = match &ids[n + 1..] {
-                [] => String::new(),
-                r => format!("; not tried {}", ids_str(r)),
-            };
-            bail!("{e} ({done}{rest})");
-        }
-        accepted.push(id);
+            Ok(())
+        });
+    }
+    for &id in &ids {
+        accept_one(repo, id, at.as_deref(), force, None)?;
     }
     Ok(())
 }
