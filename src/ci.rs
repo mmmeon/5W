@@ -104,7 +104,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     // A shallow clone cuts history at its boundary: a tip there reads as a root
     // commit adding every file, and merge-bases go missing. Findings from it would
     // be false, and a pass untrustworthy.
-    if git::opt(p, &["rev-parse", "--is-shallow-repository"]).as_deref() == Some("true") {
+    if git::is_shallow(p) {
         bail!(
             "ci: this clone is shallow and the check reads history — fetch full history (`git fetch --unshallow`; fetch-depth: 0, GIT_DEPTH: 0)"
         );
@@ -114,7 +114,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         Some(r) => {
             let mut r = r;
             for _ in 0..8 {
-                match git::opt(p, &["symbolic-ref", "-q", &r]) {
+                match git::symbolic_ref(p, &r) {
                     Some(t) if !t.is_empty() && t != r => r = t,
                     _ => break,
                 }
@@ -176,12 +176,10 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
                 format!("ci: --head {h} is not a commit — pass a branch, tag or sha")
             })?;
             let cfg = match (onto || branch.is_some()).then_some(&tip) {
-                Some(t) => {
-                    match git::opt(p, &["show", &format!("{t}:{}", crate::store::CONFIG_FILE)]) {
-                        Some(text) => crate::config::Config::from_toml(&text).ok(),
-                        None => Some(crate::config::Config::default()),
-                    }
-                }
+                Some(t) => match git::show_file(p, t, crate::store::CONFIG_FILE) {
+                    Some(text) => crate::config::Config::from_toml(&text).ok(),
+                    None => Some(crate::config::Config::default()),
+                },
                 None => None,
             };
             let Some(mut cfg) = cfg else {
@@ -196,15 +194,10 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
             cfg.require_task = setting_on(p, trunk_ref.as_deref(), "require_task");
             // Named on the trunk it was read from; a repair only if the tip changes
             // the config since it forked from that trunk.
-            let config_at = |r: &str| {
-                git::opt(
-                    p,
-                    &["rev-parse", &format!("{r}:{}", crate::store::CONFIG_FILE)],
-                )
-            };
+            let config_at = |r: &str| git::blob_id(p, r, crate::store::CONFIG_FILE);
             let repairs = trunk_ref
                 .as_deref()
-                .and_then(|t| git::opt(p, &["merge-base", &tip, t]))
+                .and_then(|t| git::merge_base_opt(p, &tip, t))
                 .is_some_and(|b| config_at(&b) != config_at(&tip));
             eprintln!(
                 "5w ci: {}'s .5w.toml is unreadable; this {} {}judged under the one it commits",
@@ -234,11 +227,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     if repo.bare
         && refname.as_ref().is_some_and(|r| *r != trunk_head)
         && git::rev(p, &trunk_head).is_none()
-        && git::opt(
-            p,
-            &["for-each-ref", "--count=1", "--format=x", "refs/heads/"],
-        )
-        .is_some_and(|o| !o.is_empty())
+        && git::any_branch(p).is_some_and(|o| !o.is_empty())
     {
         bail!(
             "this server has no {trunk_head} to judge pushes against — `git config 5w.trunk <name>` names the trunk"
@@ -299,13 +288,13 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         ),
         None => trunk_ref
             .as_ref()
-            .and_then(|t| git::opt(p, &["merge-base", t, &head])),
+            .and_then(|t| git::merge_base_opt(p, t, &head)),
     };
     let onto_trunk = refname.as_deref() == Some(format!("refs/heads/{}", repo.trunk).as_str());
     // Under the gate the trunk only moves forward: a rewind judges no commits, drops
     // landings the server has, and can reset to before the gate was turned on.
     if let Some(b) = base.as_deref().filter(|_| onto_trunk)
-        && !git::ok(p, &["merge-base", "--is-ancestor", b, &head])
+        && !git::is_ancestor(p, b, &head)
         && gate_settings(repo, &[b.to_string()])?
             .values()
             .any(|on| *on)
@@ -319,16 +308,15 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         Some(b) => format!("{b}..{head}"),
         None => head.clone(),
     };
-    let mut rev_list = vec!["rev-list", "--reverse", &span];
     // Off the trunk, what the trunk already holds (merged in) is the trunk's, not the
     // branch's. A plain range names no branch: it judges every commit in it.
     let off_trunk = branch.is_some() || (refname.is_some() && !onto_trunk);
-    if let Some(t) = trunk_ref.as_deref().filter(|_| off_trunk) {
-        rev_list.extend(["--not", t]);
-    }
     let range: Vec<String> = match &base {
         Some(b) if *b == head => vec![],
-        _ => git::git(p, &rev_list)?.lines().map(String::from).collect(),
+        _ => git::rev_list_reverse_not(p, &span, trunk_ref.as_deref().filter(|_| off_trunk))?
+            .lines()
+            .map(String::from)
+            .collect(),
     };
 
     let mut problems = Vec::new();
@@ -336,10 +324,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     // A trunk tip whose config does not parse would refuse every later push.
     if onto_trunk
         && !range.is_empty()
-        && let Some(text) = git::opt(
-            p,
-            &["show", &format!("{head}:{}", crate::store::CONFIG_FILE)],
-        )
+        && let Some(text) = git::show_file(p, &head, crate::store::CONFIG_FILE)
         && let Err(e) = crate::config::Config::from_toml(&text)
     {
         let why = match crate::config::requires_newer(&text) {
@@ -505,7 +490,7 @@ fn trunk_gate(
     }
     // One line a commit: a subject holds no newline, and the pusher's text comes
     // after the tab, where it cannot pose as another commit.
-    let log = git::git(p, &["rev-list", "--format=%H %T %P%x09%s", span])?;
+    let log = git::rev_list_shape(p, span)?;
     let mut commits: HashMap<String, Commit> = HashMap::new();
     for l in log.lines().filter(|l| !l.starts_with("commit ")) {
         let (head, subject) = l.split_once('\t').unwrap_or((l, ""));
@@ -525,7 +510,7 @@ fn trunk_gate(
     // the push. Else the first-parent line under the setting its first parent's
     // config holds, and what a merge on that line brings in, under the merge's —
     // so the push that enables it is judged from that commit on.
-    let line = git::git(p, &["rev-list", "--first-parent", span])?;
+    let line = git::first_parents(p, span)?;
     let line: Vec<&str> = line.lines().collect();
     let mut parents: Vec<String> = line.iter().filter_map(|c| first_parents(c)).collect();
     parents.extend(base.map(String::from));
@@ -543,7 +528,7 @@ fn trunk_gate(
         }
         judged.push(f.to_string());
         if commits.get(*f).is_some_and(|c| c.parents.len() > 1) {
-            let side = git::git(p, &["rev-list", &format!("{fp}..{f}")])?;
+            let side = git::rev_list(p, &format!("{fp}..{f}"))?;
             judged.extend(
                 side.lines()
                     .filter(|c| c != f && in_range.contains(c))
@@ -556,7 +541,7 @@ fn trunk_gate(
     }
 
     let queue_only = |from: &str, to: &str| -> Res<bool> {
-        let o = git::git(p, &git::pinned_diff(&["--name-only", "-z", from, to]))?;
+        let o = git::diff_names(p, from, to)?;
         Ok(o.split('\0')
             .filter(|n| !n.is_empty())
             .all(|n| n == repo.cfg.file || n == repo.cfg.archive))
@@ -573,7 +558,7 @@ fn trunk_gate(
         // The close `ship` commits on top of what it landed is that landing's
         // record: the accept edit, with the range it covers in its body.
         let n = id(k.subject.strip_prefix(&closing)?)?;
-        git::opt(p, &["log", "-1", "--format=%b", sha])
+        git::body_of(p, sha)
             .filter(|b| b.lines().any(|l| l.starts_with("Landed: ")))
             .map(|_| n)
     };
@@ -610,7 +595,7 @@ fn trunk_gate(
             [a, b] => {
                 // The tree git would make, conflicts left in: a merge that differs
                 // from it only in the queue resolved nothing but the queue.
-                let m = git::raw(p, &["merge-tree", "--write-tree", a, b], &[], None)?;
+                let m = git::merge_tree(p, a, b)?;
                 let tree = m.stdout.lines().next().unwrap_or("");
                 let tree_ok =
                     matches!(tree.len(), 40 | 64) && tree.bytes().all(|b| b.is_ascii_hexdigit());
@@ -624,10 +609,7 @@ fn trunk_gate(
     }
     let uncovered: Vec<&String> = need.into_iter().filter(|c| !covered.contains(*c)).collect();
     for (record, why) in unjudged_failures {
-        if uncovered
-            .iter()
-            .any(|u| git::ok(p, &["merge-base", "--is-ancestor", u, record]))
-        {
+        if uncovered.iter().any(|u| git::is_ancestor(p, u, record)) {
             out.push(why);
         }
     }
@@ -655,14 +637,13 @@ fn unmoved_repair(repo: &Repo, c: &str, k: &Commit) -> Option<String> {
     let [fp] = k.parents.as_slice() else {
         return None;
     };
-    let only_config = git::opt(p, &git::pinned_diff(&["--name-only", "-z", fp, c]))?
+    let only_config = git::diff_names_opt(p, fp, c)?
         .split('\0')
         .filter(|n| !n.is_empty())
         .all(|n| n == file);
-    let text = git::opt(p, &["show", &format!("{fp}:{file}")]).filter(|_| only_config)?;
+    let text = git::show_file(p, fp, file).filter(|_| only_config)?;
     let e = crate::config::Config::from_toml(&text).err()?;
-    let cfg =
-        crate::config::Config::from_toml(&git::opt(p, &["show", &format!("{c}:{file}")])?).ok()?;
+    let cfg = crate::config::Config::from_toml(&git::show_file(p, c, file)?).ok()?;
     let broken = crate::store::broken_names(p, &text, Some(fp));
     let (what, names) = lint::describe_restore(&lint::restored_name(p, fp, &broken, &cfg)?);
     Some(format!(
@@ -685,12 +666,7 @@ fn gate_settings(repo: &Repo, commits: &[String]) -> Res<HashMap<String, bool>> 
         .iter()
         .map(|c| format!("{c}:{}\n", crate::store::CONFIG_FILE))
         .collect();
-    let o = git::raw(
-        p,
-        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
-        &[],
-        Some(&input),
-    )?;
+    let o = git::object_kinds(p, &input)?;
     let read = |text: &str| says_on(text, "gate_trunk");
     let mut blobs: HashMap<String, Option<bool>> = HashMap::new();
     for (c, l) in commits.iter().zip(o.stdout.lines()) {
@@ -699,7 +675,7 @@ fn gate_settings(repo: &Repo, commits: &[String]) -> Res<HashMap<String, bool>> 
                 let b = match blobs.get(oid) {
                     Some(b) => *b,
                     None => {
-                        let text = git::git(p, &["cat-file", "blob", oid]).unwrap_or_default();
+                        let text = git::blob(p, oid).unwrap_or_default();
                         let b = read(&text);
                         blobs.insert(oid.to_string(), b);
                         b
@@ -743,7 +719,7 @@ fn says_on(text: &str, key: &str) -> Option<bool> {
 /// line that does, on when none does or there is no commit.
 pub fn setting_on(p: &std::path::Path, commit: Option<&str>, key: &str) -> bool {
     let Some(c) = commit else { return true };
-    match git::opt(p, &["show", &format!("{c}:{}", crate::store::CONFIG_FILE)]) {
+    match git::show_file(p, c, crate::store::CONFIG_FILE) {
         Some(text) => says_on(&text, key)
             .or_else(|| crate::store::last_readable_config(p, c).and_then(|t| says_on(&t, key)))
             .unwrap_or(true),
@@ -754,13 +730,13 @@ pub fn setting_on(p: &std::path::Path, commit: Option<&str>, key: &str) -> bool 
 /// The branch a `--trunk` ref names: `refs/heads/<name>`, `refs/remotes/<remote>/<name>`
 /// or a short form of either. None for a sha, a tag or a remote's HEAD: nothing to compare.
 fn trunk_ref_branch(p: &std::path::Path, given: &str) -> Option<String> {
-    let full = git::opt(p, &["rev-parse", "--symbolic-full-name", given])?;
+    let full = git::full_ref(p, given)?;
     let name = match full.strip_prefix("refs/heads/") {
         Some(n) => n.to_string(),
         None => {
             let rest = full.strip_prefix("refs/remotes/")?;
             // A remote's name may hold a slash: the longest remote that prefixes it.
-            let remotes = git::opt(p, &["remote"]).unwrap_or_default();
+            let remotes = git::remotes(p).unwrap_or_default();
             remotes
                 .lines()
                 .filter_map(|r| rest.strip_prefix(r)?.strip_prefix('/'))
@@ -774,13 +750,7 @@ fn trunk_ref_branch(p: &std::path::Path, given: &str) -> Option<String> {
 
 /// The `trunk` a commit's `.5w.toml` names, read as the config reads it.
 fn committed_trunk(p: &std::path::Path, commit: Option<&str>) -> Option<String> {
-    let text = git::opt(
-        p,
-        &[
-            "show",
-            &format!("{}:{}", commit?, crate::store::CONFIG_FILE),
-        ],
-    )?;
+    let text = git::show_file(p, commit?, crate::store::CONFIG_FILE)?;
     crate::config::Config::from_toml(&text).ok()?.trunk
 }
 
@@ -797,7 +767,7 @@ fn archive_at(repo: &Repo, rev: &str, tip: Option<&str>) -> Res<String> {
     let new = names
         .as_ref()
         .map_or(&repo.cfg.archive, |(c, _)| &c.archive);
-    if let Some(a) = git::opt(p, &["show", &format!("{rev}:{new}")]) {
+    if let Some(a) = git::show_file(p, rev, new) {
         return Ok(a);
     }
     let (Some(tip), Some((broken, Some(e)))) = (tip, names) else {
@@ -807,10 +777,8 @@ fn archive_at(repo: &Repo, rev: &str, tip: Option<&str>) -> Res<String> {
     // config gives (`store::restore_fix`), as a checkout's reads name them, on the
     // trunk they were read on.
     let t = repo.broken_at.as_ref().map_or(&repo.trunk, |(t, _)| t);
-    let at_rev = crate::store::last_accepted_config(p, tip).is_some_and(|c| {
-        c.archive != broken.archive
-            && git::ok(p, &["cat-file", "-e", &format!("{rev}:{}", c.archive)])
-    });
+    let at_rev = crate::store::last_accepted_config(p, tip)
+        .is_some_and(|c| c.archive != broken.archive && git::has_file(p, rev, &c.archive));
     let gate = || setting_on(p, Some(tip), "gate_trunk");
     let e = e.as_str();
     match at_rev
@@ -828,10 +796,7 @@ fn archive_at(repo: &Repo, rev: &str, tip: Option<&str>) -> Res<String> {
 /// with none, the defaults. Never a local branch's or the working tree's config.
 fn trunk_config(p: &std::path::Path, tip: &str) -> (crate::config::Config, Option<String>) {
     use crate::config::Config;
-    let Some(text) = git::opt(
-        p,
-        &["show", &format!("{tip}:{}", crate::store::CONFIG_FILE)],
-    ) else {
+    let Some(text) = git::show_file(p, tip, crate::store::CONFIG_FILE) else {
         return (Config::default(), None);
     };
     match Config::from_toml(&text) {
@@ -861,7 +826,7 @@ fn landing(
     in_range: &HashSet<&str>,
 ) -> Result<Vec<String>, String> {
     let p = &repo.primary;
-    let raw = git::git(p, &["cat-file", "commit", sha])?;
+    let raw = git::commit_object(p, sha)?;
     let body = raw.split_once("\n\n").map(|(_, b)| b).unwrap_or("");
     let landed: Vec<&str> = body
         .lines()
@@ -883,12 +848,12 @@ fn landing(
     }
     let tip_tree = match commits.get(tip) {
         Some(t) => t.tree.clone(),
-        None => git::git(p, &["rev-parse", &format!("{tip}^{{tree}}")])?,
+        None => git::tree_of(p, tip)?,
     };
     // A record that is its task's accept carries that edit and nothing else:
     // the queue files are the only ones it may differ from its parent in.
     if k.tree != tip_tree {
-        let names = git::git(p, &git::pinned_diff(&["--name-only", "-z", tip, sha]))?;
+        let names = git::diff_names(p, tip, sha)?;
         if !names
             .split('\0')
             .filter(|n| !n.is_empty())
@@ -897,15 +862,13 @@ fn landing(
             return Err("it changes files".into());
         }
     }
-    if git::rev(p, base).as_deref() != Some(base)
-        || base == tip
-        || !git::ok(p, &["merge-base", "--is-ancestor", base, tip])
+    if git::rev(p, base).as_deref() != Some(base) || base == tip || !git::is_ancestor(p, base, tip)
     {
         return Err(format!("{} is not below {}", short(base), short(tip)));
     }
     // Only what this push brings: a range reaching back over commits the trunk
     // already has compares a stale start, and could cover taking a landing back out.
-    let landed: Vec<String> = git::git(p, &["rev-list", &format!("{base}..{tip}")])?
+    let landed: Vec<String> = git::rev_list(p, &format!("{base}..{tip}"))?
         .lines()
         .map(String::from)
         .collect();
@@ -918,7 +881,7 @@ fn landing(
             repo.trunk
         ));
     }
-    let show = |f: &str| git::opt(p, &["show", &format!("{sha}:{f}")]).unwrap_or_default();
+    let show = |f: &str| git::show_file(p, sha, f).unwrap_or_default();
     let all: Vec<Task> = queue::parse(&show(&repo.cfg.file))
         .into_iter()
         .chain(queue::parse(&archive_at(repo, sha, trunk)?))
@@ -970,10 +933,7 @@ fn ship_check(
     // A link's blob is its target's path, which parses as an empty queue.
     let links: Vec<_> = [&cfg.file, &cfg.archive]
         .into_iter()
-        .filter(|f| {
-            git::opt(p, &["ls-tree", "--full-tree", trunk, "--", f])
-                .is_some_and(|e| e.starts_with("120000 "))
-        })
+        .filter(|f| git::tree_entry(p, trunk, f).is_some_and(|e| e.starts_with("120000 ")))
         .collect();
     if !links.is_empty() {
         for f in links {
@@ -987,7 +947,7 @@ fn ship_check(
     // A queue a broken config renamed in place, read as empty, would stop naming
     // the branch's task and pass it as unreviewed: refused with the repair, as the
     // archive is (`archive_at`), on the trunk its names were read on.
-    let queue = match git::opt(p, &["show", &format!("{trunk}:{}", cfg.file)]) {
+    let queue = match git::show_file(p, trunk, &cfg.file) {
         Some(q) => q,
         None => {
             let t = repo.broken_at.as_ref().map_or(&repo.trunk, |(t, _)| t);
@@ -1211,7 +1171,7 @@ fn accept_event(
                     git::Recorded::Commit(c) => c,
                     other => bail!("#{id}'s submitted:{s} {}", recorded_problem(&other)),
                 };
-                if !git::ok(p, &["merge-base", "--is-ancestor", &sub, &reviewed]) {
+                if !git::is_ancestor(p, &sub, &reviewed) {
                     bail!(
                         "#{id} was submitted at {}, which {} does not contain — the review predates the submit",
                         short(s),
@@ -1237,21 +1197,14 @@ fn recorded_problem(r: &git::Recorded) -> &'static str {
 /// The commit the last rejection of `id` on the trunk sent back, if the history says.
 fn rejected_at(repo: &Repo, id: u64) -> Option<String> {
     let p = &repo.primary;
-    let c = git::opt(
+    let c = git::last_matching(
         p,
-        &[
-            "log",
-            "-1",
-            "--format=%H",
-            "-E",
-            &format!("--grep=reject #{id}([^0-9]|$)"),
-            &format!("refs/heads/{}", repo.trunk),
-            "--",
-            &repo.cfg.file,
-        ],
+        &format!("refs/heads/{}", repo.trunk),
+        &format!("reject #{id}([^0-9]|$)"),
+        &repo.cfg.file,
     )
     .filter(|c| !c.is_empty())?;
-    let before = git::opt(p, &["show", &format!("{c}^:{}", repo.cfg.file)])?;
+    let before = git::show_file(p, &format!("{c}^"), &repo.cfg.file)?;
     queue::parse(&before)
         .into_iter()
         .find(|t| t.id == id)?

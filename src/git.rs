@@ -1175,3 +1175,109 @@ pub fn subject_opt(dir: &Path, commit: &str) -> Option<String> {
 pub fn delete_branch(dir: &Path, branch: &str) -> Res<()> {
     git(dir, &["branch", "-D", branch]).map(|_| ())
 }
+
+/// Whether this clone's history is cut at a boundary.
+pub fn is_shallow(dir: &Path) -> bool {
+    opt(dir, &["rev-parse", "--is-shallow-repository"]).as_deref() == Some("true")
+}
+
+/// What a symbolic ref points at, as a full ref name.
+pub fn symbolic_ref(dir: &Path, name: &str) -> Option<String> {
+    opt(dir, &["symbolic-ref", "-q", name])
+}
+
+/// `given` as git spells it in full; `None` when it names no ref.
+pub fn full_ref(dir: &Path, given: &str) -> Option<String> {
+    opt(dir, &["rev-parse", "--symbolic-full-name", given])
+}
+
+/// The blob `rev` holds at `path`, by object id.
+pub fn blob_id(dir: &Path, rev: &str, path: &str) -> Option<String> {
+    opt(dir, &["rev-parse", &format!("{rev}:{path}")])
+}
+
+/// Whether this repository has any branch at all.
+pub fn any_branch(dir: &Path) -> Option<String> {
+    opt(
+        dir,
+        &["for-each-ref", "--count=1", "--format=x", "refs/heads/"],
+    )
+}
+
+/// Every remote, one a line.
+pub fn remotes(dir: &Path) -> Option<String> {
+    opt(dir, &["remote"])
+}
+
+/// The commits of `span`, oldest first, with what the trunk already holds cut
+/// away when `not` names it.
+pub fn rev_list_reverse_not(dir: &Path, span: &str, not: Option<&str>) -> Res<String> {
+    let mut args = vec!["rev-list", "--reverse", span];
+    if let Some(t) = not {
+        args.extend(["--not", t]);
+    }
+    git(dir, &args)
+}
+
+/// The commits of `range`, newest first.
+pub fn rev_list(dir: &Path, range: &str) -> Res<String> {
+    git(dir, &["rev-list", range])
+}
+
+/// Every commit of `span` as `<sha> <tree> <parent>...\t<subject>`.
+pub fn rev_list_shape(dir: &Path, span: &str) -> Res<String> {
+    git(dir, &["rev-list", "--format=%H %T %P%x09%s", span])
+}
+
+/// One commit's body — its message past the subject.
+pub fn body_of(dir: &Path, commit: &str) -> Option<String> {
+    opt(dir, &["log", "-1", "--format=%b", commit])
+}
+
+/// The newest commit on `rev` that touched `path` and whose message matches the
+/// extended regular expression `pattern`.
+pub fn last_matching(dir: &Path, rev: &str, pattern: &str, path: &str) -> Option<String> {
+    opt(
+        dir,
+        &[
+            "log",
+            "-1",
+            "--format=%H",
+            "-E",
+            &format!("--grep={pattern}"),
+            rev,
+            "--",
+            path,
+        ],
+    )
+}
+
+/// The tree git would make of `a` and `b`, conflicts left in it.
+pub fn merge_tree(dir: &Path, a: &str, b: &str) -> Res<Out> {
+    raw(dir, &["merge-tree", "--write-tree", a, b], &[], None)
+}
+
+/// Which of the objects named on `input` this repository has, and of what kind.
+pub fn object_kinds(dir: &Path, input: &str) -> Res<Out> {
+    raw(
+        dir,
+        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        &[],
+        Some(input),
+    )
+}
+
+/// A blob's bytes, by object id.
+pub fn blob(dir: &Path, oid: &str) -> Res<String> {
+    git(dir, &["cat-file", "blob", oid])
+}
+
+/// One commit object as git stores it: its headers, then its message.
+pub fn commit_object(dir: &Path, sha: &str) -> Res<String> {
+    git(dir, &["cat-file", "commit", sha])
+}
+
+/// `diff_names`, for a caller that reads a missing end as no names.
+pub fn diff_names_opt(dir: &Path, from: &str, to: &str) -> Option<String> {
+    opt(dir, &pinned_diff(&["--name-only", "-z", from, to]))
+}
