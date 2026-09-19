@@ -87,11 +87,7 @@ pub fn hook_script(repo: &Repo, kind: &str) -> String {
 }
 
 pub fn hook_path(repo: &Repo, kind: &str) -> Res<PathBuf> {
-    let dir = git::opt(
-        &repo.primary,
-        &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
-    )
-    .ok_or("cannot find the hooks directory")?;
+    let dir = git::hooks_dir(&repo.primary).ok_or("cannot find the hooks directory")?;
     Ok(PathBuf::from(dir).join(kind))
 }
 
@@ -144,8 +140,8 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
             repo.cfg.cmd_tasks
         );
     }
-    let top = git::git(&repo.cwd, &["rev-parse", "--show-toplevel"])
-        .map_err(|_| "update-files writes into a worktree; run it inside one".to_string())?;
+    let top =
+        git::toplevel(&repo.cwd).ok_or("update-files writes into a worktree; run it inside one")?;
     let top = Path::new(&top);
     let mut changed = Vec::new();
 
@@ -415,7 +411,7 @@ pub fn version(args: &[String]) -> Res<()> {
 /// the very case self-update is for.
 fn pinned() -> Option<String> {
     let cwd = std::env::current_dir().ok()?;
-    let top = git::opt(&cwd, &["rev-parse", "--show-toplevel"])?;
+    let top = git::toplevel(&cwd)?;
     let text = fs::read_to_string(Path::new(&top).join(crate::store::CONFIG_FILE)).ok()?;
     // The last, as the config reads a key given twice.
     crate::config::requires_lines(&text).pop().map(|(_, v)| v)

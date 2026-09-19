@@ -743,3 +743,16 @@ pub fn common_dir(dir: &Path) -> Res<String> {
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
 }
+
+/// Where this repository's hooks live, absolute — `core.hooksPath` included.
+pub fn hooks_dir(dir: &Path) -> Option<String> {
+    opt(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+    )
+}
+
+/// The root of the worktree `dir` stands in; `None` outside one.
+pub fn toplevel(dir: &Path) -> Option<String> {
+    opt(dir, &["rev-parse", "--show-toplevel"])
+}
