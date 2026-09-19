@@ -39,7 +39,7 @@ impl Snap {
 }
 
 fn show(repo: &Repo, spec: &str) -> String {
-    git::raw(&repo.primary, &["show", spec], &[], None)
+    git::show_raw(&repo.primary, spec, &[])
         .ok()
         .filter(|o| o.ok)
         .map(|o| o.stdout)
@@ -109,7 +109,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
             // Read first, so a marker the checkout no longer needs goes even on
             // a commit that leaves the queue alone.
             let missed = crate::store::missed_marker_fix(repo);
-            let o = git::raw(&repo.cwd, &["diff", "--cached", "--name-only"], &env, None)?;
+            let o = git::staged_names(&repo.cwd, &env)?;
             if !o.ok {
                 return Err(format!("git diff --cached: {}", o.stderr.trim()));
             }
@@ -120,7 +120,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
             }
             let staged_entry = |name: &str| {
                 let pathspec = format!(":(top){name}");
-                let l = git::opt(&repo.cwd, &["ls-files", "-s", "--", &pathspec])?;
+                let l = git::index_entries(&repo.cwd, &pathspec)?;
                 let mut f = l.split_whitespace();
                 Some((f.next()?.to_string(), f.next()?.to_string()))
             };
@@ -129,7 +129,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
                 archive: show_index(repo, &env, &repo.cfg.archive),
             };
             // A merge being committed is judged as `lint <rev>` will judge it.
-            let merging = git::opt(&repo.cwd, &["rev-parse", "--git-path", "MERGE_HEAD"])
+            let merging = git::git_path(&repo.cwd, "MERGE_HEAD")
                 .and_then(|p| std::fs::read_to_string(repo.cwd.join(p)).ok());
             if let (Some(head), Some(m)) = (git::rev(&repo.cwd, "HEAD"), merging) {
                 let parents: Vec<String> = std::iter::once(head)
@@ -156,7 +156,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
             let mut old = at_rev(repo, head.as_deref());
             unlinked(repo, head.as_deref(), &mut old, |name| {
                 let pathspec = format!(":(top){name}");
-                git::opt(&repo.cwd, &["ls-files", "-s", "--", &pathspec])
+                git::index_entries(&repo.cwd, &pathspec)
                     .is_some_and(|l| !l.is_empty() && !l.starts_with("120000 "))
             });
             check(&repo.cfg, repo, &old, &new, None, "staged", &mut problems);
@@ -179,7 +179,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
                         None => ("..", to),
                     };
                     let spec = format!("{}{sep}{}", commit(from)?, commit(to)?);
-                    git::git(&repo.cwd, &["rev-list", "--reverse", &spec])?
+                    git::rev_list_reverse(&repo.cwd, &spec)?
                         .lines()
                         .map(String::from)
                         .collect()
@@ -198,7 +198,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
             commits_on(
                 repo,
                 &list,
-                &|c| git::ok(&repo.cwd, &["merge-base", "--is-ancestor", c, &trunk]),
+                &|c| git::is_ancestor(&repo.cwd, c, &trunk),
                 &mut problems,
             )?;
         }
@@ -228,7 +228,7 @@ pub fn commits_on(
     for c in commits {
         let c = c.as_str();
         let short = &c[..c.len().min(12)];
-        let line = git::git(&repo.cwd, &["rev-list", "--parents", "-n", "1", c])?;
+        let line = git::commit_parents(&repo.cwd, c)?;
         let parents: Vec<String> = line.split_whitespace().skip(1).map(String::from).collect();
         if parents.len() > 1 {
             let new = at_rev(repo, Some(c));
@@ -242,17 +242,7 @@ pub fn commits_on(
             );
             continue;
         }
-        let files = git::git(
-            &repo.cwd,
-            &[
-                "diff-tree",
-                "--no-commit-id",
-                "--name-only",
-                "-r",
-                "--root",
-                c,
-            ],
-        )?;
+        let files = git::changed_names(&repo.cwd, c)?;
         let files: Vec<&str> = files.lines().collect();
         unarchive_elsewhere(repo, c, short, &files, problems)?;
         if !touches_queue(&repo.cfg, &files) {
@@ -278,7 +268,7 @@ pub fn commits_on(
             tree_entry(repo, c, name).is_some_and(|(m, _)| m != LINK)
         });
         let new = at_rev(repo, Some(c));
-        let subject = git::git(&repo.cwd, &["log", "-1", "--format=%s", c])?;
+        let subject = git::subject(&repo.cwd, c)?;
         check(
             &repo.cfg,
             repo,
@@ -327,7 +317,7 @@ fn unarchive_elsewhere(
     if touches_queue(&repo.cfg, files) {
         return Ok(());
     }
-    let subject = git::git(&repo.cwd, &["log", "-1", "--format=%s", c])?;
+    let subject = git::subject(&repo.cwd, c)?;
     for id in unarchive_ids(&repo.cfg.commit_prefix, subject.trim()).unwrap_or_default() {
         out.push(format!(
             "{at} #{id}: named by an unarchive commit that does not move it from {} back to {}",
@@ -470,7 +460,7 @@ fn merge(
     let bases: Vec<Vec<[Vec<Task>; 2]>> = parents
         .iter()
         .map(|p| {
-            git::opt(&repo.cwd, &["merge-base", "--all", &parents[0], p])
+            git::merge_bases(&repo.cwd, &parents[0], p)
                 .unwrap_or_default()
                 .lines()
                 .map(|b| parse(&snap(b)))
@@ -677,7 +667,7 @@ fn committed_config_text(repo: &Repo) -> Option<(String, Committed)> {
     ]
     .iter()
     .find_map(|r| git::rev(&repo.primary, r))?;
-    let text = git::opt(&repo.primary, &["show", &format!("{tip}:{file}")])?;
+    let text = git::show_file(&repo.primary, &tip, file)?;
     let cfg = Config::from_toml(&text).map_err(|e| {
         (
             e,
@@ -786,7 +776,7 @@ fn staged_repair(repo: &Repo, err: &str, env: &[(&str, &str)]) -> Res<Repo> {
     if err.contains("requires 5w") {
         return Err(err.to_string());
     }
-    let staged = git::raw(&repo.cwd, &["show", &format!(":{file}")], env, None)?;
+    let staged = git::show_raw(&repo.cwd, &format!(":{file}"), env)?;
     let cfg = match staged.ok {
         true => Config::from_toml(&staged.stdout).ok(),
         false => Some(Config::default()),
@@ -853,7 +843,7 @@ pub(crate) fn names_to_restore(dir: &std::path::Path, tip: &str, broken: &Config
     let Some(last) = crate::store::last_accepted_config(dir, tip) else {
         return Vec::new();
     };
-    let has = |name: &str| git::ok(dir, &["cat-file", "-e", &format!("{tip}:{name}")]);
+    let has = |name: &str| git::has_file(dir, tip, name);
     let mut restores: Vec<Restore> = [
         ("file", &broken.file, &last.file),
         ("archive", &broken.archive, &last.archive),
@@ -958,7 +948,7 @@ pub(crate) fn describe_restore(restores: &[Restore]) -> (String, String) {
 
 /// A file as the index `env` names (the caller's, see `git::caller_index`) holds it.
 fn show_index(repo: &Repo, env: &[(&str, &str)], name: &str) -> String {
-    git::raw(&repo.cwd, &["show", &format!(":{name}")], env, None)
+    git::show_raw(&repo.cwd, &format!(":{name}"), env)
         .ok()
         .filter(|o| o.ok)
         .map(|o| o.stdout)
@@ -967,7 +957,7 @@ fn show_index(repo: &Repo, env: &[(&str, &str)], name: &str) -> String {
 
 /// A path's mode and blob in a commit's tree.
 fn tree_entry(repo: &Repo, rev: &str, name: &str) -> Option<(String, String)> {
-    let l = git::opt(&repo.cwd, &["ls-tree", "--full-tree", rev, "--", name])?;
+    let l = git::tree_entry(&repo.cwd, rev, name)?;
     let mut f = l.split_whitespace();
     let mode = f.next()?.to_string();
     f.next()?;
@@ -986,11 +976,7 @@ fn unlinked(repo: &Repo, old: Option<&str>, snap: &mut Snap, is_file: impl Fn(&s
         if !was_link || !is_file(name) {
             continue;
         }
-        let log = git::opt(
-            &repo.cwd,
-            &["log", "--first-parent", "--format=%H", old, "--", name],
-        )
-        .unwrap_or_default();
+        let log = git::last_touch(&repo.cwd, old, name).unwrap_or_default();
         let plain = log
             .lines()
             .map(|c| (c, tree_entry(repo, c, name)))
@@ -1362,7 +1348,7 @@ fn judge_row(
         }
     }
     if let Some(b) = &n.branch
-        && !git::ok(&repo.primary, &["check-ref-format", "--branch", b])
+        && !git::is_branch_name(&repo.primary, b)
     {
         say(id, format!("branch:{b} is not a valid branch name"));
     }
@@ -1497,12 +1483,12 @@ fn broken_note(repo: &Repo, trunk: &str) {
 fn pin_trunk(repo: &Repo, kind: &str) -> Res<String> {
     if kind == "pre-receive"
         && repo.bare
-        && git::opt(&repo.primary, &["config", "5w.trunk"]).is_none_or(|s| s.is_empty())
+        && git::config(&repo.primary, "5w.trunk").is_none_or(|s| s.is_empty())
     {
         let env = std::env::var("FIVEW_TRUNK").ok().filter(|s| !s.is_empty());
         let from = if env.is_some() { "FIVEW_TRUNK" } else { "HEAD" };
         if let Some(b) = env.or_else(|| crate::store::head_branch(&repo.primary)) {
-            git::git(&repo.primary, &["config", "5w.trunk", &b])?;
+            git::config_set(&repo.primary, "5w.trunk", &b)?;
             println!("hook: 5w.trunk = {b} (the trunk pushes are judged against; from {from})");
             return Ok(b);
         }

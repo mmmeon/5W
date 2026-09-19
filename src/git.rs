@@ -857,3 +857,87 @@ pub fn queue_log(dir: &Path, rev: &str, paths: &[&str], patch: bool) -> Res<Stri
     args.extend(paths);
     git(dir, &args)
 }
+
+/// The file `rev` holds at `path`; `None` when it holds none.
+pub fn show_file(dir: &Path, rev: &str, path: &str) -> Option<String> {
+    opt(dir, &["show", &format!("{rev}:{path}")])
+}
+
+/// `git show <spec>` as it ran, for a caller that reads the failure or needs
+/// its own environment. `spec` is a revision, or `<rev>:<path>`, or `:<path>`.
+pub fn show_raw(dir: &Path, spec: &str, env: &[(&str, &str)]) -> Res<Out> {
+    raw(dir, &["show", spec], env, None)
+}
+
+/// Whether `rev` holds anything at `path`.
+pub fn has_file(dir: &Path, rev: &str, path: &str) -> bool {
+    ok(dir, &["cat-file", "-e", &format!("{rev}:{path}")])
+}
+
+/// The names staged for commit, as `git diff --cached --name-only` prints them.
+pub fn staged_names(dir: &Path, env: &[(&str, &str)]) -> Res<Out> {
+    raw(dir, &["diff", "--cached", "--name-only"], env, None)
+}
+
+/// The index entries matching `pathspec`, `<mode> <sha> <stage>\t<name>` each.
+pub fn index_entries(dir: &Path, pathspec: &str) -> Option<String> {
+    opt(dir, &["ls-files", "-s", "--", pathspec])
+}
+
+/// The tree entry `rev` holds for exactly `name`.
+pub fn tree_entry(dir: &Path, rev: &str, name: &str) -> Option<String> {
+    opt(dir, &["ls-tree", "--full-tree", rev, "--", name])
+}
+
+/// A path inside the git directory (`MERGE_HEAD`, `hooks`), whether or not it exists.
+pub fn git_path(dir: &Path, name: &str) -> Option<String> {
+    opt(dir, &["rev-parse", "--git-path", name])
+}
+
+/// The commits of `range`, oldest first.
+pub fn rev_list_reverse(dir: &Path, range: &str) -> Res<String> {
+    git(dir, &["rev-list", "--reverse", range])
+}
+
+/// Whether `a` is an ancestor of `b` — `b` itself counts.
+pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
+    ok(dir, &["merge-base", "--is-ancestor", a, b])
+}
+
+/// Every best common ancestor of `a` and `b`, one per line.
+pub fn merge_bases(dir: &Path, a: &str, b: &str) -> Option<String> {
+    opt(dir, &["merge-base", "--all", a, b])
+}
+
+/// `<commit> <parent>...` for one commit.
+pub fn commit_parents(dir: &Path, commit: &str) -> Res<String> {
+    git(dir, &["rev-list", "--parents", "-n", "1", commit])
+}
+
+/// Every path a commit changed against its first parent, a root commit included.
+pub fn changed_names(dir: &Path, commit: &str) -> Res<String> {
+    git(
+        dir,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "--root",
+            commit,
+        ],
+    )
+}
+
+/// One commit's subject line.
+pub fn subject(dir: &Path, commit: &str) -> Res<String> {
+    git(dir, &["log", "-1", "--format=%s", commit])
+}
+
+/// The newest commit on `rev`'s first-parent line that touched `path`.
+pub fn last_touch(dir: &Path, rev: &str, path: &str) -> Option<String> {
+    opt(
+        dir,
+        &["log", "--first-parent", "--format=%H", rev, "--", path],
+    )
+}
