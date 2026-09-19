@@ -805,6 +805,11 @@ pub fn config(dir: &Path, key: &str) -> Option<String> {
     opt(dir, &["config", key])
 }
 
+/// Every value of a multi-valued config key, one per line.
+pub fn config_all(dir: &Path, key: &str) -> Option<String> {
+    opt(dir, &["config", "--get-all", key])
+}
+
 /// Every key matching `pattern`, as `<key> <value>` lines.
 pub fn config_matching(dir: &Path, pattern: &str) -> Option<String> {
     opt(dir, &["config", "--get-regexp", pattern])
@@ -1280,4 +1285,117 @@ pub fn commit_object(dir: &Path, sha: &str) -> Res<String> {
 /// `diff_names`, for a caller that reads a missing end as no names.
 pub fn diff_names_opt(dir: &Path, from: &str, to: &str) -> Option<String> {
     opt(dir, &pinned_diff(&["--name-only", "-z", from, to]))
+}
+
+/// What HEAD points at, as a full ref name; `None` when it is detached.
+pub fn head_ref(dir: &Path) -> Option<String> {
+    opt(dir, &["symbolic-ref", "-q", "HEAD"])
+}
+
+/// Whether this repository has no worktree of its own.
+pub fn is_bare(dir: &Path) -> Option<String> {
+    opt(dir, &["rev-parse", "--is-bare-repository"])
+}
+
+/// The first-parent line of `commit` that touched `path`, newest first.
+pub fn first_parents_of(dir: &Path, commit: &str, path: &str) -> Option<String> {
+    opt(dir, &["rev-list", "--first-parent", commit, "--", path])
+}
+
+/// The first-parent line below `rev`, at most `max` commits of it.
+pub fn first_parents_max(dir: &Path, rev: &str, max: usize) -> Option<String> {
+    opt(
+        dir,
+        &[
+            "rev-list",
+            "--first-parent",
+            &format!("--max-count={max}"),
+            rev,
+        ],
+    )
+}
+
+/// Whether `a` and `b` hold the same thing at `path`.
+pub fn same_at(dir: &Path, a: &str, b: &str, path: &str) -> bool {
+    ok(dir, &["diff", "--quiet", a, b, "--", path])
+}
+
+/// `git show <spec>`, for a caller that has built the spec itself.
+pub fn show_spec(dir: &Path, spec: &str) -> Option<String> {
+    opt(dir, &["show", spec])
+}
+
+/// The object `spec` names, if this repository has it and it is one object.
+pub fn verify(dir: &Path, spec: &str) -> Option<String> {
+    opt(dir, &["rev-parse", "--verify", "--quiet", spec])
+}
+
+/// Whether `rev` names a commit this repository has.
+pub fn has_commit(dir: &Path, rev: &str) -> bool {
+    ok(dir, &["cat-file", "-e", &format!("{rev}^{{commit}}")])
+}
+
+/// A blob's bytes as they are, for a caller that reads the failure.
+pub fn blob_raw(dir: &Path, oid: &str) -> Res<Out> {
+    raw(dir, &["cat-file", "blob", oid], &[], None)
+}
+
+/// The unmerged index entries for `name`, a stage each.
+pub fn unmerged_entries(dir: &Path, name: &str) -> Option<String> {
+    opt(dir, &["ls-files", "-u", "--", name])
+}
+
+/// The newest commit on `rev`'s first-parent line that touched `path`, short.
+pub fn last_touch_short(dir: &Path, rev: &str, path: &str) -> Option<String> {
+    opt(
+        dir,
+        &[
+            "log",
+            "-1",
+            "--first-parent",
+            "--format=%h",
+            rev,
+            "--",
+            path,
+        ],
+    )
+}
+
+/// Write `content` as a blob and return its object id.
+pub fn write_blob(dir: &Path, content: &str) -> Res<Out> {
+    raw(dir, &["hash-object", "-w", "--stdin"], &[], Some(content))
+}
+
+/// Stage what `input` describes, `<mode> <sha>\t<path>` a line.
+pub fn update_index_info(dir: &Path, input: &str) -> Res<Out> {
+    raw(dir, &["update-index", "--index-info"], &[], Some(input))
+}
+
+/// A step against the private index `env` names, its failure read as the
+/// caller's own git error.
+fn indexed(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Res<String> {
+    let o = raw(dir, args, env, None)?;
+    if !o.ok {
+        return Err(format!("git {}: {}", args.join(" "), o.stderr.trim()));
+    }
+    Ok(o.stdout.trim().to_string())
+}
+
+/// Fill the index `env` names from `rev`'s tree.
+pub fn read_tree(dir: &Path, rev: &str, env: &[(&str, &str)]) -> Res<String> {
+    indexed(dir, &["read-tree", rev], env)
+}
+
+/// Put one entry in that index, as `<mode>,<blob>,<path>`.
+pub fn update_index_add(dir: &Path, cacheinfo: &str, env: &[(&str, &str)]) -> Res<String> {
+    indexed(
+        dir,
+        &["update-index", "--add", "--cacheinfo", cacheinfo],
+        env,
+    )
+}
+
+/// Write that index out as a tree.
+pub fn write_tree(dir: &Path, env: &[(&str, &str)]) -> Res<String> {
+    indexed(dir, &["write-tree"], env)
 }

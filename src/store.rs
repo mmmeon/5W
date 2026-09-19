@@ -54,7 +54,7 @@ pub const CONFIG_FILE: &str = ".5w.toml";
 
 /// The branch HEAD names, even unborn: a bare repository's default branch.
 pub fn head_branch(dir: &Path) -> Option<String> {
-    git::opt(dir, &["symbolic-ref", "-q", "HEAD"])?
+    git::head_ref(dir)?
         .strip_prefix("refs/heads/")
         .filter(|b| !b.is_empty())
         .map(String::from)
@@ -73,7 +73,7 @@ fn committed_trunk(dir: &Path) -> Option<String> {
         .find(|r| git::rev(dir, r).is_some())
         .cloned()
     };
-    let head = git::opt(dir, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+    let head = git::origin_head(dir)
         .and_then(|r| r.strip_prefix("refs/remotes/origin/").map(String::from))
         .filter(|b| !b.is_empty())
         .and_then(|b| exists(&b));
@@ -86,7 +86,7 @@ fn committed_trunk(dir: &Path) -> Option<String> {
         ]
         .map(String::from),
     );
-    refs.filter_map(|r| git::opt(dir, &["show", &format!("{r}:{CONFIG_FILE}")]))
+    refs.filter_map(|r| git::show_file(dir, &r, CONFIG_FILE))
         .filter_map(|text| Config::from_toml(&text).ok()?.trunk)
         .find(|t| exists(t).is_some())
 }
@@ -100,13 +100,10 @@ pub fn last_readable_config(dir: &Path, commit: &str) -> Option<String> {
 /// The newest `.5w.toml` on `commit`'s first-parent line that `ok` accepts, as
 /// `last_readable_config` walks it.
 fn last_config_where(dir: &Path, commit: &str, ok: impl Fn(&str) -> bool) -> Option<String> {
-    let line = git::opt(
-        dir,
-        &["rev-list", "--first-parent", commit, "--", CONFIG_FILE],
-    )?;
+    let line = git::first_parents_of(dir, commit, CONFIG_FILE)?;
     // A commit that deleted the file has no config to read: walk on past it.
     line.lines()
-        .filter_map(|c| git::opt(dir, &["show", &format!("{c}:{CONFIG_FILE}")]))
+        .filter_map(|c| git::show_file(dir, c, CONFIG_FILE))
         .find(|text| ok(text))
 }
 
@@ -243,7 +240,7 @@ fn repair_config(primary: &Path, trunk: &str, bare: bool) -> Option<Config> {
     ]
     .iter()
     .find_map(|r| git::rev(primary, r))?;
-    let text = git::opt(primary, &["show", &format!("{tip}:{CONFIG_FILE}")])?;
+    let text = git::show_file(primary, &tip, CONFIG_FILE)?;
     if Config::from_toml(&text).is_ok() || crate::config::requires_newer(&text).is_some() {
         return None;
     }
@@ -310,16 +307,12 @@ impl Repo {
 
     fn open_with(mode: Broken) -> Res<Repo> {
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        let common = git::git(
-            &cwd,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )
-        .map_err(|_| "not inside a git repository".to_string())?;
+        let common =
+            git::common_dir(&cwd).map_err(|_| "not inside a git repository".to_string())?;
         let common = PathBuf::from(common);
         // A bare repository — a git server running the pre-receive hook — has no
         // working tree; the repository directory itself is where git runs.
-        let bare =
-            git::opt(&cwd, &["rev-parse", "--is-bare-repository"]).as_deref() == Some("true");
+        let bare = git::is_bare(&cwd).as_deref() == Some("true");
         let primary = if bare {
             common.clone()
         } else {
@@ -337,7 +330,7 @@ impl Repo {
             .filter(|s| !s.is_empty())
             .map(|t| (t.clone(), format!("FIVEW_TRUNK={t}")))
             .or_else(|| {
-                git::opt(&primary, &["config", "5w.trunk"])
+                git::config(&primary, "5w.trunk")
                     .filter(|s| !s.is_empty())
                     .map(|t| (t.clone(), format!("5w.trunk = {t}")))
             });
@@ -346,9 +339,7 @@ impl Repo {
             .map(|(t, _)| t.clone())
             // A server has no checkout to ask; its HEAD names the default branch.
             .or_else(|| bare.then(|| head_branch(&primary)).flatten())
-            .or_else(|| {
-                git::opt(&primary, &["config", "git-town.main-branch"]).filter(|s| !s.is_empty())
-            })
+            .or_else(|| git::config(&primary, "git-town.main-branch").filter(|s| !s.is_empty()))
             .unwrap_or_else(|| "main".into());
         let checkout = std::cell::Cell::new(false);
         let on_trunk = |t: &str| {
@@ -357,19 +348,11 @@ impl Repo {
                 .flatten()
                 .and_then(|w| fs::read_to_string(w.join(CONFIG_FILE)).ok());
             checkout.set(text.is_some());
-            text.or_else(|| {
-                git::opt(
-                    &primary,
-                    &["show", &format!("refs/heads/{t}:{CONFIG_FILE}")],
-                )
-            })
-            // A CI checkout often has the trunk only as a remote-tracking ref.
-            .or_else(|| {
-                git::opt(
-                    &primary,
-                    &["show", &format!("refs/remotes/origin/{t}:{CONFIG_FILE}")],
-                )
-            })
+            text.or_else(|| git::show_file(&primary, &format!("refs/heads/{t}"), CONFIG_FILE))
+                // A CI checkout often has the trunk only as a remote-tracking ref.
+                .or_else(|| {
+                    git::show_file(&primary, &format!("refs/remotes/origin/{t}"), CONFIG_FILE)
+                })
         };
         let mut src = on_trunk(&guess);
         let mut from_primary = src.is_none();
@@ -432,14 +415,14 @@ impl Repo {
             trunk.clone()
         } else {
             let text = if from_primary {
-                git::opt(&primary, &["show", &format!("HEAD:{CONFIG_FILE}")])
+                git::show_file(&primary, "HEAD", CONFIG_FILE)
             } else {
                 [
                     format!("refs/heads/{guess}"),
                     format!("refs/remotes/origin/{guess}"),
                 ]
                 .iter()
-                .find_map(|r| git::opt(&primary, &["show", &format!("{r}:{CONFIG_FILE}")]))
+                .find_map(|r| git::show_file(&primary, r, CONFIG_FILE))
             };
             text.and_then(|t| crate::config::parse_toml(&t).ok())
                 .and_then(|kv| said(&primary, &kv, None, "trunk"))
@@ -469,15 +452,14 @@ impl Repo {
         let e = self.broken.as_ref()?;
         let (p, t) = (&self.primary, &self.trunk);
         let trunk = git::rev(p, &format!("refs/heads/{t}"))?;
-        let show = |at: &str| git::opt(p, &["show", &format!("{at}:{CONFIG_FILE}")]);
+        let show = |at: &str| git::show_file(p, at, CONFIG_FILE);
         if show(&trunk).is_none_or(|text| Config::from_toml(&text).is_ok()) {
             return None;
         }
         let fix = format!("{CONFIG_FILE} on {t} is broken ({e}) — {}", repair_fix());
         // A conflicting merge lands nothing: a repair must merge cleanly, so one
         // that conflicts (typically forked before the break) is rebased first.
-        let Ok(merged) = git::raw(p, &["merge-tree", "--write-tree", &trunk, tip], &[], None)
-        else {
+        let Ok(merged) = git::merge_tree(p, &trunk, tip) else {
             return Some(fix);
         };
         // A conflict still writes a tree; any other failure (a git before 2.38) does not.
@@ -486,9 +468,8 @@ impl Repo {
             return Some(fix);
         }
         if !merged.ok {
-            let repairs = git::opt(p, &["merge-base", &trunk, tip]).is_some_and(|base| {
-                !git::ok(p, &["diff", "--quiet", &base, tip, "--", CONFIG_FILE])
-            });
+            let repairs = git::merge_base_opt(p, &trunk, tip)
+                .is_some_and(|base| !git::same_at(p, &base, tip, CONFIG_FILE));
             return Some(if repairs {
                 format!(
                     "{CONFIG_FILE} on {t} is broken ({e}) — the repair conflicts with {t}; rebase it onto {t}"
@@ -537,7 +518,7 @@ impl Repo {
     /// A file as the trunk's tip commits it.
     pub fn committed_file(&self, name: &str) -> Res<Option<String>> {
         let spec = format!("refs/heads/{}:{name}", self.trunk);
-        let o = git::raw(&self.primary, &["show", &spec], &[], None)?;
+        let o = git::show_raw(&self.primary, &spec, &[])?;
         Ok(o.ok.then_some(o.stdout))
     }
 
@@ -572,7 +553,7 @@ impl Repo {
         }
         // A fresh clone may have the trunk only as origin's: read the queue there.
         let spec = format!("refs/remotes/origin/{}:{name}", self.trunk);
-        Ok(git::opt(&self.primary, &["show", &spec]))
+        Ok(git::show_spec(&self.primary, &spec))
     }
 
     fn local_trunk(&self) -> bool {
@@ -705,17 +686,14 @@ impl Repo {
         if self.cfg.perennial.iter().any(|p| p == branch) {
             return true;
         }
-        let town = git::opt(
-            &self.primary,
-            &["config", "--get-all", "git-town.perennial-branches"],
-        )
-        .unwrap_or_default();
+        let town =
+            git::config_all(&self.primary, "git-town.perennial-branches").unwrap_or_default();
         if town.split_whitespace().any(|p| p == branch) {
             return true;
         }
-        git::opt(
+        git::config(
             &self.primary,
-            &["config", &format!("git-town-branch.{branch}.branchtype")],
+            &format!("git-town-branch.{branch}.branchtype"),
         )
         .as_deref()
             == Some("perennial")
@@ -788,23 +766,17 @@ struct Copies {
 }
 
 fn copies(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> Res<Copies> {
-    let old_blob = git::opt(
-        &repo.primary,
-        &["rev-parse", "--verify", "--quiet", &format!("{old}:{name}")],
-    );
+    let old_blob = git::verify(&repo.primary, &format!("{old}:{name}"));
     let committed = match &old_blob {
-        Some(b) => git::raw(&repo.primary, &["cat-file", "blob", b], &[], None)?.stdout,
+        Some(b) => git::blob_raw(&repo.primary, b)?.stdout,
         None => String::new(),
     };
     let working = checkout.and_then(|w| fs::read_to_string(w.join(name)).ok());
     let staged_blob = checkout.and_then(|w| {
-        git::opt(w, &["ls-files", "-s", "--", name])
-            .and_then(|l| l.split_whitespace().nth(1).map(String::from))
+        git::index_entries(w, name).and_then(|l| l.split_whitespace().nth(1).map(String::from))
     });
     let staged = match (&staged_blob, &old_blob) {
-        (Some(s), o) if Some(s) != o.as_ref() => {
-            Some(git::raw(&repo.primary, &["cat-file", "blob", s], &[], None)?.stdout)
-        }
+        (Some(s), o) if Some(s) != o.as_ref() => Some(git::blob_raw(&repo.primary, s)?.stdout),
         _ => None,
     };
     Ok(Copies {
@@ -877,7 +849,7 @@ fn begin(repo: &Repo) -> Res<(Lock, String, Option<PathBuf>, Copies, Copies)> {
 
 /// The mode and blob `rev` tracks at `name`.
 fn entry(repo: &Repo, rev: &str, name: &str) -> Option<(String, String)> {
-    let l = git::opt(&repo.primary, &["ls-tree", "--full-tree", rev, "--", name])?;
+    let l = git::tree_entry(&repo.primary, rev, name)?;
     let mut f = l.split_whitespace();
     let mode = f.next()?.to_string();
     f.next()?;
@@ -937,7 +909,7 @@ fn catch_up(
     };
     let text = |b: Option<String>| -> Res<String> {
         Ok(match b {
-            Some(b) => git::raw(&repo.primary, &["cat-file", "blob", &b], &[], None)?.stdout,
+            Some(b) => git::blob_raw(&repo.primary, &b)?.stdout,
             None => String::new(),
         })
     };
@@ -1018,16 +990,8 @@ fn held_commit(
     names: [&str; 2],
     staged: [&Option<String>; 2],
 ) -> Res<Option<(String, [Option<String>; 2])>> {
-    let revs = git::opt(
-        &repo.primary,
-        &[
-            "rev-list",
-            "--first-parent",
-            &format!("--max-count={CATCH_UP_DEPTH}"),
-            &format!("{old}^"),
-        ],
-    )
-    .unwrap_or_default();
+    let revs = git::first_parents_max(&repo.primary, &format!("{old}^"), CATCH_UP_DEPTH)
+        .unwrap_or_default();
     let query: String = revs
         .lines()
         .flat_map(|c| names.map(|n| format!("{c}:{n}\n")))
@@ -1035,12 +999,7 @@ fn held_commit(
     if query.is_empty() {
         return Ok(None);
     }
-    let o = git::raw(
-        &repo.primary,
-        &["cat-file", "--batch-check=%(objectname)"],
-        &[],
-        Some(&query),
-    )?;
+    let o = git::objects_present(&repo.primary, &query)?;
     let blob = |l: &str| (!l.ends_with(" missing")).then(|| l.to_string());
     let lines: Vec<&str> = o.stdout.lines().collect();
     Ok(lines
@@ -1059,15 +1018,9 @@ pub fn missed_commit_fix(repo: &Repo) -> Option<String> {
     let w = repo.trunk_checkout().ok()??;
     let old = git::rev(&repo.primary, &format!("refs/heads/{}", repo.trunk))?;
     let names = [repo.cfg.file.as_str(), repo.cfg.archive.as_str()];
-    let at = |rev: &str, n: &str| {
-        git::opt(
-            &repo.primary,
-            &["rev-parse", "--verify", "--quiet", &format!("{rev}:{n}")],
-        )
-    };
+    let at = |rev: &str, n: &str| git::verify(&repo.primary, &format!("{rev}:{n}"));
     let staged = names.map(|n| {
-        git::opt(&w, &["ls-files", "-s", "--", n])
-            .and_then(|l| l.split_whitespace().nth(1).map(String::from))
+        git::index_entries(&w, n).and_then(|l| l.split_whitespace().nth(1).map(String::from))
     });
     if staged[0].is_none() || staged == names.map(|n| at(&old, n)) {
         return None;
@@ -1139,12 +1092,7 @@ pub fn missed_marker(repo: &Repo) -> Option<Missed> {
         return Some(Missed::Stale);
     };
     let w = repo.trunk_checkout().ok()??;
-    let commit = |c: &str| {
-        git::ok(
-            &repo.primary,
-            &["cat-file", "-e", &format!("{c}^{{commit}}")],
-        )
-    };
+    let commit = |c: &str| git::has_commit(&repo.primary, c);
     let Some(tip) = git::rev(&repo.primary, &format!("refs/heads/{}", repo.trunk)) else {
         return Some(Missed::Stale);
     };
@@ -1154,7 +1102,7 @@ pub fn missed_marker(repo: &Repo) -> Option<Missed> {
     let names = [repo.cfg.file.as_str(), repo.cfg.archive.as_str()];
     // A file a side lacks reads as empty.
     let blob = |dir: &Path, spec: String| {
-        git::raw(dir, &["cat-file", "blob", &spec], &[], None)
+        git::blob_raw(dir, &spec)
             .ok()
             .filter(|o| o.ok)
             .map(|o| o.stdout)
@@ -1211,7 +1159,7 @@ fn update_index(w: &Path, entries: &[(&str, &str)]) -> Res<()> {
         .iter()
         .map(|(name, blob)| format!("100644 {blob}\t{}\n", quote_path(name)))
         .collect();
-    let o = git::raw(w, &["update-index", "--index-info"], &[], Some(&input))?;
+    let o = git::update_index_info(w, &input)?;
     if !o.ok {
         bail!("git update-index --index-info: {}", o.stderr.trim());
     }
@@ -1251,7 +1199,7 @@ fn row(texts: [&str; 2], id: u64) -> Option<(usize, Option<String>, Vec<String>)
 /// markers in the working file.
 pub fn refuse_unmerged(repo: &Repo, checkout: &Path) -> Res<()> {
     for name in [&repo.cfg.file, &repo.cfg.archive] {
-        if git::opt(checkout, &["ls-files", "-u", "--", name]).is_some_and(|l| !l.is_empty()) {
+        if git::unmerged_entries(checkout, name).is_some_and(|l| !l.is_empty()) {
             bail!(
                 "{name} has an unresolved conflict in {}; resolve it (git add) first",
                 checkout.display()
@@ -1290,7 +1238,7 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
     let Some((_, blob)) = entry(repo, old, name).filter(|(m, _)| m == "120000") else {
         return Ok(());
     };
-    let to = git::git(&repo.primary, &["cat-file", "blob", &blob])?;
+    let to = git::blob(&repo.primary, &blob)?;
     let at = normalize(&Path::new(name).parent().unwrap_or(Path::new("")).join(&to));
     let (git_c, name_p) = in_checkout(checkout, name);
     let name_w = shell_word(name);
@@ -1301,19 +1249,7 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
         // First parent: a merge that took the link from a side branch is where
         // the trunk's own queue ends, not the side commit, whose parent predates
         // rows the trunk added meanwhile.
-        let by = git::opt(
-            &repo.primary,
-            &[
-                "log",
-                "-1",
-                "--first-parent",
-                "--format=%h",
-                old,
-                "--",
-                name,
-            ],
-        )
-        .unwrap_or_default();
+        let by = git::last_touch_short(&repo.primary, old, name).unwrap_or_default();
         // `~1`, not `^`: a shell with extended globbing reads `^` itself.
         let before = format!("{by}~1");
         let restorable = !by.is_empty()
@@ -1350,7 +1286,7 @@ fn refuse_working_link(repo: &Repo, checkout: &Path, old: &str, name: &str) -> R
         return Ok(());
     };
     let (git_c, name_p) = in_checkout(Some(checkout), name);
-    let fix = if git::ok(&repo.primary, &["cat-file", "-e", &format!("{old}:{name}")]) {
+    let fix = if git::has_file(&repo.primary, old, name) {
         format!(
             "rm {name_p} && {git_c} checkout {} -- {}",
             shell_word(&repo.trunk),
@@ -1758,40 +1694,24 @@ fn write(
         let index = repo.common.join(format!("{INDEX}{}", std::process::id()));
         let idx = index.to_string_lossy().into_owned();
         let env = [("GIT_INDEX_FILE", idx.as_str())];
-        let run = |args: &[&str]| -> Res<String> {
-            let o = git::raw(&repo.primary, args, &env, None)?;
-            if !o.ok {
-                bail!("git {}: {}", args.join(" "), o.stderr.trim());
-            }
-            Ok(o.stdout.trim().to_string())
-        };
         let mut blobs = Vec::new();
         let result = (|| -> Res<String> {
-            run(&["read-tree", old])?;
+            git::read_tree(&repo.primary, old, &env)?;
             for (c, new, _, _) in &changes {
                 if c.old_blob.is_none() && new.is_empty() {
                     blobs.push(None);
                     continue;
                 }
                 let b = hash_blob(repo, new)?;
-                run(&[
-                    "update-index",
-                    "--add",
-                    "--cacheinfo",
-                    &format!("100644,{b},{}", c.name),
-                ])?;
+                git::update_index_add(&repo.primary, &format!("100644,{b},{}", c.name), &env)?;
                 blobs.push(Some(b));
             }
-            let tree = run(&["write-tree"])?;
+            let tree = git::write_tree(&repo.primary, &env)?;
             git::commit_tree(&repo.primary, &tree, old, message, &[])
         })();
         let _ = fs::remove_file(&index);
         let commit = result?;
-        git::git(
-            &repo.primary,
-            &["update-ref", "-m", subject, &trunk_ref, &commit, old],
-        )
-        .map_err(|e| {
+        git::update_ref(&repo.primary, &trunk_ref, &commit, old, subject).map_err(|e| {
             format!(
                 "{} moved while this ran; nothing written, retry ({e})",
                 repo.trunk
@@ -2171,12 +2091,7 @@ fn mirror_index(repo: &Repo, w: &Path, changes: &[Change], blobs: &[Option<Strin
 }
 
 fn hash_blob(repo: &Repo, content: &str) -> Res<String> {
-    let o = git::raw(
-        &repo.primary,
-        &["hash-object", "-w", "--stdin"],
-        &[],
-        Some(content),
-    )?;
+    let o = git::write_blob(&repo.primary, content)?;
     if !o.ok {
         bail!("git hash-object: {}", o.stderr.trim());
     }
