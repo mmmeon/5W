@@ -727,3 +727,19 @@ pub fn commit_tree(
     }
     Ok(o.stdout.trim().to_string())
 }
+
+// --- named operations -------------------------------------------------------
+//
+// Every git argv this project runs lives in this file. Elsewhere a caller asks
+// for an operation by name — `config(dir, key)`, not `["config", key]` — so the
+// set of things 5W asks of a version-control system is a list one can read,
+// and a second system can be put behind it (#21). Each returns exactly what
+// its argv returned, so a call site changes in spelling only.
+
+/// The common git directory, absolute: one directory shared by every worktree.
+pub fn common_dir(dir: &Path) -> Res<String> {
+    git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+}

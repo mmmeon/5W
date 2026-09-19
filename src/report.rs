@@ -33,10 +33,7 @@ const DEFAULT_REPO: &str = "mmmeon/5W";
 
 pub fn dir() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
-    let common = git::opt(
-        &cwd,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
+    let common = git::common_dir(&cwd).ok()?;
     Some(PathBuf::from(common).join("5w"))
 }
 
