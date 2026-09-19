@@ -556,11 +556,20 @@ fn trunk_gate(
             .all(|n| n == repo.cfg.file || n == repo.cfg.archive))
     };
     let prefix = format!("{}: land #", repo.cfg.commit_prefix);
-    let record_of = |k: &Commit| -> Option<String> {
-        k.subject
-            .strip_prefix(&prefix)
-            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            .map(String::from)
+    let closing = format!("{}: accept #", repo.cfg.commit_prefix);
+    let record_of = |sha: &str, k: &Commit| -> Option<String> {
+        let id = |n: &str| {
+            (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.to_string())
+        };
+        if let Some(n) = k.subject.strip_prefix(&prefix) {
+            return id(n);
+        }
+        // The close `ship` commits on top of what it landed is that landing's
+        // record: the accept edit, with the range it covers in its body.
+        let n = id(k.subject.strip_prefix(&closing)?)?;
+        git::opt(p, &["log", "-1", "--format=%b", sha])
+            .filter(|b| b.lines().any(|l| l.starts_with("Landed: ")))
+            .map(|_| n)
     };
     let mut covered: HashSet<String> = HashSet::new();
     // A record the gate does not judge (its first parent has the gate off) still
@@ -571,7 +580,7 @@ fn trunk_gate(
     let mut unjudged_failures: Vec<(&String, String)> = Vec::new();
     for c in range.iter().filter(|c| !judged_set.contains(c.as_str())) {
         let Some(k) = commits.get(c) else { continue };
-        let Some(id) = record_of(k) else { continue };
+        let Some(id) = record_of(c, k) else { continue };
         match landing(repo, tip, c, k, &id, &commits, &in_range) {
             Ok(landed) => covered.extend(landed),
             Err(why) => unjudged_failures.push((
@@ -583,7 +592,7 @@ fn trunk_gate(
     let mut need: Vec<&String> = Vec::new();
     for c in &judged {
         let Some(k) = commits.get(c) else { continue };
-        if let Some(id) = record_of(k) {
+        if let Some(id) = record_of(c, k) {
             match landing(repo, tip, c, k, &id, &commits, &in_range) {
                 Ok(landed) => covered.extend(landed),
                 Err(why) => out.push(format!("{}: land #{id} covers nothing — {why}", short(c))),
@@ -870,8 +879,17 @@ fn landing(
         Some(t) => t.tree.clone(),
         None => git::git(p, &["rev-parse", &format!("{tip}^{{tree}}")])?,
     };
+    // A record that is its task's accept carries that edit and nothing else:
+    // the queue files are the only ones it may differ from its parent in.
     if k.tree != tip_tree {
-        return Err("it changes files".into());
+        let names = git::git(p, &git::pinned_diff(&["--name-only", "-z", tip, sha]))?;
+        if !names
+            .split('\0')
+            .filter(|n| !n.is_empty())
+            .all(|n| n == repo.cfg.file || n == repo.cfg.archive)
+        {
+            return Err("it changes files".into());
+        }
     }
     if git::rev(p, base).as_deref() != Some(base)
         || base == tip
@@ -1195,7 +1213,7 @@ fn accept_event(
                     );
                 }
             }
-            crate::tasks::accept_one(repo, id, Some(&reviewed), false)?
+            crate::tasks::accept_one(repo, id, Some(&reviewed), false, None)?
         }
     }
     Ok(())

@@ -3,6 +3,10 @@
 //! Every refusal happens before anything irreversible, and names the command
 //! that fixes it. Beyond the shell version:
 //!
+//! - **Ship closes what it lands.** A row still `[~]` is held to what was
+//!   submitted, landed, and then accepted by a commit on top of the landing, so
+//!   the trunk never moves under the branch and `reviewed:` names a commit the
+//!   trunk holds. Under `gate_trunk` that close is the landing record.
 //! - **The reviewed change is the change that lands.** `accept` records the
 //!   commit it reviewed; ship compares the patch-id of what the branch adds now
 //!   against what it added then. A clean rebase passes; a commit added after the
@@ -28,7 +32,10 @@ usage: 5w ship [<branch> | --accepted] [--sync] [--squash] [-m <message>] [--dis
   --sync     rebase the branch's own commits onto the trunk first, in its worktree
   --squash   land one commit (message from -m, or composed from the branch's commits)
   --discard-ignored   delete gitignored files in the branch's worktree with it
-  --force    override the review gate only — never the safety checks";
+  --force    override the review gate only — never the safety checks
+
+ship lands a submitted task's branch and closes its row on top of it; an accepted row lands as it
+is. Behind the trunk by queue commits alone, it rebases without being asked.";
 
 struct Opts {
     sync: bool,
@@ -302,22 +309,38 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             "ship: no task references {branch} — shipping unreviewed"
         ));
     }
-    let unaccepted: Vec<_> = rows.iter().filter(|t| t.state != State::Done).collect();
-    if !unaccepted.is_empty() {
-        if !force {
-            let list: Vec<String> = unaccepted
-                .iter()
-                .map(|t| format!("#{} [{}]", t.id, t.state.mark()))
-                .collect();
-            bail!(
-                "not accepted: {} — review `git diff {trunk}...{branch}`, then `{tasks} accept <id>` or `reject`",
-                list.join("; ")
-            );
+    // A submitted row is closed by this ship, once the fast-forward has landed
+    // it: the reviewer is whoever runs ship, and nothing moved the trunk under
+    // the branch, so there is nothing to rebase. An accepted row lands as it
+    // always did. A row nobody submitted is nobody's to land.
+    let list = |ts: &[&queue::Task]| -> String {
+        ts.iter()
+            .map(|t| format!("#{} [{}]", t.id, t.state.mark()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let open: Vec<_> = rows.iter().filter(|t| t.state == State::Open).collect();
+    let review: Vec<_> = rows.iter().filter(|t| t.state == State::Review).collect();
+    let mut closing = None;
+    if force {
+        if !open.is_empty() || !review.is_empty() {
+            notices.push(format!(
+                "ship: --force — shipping {} unaccepted task(s)",
+                open.len() + review.len()
+            ));
         }
-        notices.push(format!(
-            "ship: --force — shipping {} unaccepted task(s)",
-            unaccepted.len()
-        ));
+    } else if !open.is_empty() {
+        bail!(
+            "never submitted: {} — whoever did the work runs `{tasks} submit <id> {branch}` (--force ships unreviewed)",
+            list(&open)
+        );
+    } else if review.len() > 1 {
+        bail!(
+            "{} name branch:{branch} — `{tasks} accept <id>` all but one, and ship closes that one",
+            list(&review)
+        );
+    } else {
+        closing = review.first().map(|t| t.id);
     }
 
     // --- preflight ------------------------------------------------------------------
@@ -368,6 +391,19 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
 
     // Before anything rewrites the branch, and again after a rebase has.
     let behind = !git::ok(p, &["merge-base", "--is-ancestor", trunk, &branch]);
+    // Behind only by queue commits is the ordinary state of a branch: its own
+    // submit moved the trunk. A branch carries no queue changes, so replaying it
+    // over them cannot conflict, and what lands is verified again afterwards —
+    // so ship syncs without being asked, and only for that.
+    let queue_ahead = behind && {
+        let base = git::git(p, &["merge-base", trunk, &branch])?;
+        let names = git::git(p, &git::pinned_diff(&["--name-only", "-z", &base, trunk]))?;
+        names
+            .split('\0')
+            .filter(|n| !n.is_empty())
+            .all(|n| n == repo.cfg.file || n == repo.cfg.archive)
+    };
+    let sync = sync || queue_ahead;
     let mut authorised = verify_reviewed(
         repo,
         &all,
@@ -392,6 +428,9 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             )
         };
         crate::lint::say_note();
+        if queue_ahead {
+            println!("ship: {trunk} is ahead only by queue commits");
+        }
         let before = git::rev(p, &format!("refs/heads/{branch}")).ok_or("cannot resolve branch")?;
         let o = match sync_upstream(repo, &all, &before)? {
             Some(up) => {
@@ -473,6 +512,17 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         }
     }
 
+    // The record a close carries under the gate, built before anything moves:
+    // after the fast-forward a refusal would leave the code landed.
+    let gating = repo.cfg.gate_trunk || record;
+    let trailer = match closing.is_some() && gating {
+        true => Some(format!(
+            "Landed: {trunk_sha}..{land}\nChange: {}",
+            git::change_id(p, &trunk_sha, &land)?
+        )),
+        false => None,
+    };
+
     // --- fast-forward first: until it succeeds nothing has changed ------------------------
     crate::lint::say_note();
     let ff = match &trunk_wt {
@@ -509,7 +559,31 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         println!("ship: squashed into {}", short(&land));
     }
     let mut landed = land.clone();
-    if repo.cfg.gate_trunk || record {
+    if let Some(id) = closing {
+        // The close goes on top of the code, so the trunk never moved under the
+        // branch and what it records as reviewed is on the trunk. Under the gate
+        // this very commit is the landing record: one commit, not two.
+        match crate::tasks::accept_one(repo, id, Some(&tip), false, trailer.as_deref()) {
+            Ok(()) => {
+                landed = git::rev(p, &format!("refs/heads/{trunk}")).unwrap_or(landed);
+                if gating && !git::ok(p, &["merge-base", "--is-ancestor", &tip, &land]) {
+                    println!(
+                        "ship: the server needs #{id}'s reviewed commit: keep its branch pushed, or `git push <remote> {trunk} {tip}:refs/5w/reviewed/{id}`"
+                    );
+                }
+            }
+            Err(e) => eprintln!(
+                "ship: {branch} landed, but #{id} did not close ({e}); `{tasks} accept {id} --at {}`{}",
+                short(&tip),
+                match gating {
+                    true => format!(
+                        " — a push of {trunk} is refused until it does (README: gate_trunk)"
+                    ),
+                    false => String::new(),
+                }
+            ),
+        }
+    } else if gating {
         match &authorised {
             Some((id, reviewed)) => match record_landing(repo, *id, &trunk_sha, &land) {
                 Ok(r) => {
@@ -675,8 +749,17 @@ fn verify_reviewed(
             notices.push(n);
         }
     };
-    for t in rows.iter().filter(|t| t.state == State::Done) {
-        match &t.reviewed {
+    for t in rows
+        .iter()
+        .filter(|t| matches!(t.state, State::Done | State::Review))
+    {
+        // An accepted row is held to the commit it recorded as reviewed; a
+        // submitted one, which this ship is about to accept, to what was
+        // submitted. Either way the change that lands is the change that was
+        // read, and the row records the commit that landed it.
+        let pending = t.state == State::Review;
+        match if pending { &t.submitted } else { &t.reviewed } {
+            None if pending => say!("ship: closing #{} (no submitted commit recorded)", t.id),
             None => say!(
                 "ship: authorised by #{} via:{} (no reviewed commit recorded)",
                 t.id,
@@ -685,7 +768,12 @@ fn verify_reviewed(
             Some(r) => {
                 let why = match git::recorded(p, r) {
                     git::Recorded::Commit(c) if c == tip => {
-                        say!("ship: authorised by #{} via:review at {}", t.id, short(r));
+                        match pending {
+                            true => say!("ship: closing #{} as submitted at {}", t.id, short(r)),
+                            false => {
+                                say!("ship: authorised by #{} via:review at {}", t.id, short(r))
+                            }
+                        }
                         authorised.get_or_insert((t.id, c));
                         continue;
                     }
@@ -700,30 +788,39 @@ fn verify_reviewed(
                     Ok(c) => c,
                     Err(why) if force => {
                         note(format!(
-                            "ship: #{}'s reviewed:{} {why}; --force",
+                            "ship: #{}'s {}:{} {why}; --force",
                             t.id,
+                            if pending { "submitted" } else { "reviewed" },
                             short(r)
                         ));
                         continue;
                     }
                     Err(why) => bail!(
-                        "#{} was reviewed at {}, which {why}; re-review, then `{tasks} accept {} --force --at {branch}`",
+                        "#{} was {} at {}, which {why}; re-read {branch}, then `{tasks} accept {} --force --at {branch}`",
                         t.id,
+                        if pending { "submitted" } else { "reviewed" },
                         short(r),
                         t.id
                     ),
                 };
                 let now = git::change_id(p, trunk, &tip)?;
                 let then = git::change_id(p, trunk, &reviewed)?;
+                // What a close records as reviewed is the commit that lands,
+                // not the older one it was read at: after a rebase that is the
+                // tip, and it is on the trunk the moment the close commits.
+                let record = match pending {
+                    true => tip.clone(),
+                    false => reviewed.clone(),
+                };
                 if now == then {
-                    authorised.get_or_insert((t.id, reviewed.clone()));
+                    authorised.get_or_insert((t.id, record.clone()));
                     say!(
                         "ship: authorised by #{} via:review at {} (rebased since; same change)",
                         t.id,
                         short(r)
                     );
                 } else if let Some(under) = landed_under(repo, all, &reviewed, &now, trunk, true)? {
-                    authorised.get_or_insert((t.id, reviewed.clone()));
+                    authorised.get_or_insert((t.id, record.clone()));
                     say!(
                         "ship: authorised by #{} via:review at {} (on #{under}, which landed; same change)",
                         t.id,
@@ -731,10 +828,24 @@ fn verify_reviewed(
                     );
                 } else if force {
                     note(format!(
-                        "ship: #{}'s branch changed since review at {}; --force",
+                        "ship: #{}'s branch changed since {} at {}; --force",
                         t.id,
+                        if pending {
+                            "it was submitted"
+                        } else {
+                            "review"
+                        },
                         short(r)
                     ));
+                } else if pending {
+                    // Commits added after the submit were never read: land them
+                    // only once someone has, and says so.
+                    bail!(
+                        "{branch} gained commits after #{} was submitted at {}: `git log {r}..{branch}`; once reviewed, `{tasks} accept {id} --at {branch}`, then ship",
+                        t.id,
+                        short(r),
+                        id = t.id
+                    );
                 } else {
                     bail!(
                         "{branch} is not the change #{} accepted at {}: `git range-diff {trunk}...{r} {trunk}...{branch}`; re-review with `{tasks} open {id}`, submit, accept",

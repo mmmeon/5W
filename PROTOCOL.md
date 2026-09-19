@@ -61,12 +61,16 @@ Never:
 - Several edits may share one commit (`5w batch`), each row edited at most once in it. Its subject
   names every row it changes and no other, `chore(tasks): <verb> #<id>, <verb> #<id>`; its body
   holds each edit's message.
-- A branch lands only after its row is `[x] via:review`, by fast-forward, and only if what it adds
-  is still exactly what was reviewed at `reviewed:`. Anything added after review needs a fresh
-  submit and accept.
+- A branch lands by fast-forward, and only if what it adds is still exactly what was read: what
+  `reviewed:` holds for an accepted row, what `submitted:` holds for one still `[~]`. Anything
+  added after that needs a fresh submit, or an accept of what is there now. Its row is
+  `[x] via:review` by the end of the push that lands it — the accept may be the commit that
+  follows the landing on the trunk, and then `reviewed:` names the commit that landed.
 - With `gate_trunk = true`, a landing is followed on the trunk by an empty commit
   `chore(tasks): land #<id>` whose body is `Landed: <trunk before>..<landed tip>` (full shas) and
-  `Change: <change id>`. Its task is `[x] via:review`, the range holds only commits new in the push,
+  `Change: <change id>`; where the accept follows the landing it is that record, a commit
+  `chore(tasks): accept #<id>` with the same body, differing from the landed tip in the queue files
+  alone. Its task is `[x] via:review`, the range holds only commits new in the push,
   and it adds exactly what `reviewed:` added. A push to the trunk is refused when it brings code no
   such record covers, or deletes or rewinds the trunk. This ties code to an accepted row, not to a reviewer
   other than the pusher: whoever may push an accept can accept their own change.

@@ -94,10 +94,17 @@ cd "$(5w wt path faces/header)"
 5w submit 14                    # worker: hands it back; records the tip
 
 5w review                       # supervisor: diffstat, drift since submit, the checklist
-5w accept 14                    # records the reviewed commit — or:
+5w ship faces/header            # verify, fast-forward, close the row, clean up — or:
 5w reject 14 the parser drops the | case    # back to open, reason attached
-5w ship faces/header --sync     # rebase, verify, fast-forward, clean up
+5w accept 14                    # records the reviewed commit, to ship later
 ```
+
+**Ship closes what it lands.** A branch whose row is still `[~]` is checked against what was
+submitted, landed, and *then* closed by a commit on top of it: the reviewer is whoever runs ship,
+and `reviewed:` names the commit that landed, which is on the trunk for anyone to read. `accept`
+stays for a reviewer who is not the one shipping — a restricted lane, a landing that waits on a
+machine — and ship lands an already-accepted row exactly as before. Neither closes a row someone
+never submitted; both refuse a branch that gained commits after it was read.
 
 A round of reviews batches: `5w accept 14 15 16` accepts each in turn — every check, one commit
 each — and stops at the first refusal, naming what was accepted and what was not tried (`--at`
@@ -239,6 +246,11 @@ Landed: <trunk before>..<what landed>
 Change: <the change id ship compared>
 ```
 
+Where ship closes the row it landed, that close **is** the record — one commit, not two: the same
+body under the subject `chore(tasks): accept #11`, differing from what landed in the queue files
+alone. The server holds it to every check below, and reads the row it names from its own tree, so
+the accept it carries is the accept the record stands on.
+
 and `5w ci --ref refs/heads/<trunk>` — the pre-receive hook, a push job — reports every commit the
 push brings to the trunk that no record in the push covers. The record is where to look, not
 evidence: the server recomputes everything from the pushed objects, and `Change:` is for a reader.
@@ -282,10 +294,17 @@ commits; merge instead, or ship again.
   push job goes red after the fact, which only a server hook prevents. Coverage is of the range's
   net change, as ship's check is, and one accepted change may land more than once.
 
-**Ship refuses before it acts**, naming the fix: trunk or perennial branch; not accepted; stacked on
-an unshipped parent (ship the bottom first; children are reparented after); behind the trunk (use
-`--sync`); a dirty branch worktree; tracked changes in the trunk's checkout (uncommitted queue rows
-excepted). Untracked strays do not block it.
+**Ship refuses before it acts**, naming the fix: trunk or perennial branch; a row nobody submitted,
+or more than one row still `[~]` on the branch; stacked on
+an unshipped parent (ship the bottom first; children are reparented after); behind the trunk by
+anything but queue commits (use `--sync`); a dirty branch worktree; tracked changes in the trunk's
+checkout (uncommitted queue rows excepted). Untracked strays do not block it.
+
+**Behind by queue commits alone, ship syncs itself.** A branch's own submit moves the trunk, so it
+is behind before anyone reviews it — and a branch carries no queue changes, so replaying it over a
+submit, an accept or an archive can conflict with nothing. Ship says the trunk is ahead only by
+queue commits, rebases, and verifies the change again afterwards as `--sync` does. Behind by code,
+it still refuses and names `--sync`: that replay is one to ask for.
 
 **Removing a worktree deletes its gitignored files**, so ship lists them and refuses — an
 extraction's output or a local database dies silently otherwise. Symlinks `wt` made and anything
@@ -663,7 +682,9 @@ The queue is read by agents, so every read is priced in tokens.
   ends `…(+53 chars: 5w show 14)`), no headers, one-line
   refusals naming the fix (a usage mistake points at `5w <cmd> --help` rather than printing the
   usage; git's own stderr is folded onto the line). `FIVEW_AGENT=0` or `--full` gives the human layout. `ready`'s summary
-  line ends with the next step (`→ 5w delegate 14`) and `review` closes with `→ 5w accept 14`, as
+  line ends with the next step (`→ 5w delegate 14`) and `review` closes with the one that lands and
+  closes the first submitted row, `→ 5w ship faces/header` (`→ 5w accept 14` for a row with no
+  branch to ship), as
   `next` does; `--json` and `--ids` carry no hint.
 - **`--json`**, **`--ids`**, **`--limit N`** on every list; **`5w next [filters]`** returns just the
   first ready task with its body. A list's `--json` prints one object per line with what its text

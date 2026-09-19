@@ -1469,7 +1469,7 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
     // Tasks whose submitted: names no one commit: a plain accept refuses them.
     let mut unclear = Vec::new();
     for t in q.tasks.iter().filter(|t| t.state == State::Review) {
-        found = found.or(Some(t.id));
+        found = found.or(Some((t.id, t.branch.clone())));
         if o.ids {
             println!("{}", t.id);
             continue;
@@ -1546,12 +1546,14 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
     if o.json || o.ids {
         return Ok(());
     }
-    match found {
-        Some(id) if unclear.contains(&id) => println!(
+    match &found {
+        Some((id, _)) if unclear.contains(id) => println!(
             "→ once #{id} is reviewed: {} accept {id} --at <the commit you reviewed>",
             repo.cfg.cmd_tasks
         ),
-        Some(id) => println!("→ {} accept {id}", repo.cfg.cmd_tasks),
+        // Ship is the one step: it verifies, lands and closes the row.
+        Some((_, Some(b))) => println!("→ {} {b}", repo.cfg.cmd_ship),
+        Some((id, None)) => println!("→ {} accept {id}", repo.cfg.cmd_tasks),
         None => println!("(nothing submitted)"),
     }
     let checklist = &repo.cfg.checklist;
@@ -1596,7 +1598,7 @@ fn accept(repo: &Repo, args: &[String]) -> Res<()> {
     // first refusal stops the rest, as ship does: what follows may depend on it.
     let mut accepted: Vec<u64> = Vec::new();
     for (n, &id) in ids.iter().enumerate() {
-        if let Err(e) = accept_one(repo, id, at.as_deref(), force) {
+        if let Err(e) = accept_one(repo, id, at.as_deref(), force, None) {
             // In a batch nothing is committed, so there is nothing to tally.
             if ids.len() == 1 || store::batching() {
                 return Err(e);
@@ -1616,7 +1618,13 @@ fn accept(repo: &Repo, args: &[String]) -> Res<()> {
     Ok(())
 }
 
-pub fn accept_one(repo: &Repo, id: u64, at: Option<&str>, force: bool) -> Res<()> {
+pub fn accept_one(
+    repo: &Repo,
+    id: u64,
+    at: Option<&str>,
+    force: bool,
+    trailer: Option<&str>,
+) -> Res<()> {
     let tasks = &repo.cfg.cmd_tasks;
     let q = Q::load(repo)?;
     let t = q.get(id)?;
@@ -1681,7 +1689,12 @@ pub fn accept_one(repo: &Repo, id: u64, at: Option<&str>, force: bool) -> Res<()
         }
     }
     let sha = reviewed.clone();
-    let msg = format!("{}: accept #{id}", repo.cfg.commit_prefix);
+    // `ship` closes a task in the commit that records its landing: one commit,
+    // the accept edit with the range and change id it covers in its body.
+    let msg = match trailer {
+        Some(t) => format!("{}: accept #{id}\n\n{t}", repo.cfg.commit_prefix),
+        None => format!("{}: accept #{id}", repo.cfg.commit_prefix),
+    };
     let done = repo.cfg.done_section.clone();
     let seen = (t.state, t.submitted.clone(), t.branch.clone());
     store::transact(

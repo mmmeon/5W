@@ -219,14 +219,137 @@ fn full_loop_add_submit_accept_ship() {
         );
     }
 
-    // Accept moved main, so the branch is behind: ship says so, --sync fixes it.
-    assert!(r.fails(&r.main, &["ship", "core/thing"]).contains("--sync"));
-    let out = r.ok(&r.main, &["ship", "core/thing", "--sync"]);
+    // The submit and the accept moved main, but only by queue commits: ship
+    // replays the branch over them unasked, and lands what was reviewed.
+    let out = r.ok(&r.main, &["ship", "core/thing"]);
+    assert!(out.contains("ahead only by queue commits"), "{out}");
     assert!(out.contains("rebased since; same change"), "{out}");
     assert!(r.main.join("thing.txt").exists());
     assert!(!wt.exists());
     assert_eq!(r.git(&r.main, &["branch", "--list", "core/thing"]), "");
     assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    r.lint_history();
+}
+
+/// The common path once nobody accepts first: the trunk never moves under the
+/// branch, so ship fast-forwards the submitted commit itself and commits the
+/// accept on top of what landed.
+#[test]
+fn ship_closes_a_submitted_task_after_the_fast_forward() {
+    let r = Repo::new("shipcloses");
+    r.ok(&r.main, &["add", "write the thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    let before = r.git(&r.main, &["rev-parse", "main"]);
+
+    // No accept, and no --sync: the only thing the trunk gained is the submit
+    // itself, so ship replays over it and closes the row on what landed.
+    let out = r.ok(&r.main, &["ship", "core/thing"]);
+    assert!(out.contains("ahead only by queue commits"), "{out}");
+    assert!(out.contains("#1 accepted"), "{out}");
+    assert!(r.main.join("thing.txt").exists());
+    assert!(!wt.exists());
+    assert_eq!(r.git(&r.main, &["branch", "--list", "core/thing"]), "");
+
+    // Two commits: the code, then the close on top of it, touching only the
+    // queue. What the row records as reviewed is the commit that landed — on
+    // the trunk, where the server and a later ship can both read it.
+    assert_eq!(
+        r.git(
+            &r.main,
+            &["rev-list", "--count", &format!("{before}..main")]
+        ),
+        "2"
+    );
+    let code = r.git(&r.main, &["rev-parse", "main~1"]);
+    let l = r.line(1);
+    assert!(
+        l.starts_with("- [x] #1")
+            && l.contains("via:review")
+            && l.contains(&format!("reviewed:{code}")),
+        "{l}"
+    );
+    let head = r.git(&r.main, &["rev-parse", "main"]);
+    assert_eq!(
+        r.git(&r.main, &["show", "--name-only", "--format=", &head]),
+        "TASKS.md"
+    );
+    assert_eq!(
+        r.git(&r.main, &["log", "-1", "--format=%s", &head]),
+        "chore(tasks): accept #1"
+    );
+    r.lint_history();
+}
+
+/// Commits added after the submit were never reviewed, so ship refuses them —
+/// before the fast-forward, with the trunk and the row exactly as they were.
+#[test]
+fn ship_of_a_branch_that_grew_after_submit_refuses_before_the_fast_forward() {
+    let r = Repo::new("shipgrew");
+    r.ok(&r.main, &["add", "write the thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.commit_in(&wt, "more.txt", "more\n");
+    let before = r.git(&r.main, &["rev-parse", "main"]);
+
+    let args = ["ship", "core/thing"];
+    let err = refusal(&r.cli(&r.main, &args), &args);
+    assert!(err.contains("#1") && err.contains("accept 1 --at"), "{err}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), before);
+    assert!(r.line(1).starts_with("- [~] #1"), "{}", r.line(1));
+    assert!(!r.main.join("thing.txt").exists());
+}
+
+/// Under `gate_trunk` the close is the landing record: one commit carrying the
+/// accept edit and the `Landed:`/`Change:` lines, which a gated server takes.
+#[test]
+fn under_gate_trunk_the_closing_commit_is_the_landing_record() {
+    let r = Repo::new("closerecord");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace("gate_trunk = false", "gate_trunk = true"),
+    )
+    .unwrap();
+    r.git(&r.main, &["commit", "-qam", "gate the trunk"]);
+    let server = server_of(&r);
+    r.ok(&r.main, &["add", "code"]);
+    r.ok(&r.main, &["wt", "new", "b/code"]);
+    let b = r.wt("b/code");
+    r.commit_in(&b, "code", "c\n");
+    r.ok(&b, &["submit", "1"]);
+    let before = r.git(&r.main, &["rev-parse", "main"]);
+
+    let out = r.ok(&r.main, &["ship", "b/code"]);
+    assert!(out.contains("#1 accepted"), "{out}");
+    // One commit closes and records: the code, then it. Not two.
+    assert_eq!(
+        r.git(
+            &r.main,
+            &["rev-list", "--count", &format!("{before}..main")]
+        ),
+        "2"
+    );
+    let head = r.git(&r.main, &["rev-parse", "main"]);
+    let body = r.git(&r.main, &["log", "-1", "--format=%B", &head]);
+    assert!(
+        body.contains("accept #1") && body.contains("Landed: ") && body.contains("Change: "),
+        "{body}"
+    );
+    assert_eq!(
+        r.git(&r.main, &["show", "--name-only", "--format=", &head]),
+        "TASKS.md"
+    );
+    let (ok, err) = push_to(&r, &["main"]);
+    assert!(ok, "{out}\n{err}");
+    assert_eq!(
+        r.git(&server, &["rev-parse", "main"]),
+        r.git(&r.main, &["rev-parse", "main"])
+    );
     r.lint_history();
 }
 
@@ -791,7 +914,8 @@ fn review_json_is_one_object_per_submitted_task() {
     );
     assert_eq!(r.ok(&r.main, &["review", "--ids"]), "1\n");
     let plain = r.ok(&r.main, &["review"]);
-    assert!(plain.contains("\n→ 5w accept 1\n"), "{plain}");
+    // The next step is the one that lands and closes it.
+    assert!(plain.contains("\n→ 5w ship a/x\n"), "{plain}");
     assert!(!out.contains('→'), "{out}");
 }
 
@@ -822,7 +946,9 @@ fn a_forced_ship_of_a_changed_branch_says_so_once_and_only_once_it_lands() {
     r.ok(&wt, &["submit", "1"]);
     r.ok(&r.main, &["accept", "1"]);
     r.commit_in(&wt, "f", "changed\n");
-    // Accept moved main: behind, so the refusal stands alone, no --force notice first.
+    r.commit_in(&r.main, "onmain", "m\n");
+    // Main is ahead by a commit of its own: behind, so the refusal stands
+    // alone, no --force notice first.
     let out = r.refuses(&r.main, &["ship", "a/x", "--force"]);
     assert!(
         out.contains("--sync") && !out.contains("changed since"),
@@ -1760,8 +1886,10 @@ fn an_unreviewed_ship_says_so_only_once_it_lands() {
     let r = Repo::new("unreviewed");
     r.ok(&r.main, &["wt", "new", "u/x"]);
     r.commit_in(&r.wt("u/x"), "x", "x\n");
-    // Main moves, so u/x is behind: the refusal is the only line, not a notice first.
+    // Main gains a commit of its own, so u/x is behind by more than queue
+    // edits: the refusal is the only line, not a notice first.
     r.ok(&r.main, &["add", "moves main"]);
+    r.commit_in(&r.main, "onmain", "m\n");
     let out = r.refuses(&r.main, &["ship", "u/x"]);
     assert!(
         out.contains("behind main") && !out.contains("shipping unreviewed"),
@@ -1972,7 +2100,9 @@ fn ship_accepted_stops_at_the_first_refusal_naming_the_branch() {
         r.ok(&wt, &["submit", id]);
     }
     r.ok(&r.main, &["accept", "1", "2"]);
-    // Without --sync both are behind main: the first one refuses, nothing lands.
+    // A commit of main's own: both are behind by more than queue edits, so
+    // without --sync the first one refuses and nothing lands.
+    r.commit_in(&r.main, "onmain", "m\n");
     let out = r.fails(&r.main, &["ship", "--accepted"]);
     let refusal = out.lines().last().unwrap_or("");
     assert!(
@@ -2686,7 +2816,7 @@ fn a_crlf_queue_still_gates_its_branches() {
     r.git(&r.main, &["commit", "-qam", "crlf"]);
     assert!(
         r.fails(&r.main, &["ship", "f/a", "--sync"])
-            .contains("not accepted")
+            .contains("never submitted")
     );
     r.ok(&wt, &["submit", "1"]);
     let t = r.tasks();
@@ -6692,9 +6822,11 @@ fn ship_and_wt_prune_read_queue_names_and_gates_from_the_committed_trunk_config(
             && err.contains(note),
         "{err}"
     );
+    // A submitted row is what ship closes, so the gate is shown on an open one.
+    r.ok(&r.main, &["reject", "1", "look again"]);
     let err = r.refuses(&r.main, &["ship", "a/x"]);
     assert!(
-        err.contains("not accepted: #1 [~]") && err.contains(note),
+        err.contains("never submitted: #1 [ ]") && err.contains(note),
         "{err}"
     );
     // and doctor, reading the checkout, names the fix for the rename it cannot read by.
