@@ -62,12 +62,7 @@ fn environment() -> String {
         Some(c) => format!("{} ({c})", env!("CARGO_PKG_VERSION")),
         None => env!("CARGO_PKG_VERSION").to_string(),
     };
-    let gitv = Command::new("git")
-        .arg("--version")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "git unknown".into());
+    let gitv = git::version();
     let who = if std::env::var_os("FIVEW_AGENT").is_some() || !std::io::stdin().is_terminal() {
         "non-interactive (likely an agent)"
     } else {

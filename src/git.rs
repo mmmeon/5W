@@ -10,7 +10,7 @@ pub struct Out {
     pub stderr: String,
 }
 
-pub fn raw(dir: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&str>) -> Res<Out> {
+fn raw(dir: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&str>) -> Res<Out> {
     let (ok, stdout, stderr) = raw_bytes(dir, args, env, input.map(str::as_bytes))?;
     Ok(Out {
         ok,
@@ -21,7 +21,7 @@ pub fn raw(dir: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&str>)
 
 /// `raw` with stdin and stdout as bytes, for content that need not be UTF-8:
 /// read lossily, two different invalid bytes would compare equal.
-pub fn raw_bytes(
+fn raw_bytes(
     dir: &Path,
     args: &[&str],
     env: &[(&str, &str)],
@@ -243,7 +243,7 @@ pub fn caller_index() -> Option<String> {
 }
 
 /// Run git, trailing newlines trimmed; a non-zero exit is an error carrying stderr.
-pub fn git(dir: &Path, args: &[&str]) -> Res<String> {
+fn git(dir: &Path, args: &[&str]) -> Res<String> {
     let o = raw(dir, args, &[], None)?;
     if !o.ok {
         return Err(format!("git {}: {}", args.join(" "), o.stderr.trim()));
@@ -251,14 +251,14 @@ pub fn git(dir: &Path, args: &[&str]) -> Res<String> {
     Ok(o.stdout.trim_end_matches('\n').to_string())
 }
 
-pub fn opt(dir: &Path, args: &[&str]) -> Option<String> {
+fn opt(dir: &Path, args: &[&str]) -> Option<String> {
     match raw(dir, args, &[], None) {
         Ok(o) if o.ok => Some(o.stdout.trim_end_matches('\n').to_string()),
         _ => None,
     }
 }
 
-pub fn ok(dir: &Path, args: &[&str]) -> bool {
+fn ok(dir: &Path, args: &[&str]) -> bool {
     raw(dir, args, &[], None).map(|o| o.ok).unwrap_or(false)
 }
 
@@ -639,7 +639,7 @@ const PINNED_ENV: [(&str, &str); 2] = [("GIT_DIFF_OPTS", "--unified=3"), ("GIT_E
 
 /// `git diff-tree -r` with the given arguments, and every option config could
 /// otherwise set spelled out, for output that depends on the commits alone.
-pub fn pinned_diff<'a>(args: &[&'a str]) -> Vec<&'a str> {
+fn pinned_diff<'a>(args: &[&'a str]) -> Vec<&'a str> {
     let mut v = vec![
         "-c",
         "core.quotePath=true",
@@ -735,6 +735,10 @@ pub fn commit_tree(
 // set of things 5W asks of a version-control system is a list one can read,
 // and a second system can be put behind it (#21). Each returns exactly what
 // its argv returned, so a call site changes in spelling only.
+//
+// `git`, `opt`, `ok`, `raw`, `raw_bytes` and `pinned_diff` are private for that
+// reason: a module that wants a quick `rev-parse` cannot reach past this list,
+// it has to add to it, and the compiler says so rather than a convention.
 
 /// The common git directory, absolute: one directory shared by every worktree.
 pub fn common_dir(dir: &Path) -> Res<String> {
@@ -1398,4 +1402,15 @@ pub fn update_index_add(dir: &Path, cacheinfo: &str, env: &[(&str, &str)]) -> Re
 /// Write that index out as a tree.
 pub fn write_tree(dir: &Path, env: &[(&str, &str)]) -> Res<String> {
     indexed(dir, &["write-tree"], env)
+}
+
+/// The version-control system's own version line, for a bug report; a fixed
+/// string when it cannot be asked. The only operation that needs no repository.
+pub fn version() -> String {
+    Command::new("git")
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| "git unknown".into())
 }
