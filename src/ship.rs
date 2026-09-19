@@ -179,12 +179,10 @@ fn ship_accepted(repo: &Repo, mut o: Opts) -> Res<()> {
     // trunk, unless it renames what that judgement reads; then the run stops.
     let mut reopened: Option<Repo> = None;
     let config_at = |r: &Repo| {
-        git::opt(
+        git::show_file(
             p,
-            &[
-                "show",
-                &format!("refs/heads/{}:{}", r.trunk, crate::store::CONFIG_FILE),
-            ],
+            &format!("refs/heads/{}", r.trunk),
+            crate::store::CONFIG_FILE,
         )
     };
     o.record = repo.cfg.gate_trunk;
@@ -378,7 +376,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     if let Some(w) = &trunk_wt {
         // Uncommitted queue rows are an expected state there, not a blocker; git
         // itself refuses the fast-forward if the branch touches that file.
-        let dirt = git::git(w, &["status", "--porcelain", "--untracked-files=no"])?;
+        let dirt = git::tracked_changes(w)?;
         if dirt
             .lines()
             .any(|l| l.get(3..) != Some(repo.cfg.file.as_str()))
@@ -391,14 +389,14 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     }
 
     // Before anything rewrites the branch, and again after a rebase has.
-    let behind = !git::ok(p, &["merge-base", "--is-ancestor", trunk, &branch]);
+    let behind = !git::is_ancestor(p, trunk, &branch);
     // Behind only by queue commits is the ordinary state of a branch: its own
     // submit moved the trunk. A branch carries no queue changes, so replaying it
     // over them cannot conflict, and what lands is verified again afterwards —
     // so ship syncs without being asked, and only for that.
     let queue_ahead = behind && {
-        let base = git::git(p, &["merge-base", trunk, &branch])?;
-        let names = git::git(p, &git::pinned_diff(&["--name-only", "-z", &base, trunk]))?;
+        let base = git::merge_base(p, trunk, &branch)?;
+        let names = git::diff_names(p, &base, trunk)?;
         names
             .split('\0')
             .filter(|n| !n.is_empty())
@@ -436,15 +434,15 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
                     "ship: rebasing {branch}'s own commits ({}..) onto {trunk}",
                     short(&up)
                 );
-                git::raw(w, &["rebase", "--onto", trunk, &up], &[], None)?
+                git::rebase_onto(w, trunk, &up)?
             }
             None => {
                 println!("ship: rebasing {branch} onto {trunk}");
-                git::raw(w, &["rebase", trunk], &[], None)?
+                git::rebase(w, trunk)?
             }
         };
         if !o.ok {
-            let _ = git::raw(w, &["rebase", "--abort"], &[], None);
+            git::rebase_abort(w);
             bail!(
                 "rebase onto {trunk} conflicts (aborted); rebase by hand in {}, then re-review",
                 w.display()
@@ -455,7 +453,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             Ok(a) => authorised = a,
             Err(e) => {
                 // The rebase bought nothing; do not leave the branch rewritten.
-                let _ = git::raw(w, &["reset", "--hard", "--quiet", &before], &[], None);
+                git::reset_hard(w, &before);
                 bail!(
                     "{e}; {branch} is back at {} as it was before the rebase",
                     short(&before)
@@ -470,33 +468,30 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // --- squash: build the commit, move nothing yet --------------------------------------
     let mut land = tip.clone();
     if squash {
-        let count: usize = git::git(p, &["rev-list", "--count", &format!("{trunk_sha}..{tip}")])?
+        let count: usize = git::count(p, &format!("{trunk_sha}..{tip}"))?
             .parse()
             .unwrap_or(0);
         if count > 1 {
             // Parent the squash on the exact trunk commit the branch was verified
             // against, by sha. Squashing onto `main` by name after main moved is
             // how a squash silently reverts what main gained.
-            if git::git(p, &["merge-base", &trunk_sha, &tip])? != trunk_sha {
+            if git::merge_base(p, &trunk_sha, &tip)? != trunk_sha {
                 bail!("{trunk} moved during the ship; run it again");
             }
             let msg = match &message {
                 Some(m) => m.clone(),
                 None => compose(p, &trunk_sha, &tip)?,
             };
-            let first = git::git(
-                p,
-                &["rev-list", "--reverse", &format!("{trunk_sha}..{tip}")],
-            )?;
+            let first = git::rev_list_reverse(p, &format!("{trunk_sha}..{tip}"))?;
             let first = first.lines().next().unwrap_or(&tip).to_string();
-            let who = git::git(p, &["log", "-1", "--format=%an%n%ae%n%aI", &first])?;
+            let who = git::author_of(p, &first)?;
             let mut who = who.lines();
             let (an, ae, ad) = (
                 who.next().unwrap_or(""),
                 who.next().unwrap_or(""),
                 who.next().unwrap_or(""),
             );
-            let tree = git::git(p, &["rev-parse", &format!("{tip}^{{tree}}")])?;
+            let tree = git::tree_of(p, &tip)?;
             land = git::commit_tree(
                 p,
                 &tree,
@@ -525,27 +520,20 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // --- fast-forward first: until it succeeds nothing has changed ------------------------
     crate::lint::say_note();
     let ff = match &trunk_wt {
-        Some(w) => {
-            git::raw(w, &["merge", "--ff-only", "--quiet", &land], &[], None).and_then(|o| {
-                if o.ok {
-                    Ok(())
-                } else {
-                    Err(o.stderr.trim().to_string())
-                }
-            })
-        }
-        None => git::git(
+        Some(w) => git::ff_merge(w, &land).and_then(|o| {
+            if o.ok {
+                Ok(())
+            } else {
+                Err(o.stderr.trim().to_string())
+            }
+        }),
+        None => git::update_ref(
             p,
-            &[
-                "update-ref",
-                "-m",
-                &format!("5w ship {branch}"),
-                &format!("refs/heads/{trunk}"),
-                &land,
-                &trunk_sha,
-            ],
-        )
-        .map(|_| ()),
+            &format!("refs/heads/{trunk}"),
+            &land,
+            &trunk_sha,
+            &format!("5w ship {branch}"),
+        ),
     };
     if let Err(e) = ff {
         bail!("fast-forward of {trunk} to {branch} failed; nothing was changed: {e}");
@@ -565,7 +553,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         match crate::tasks::accept_one(repo, id, Some(&tip), false, trailer.as_deref()) {
             Ok(()) => {
                 landed = git::rev(p, &format!("refs/heads/{trunk}")).unwrap_or(landed);
-                if gating && !git::ok(p, &["merge-base", "--is-ancestor", &tip, &land]) {
+                if gating && !git::is_ancestor(p, &tip, &land) {
                     println!(
                         "ship: the server needs #{id}'s reviewed commit: keep its branch pushed, or `git push <remote> {trunk} {tip}:refs/5w/reviewed/{id}`"
                     );
@@ -588,7 +576,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
                 Ok(r) => {
                     landed = r;
                     println!("ship: landing of #{id} recorded ({})", short(&landed));
-                    if !git::ok(p, &["merge-base", "--is-ancestor", reviewed, &land]) {
+                    if !git::is_ancestor(p, reviewed, &land) {
                         println!(
                             "ship: the server needs #{id}'s reviewed commit: keep its branch pushed, or `git push <remote> {trunk} {reviewed}:refs/5w/reviewed/{id}`"
                         );
@@ -615,15 +603,12 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     }
 
     // Children of the shipped branch now stack on the trunk.
-    if let Some(list) = git::opt(
-        p,
-        &["config", "--get-regexp", r"^git-town-branch\..*\.parent$"],
-    ) {
+    if let Some(list) = git::config_matching(p, r"^git-town-branch\..*\.parent$") {
         for line in list.lines() {
             if let Some((key, val)) = line.split_once(' ')
                 && val == branch
             {
-                git::git(p, &["config", key, trunk])?;
+                git::config_set(p, key, trunk)?;
                 let child = key
                     .trim_start_matches("git-town-branch.")
                     .trim_end_matches(".parent");
@@ -631,17 +616,8 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             }
         }
     }
-    git::git(p, &["branch", "-D", &branch])?;
-    let _ = git::raw(
-        p,
-        &[
-            "config",
-            "--remove-section",
-            &format!("git-town-branch.{branch}"),
-        ],
-        &[],
-        None,
-    );
+    git::delete_branch(p, &branch)?;
+    git::config_remove_section(p, &format!("git-town-branch.{branch}"));
     println!(
         "\nship: {branch} is on {trunk} ({}..{})",
         short(&trunk_sha),
@@ -656,37 +632,30 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
 fn record_landing(repo: &Repo, id: u64, base: &str, land: &str) -> Res<String> {
     let p = &repo.primary;
     let change = git::change_id(p, base, land)?;
-    let tree = git::git(p, &["rev-parse", &format!("{land}^{{tree}}")])?;
+    let tree = git::tree_of(p, land)?;
     let msg = format!(
         "{}: land #{id}\n\nLanded: {base}..{land}\nChange: {change}",
         repo.cfg.commit_prefix
     );
     let r = git::commit_tree(p, &tree, land, &msg, &[])?;
-    git::git(
+    git::update_ref(
         p,
-        &[
-            "update-ref",
-            "-m",
-            &format!("5w ship: land #{id}"),
-            &format!("refs/heads/{}", repo.trunk),
-            &r,
-            land,
-        ],
+        &format!("refs/heads/{}", repo.trunk),
+        &r,
+        land,
+        &format!("5w ship: land #{id}"),
     )?;
     Ok(r)
 }
 
 fn compose(p: &std::path::Path, base: &str, tip: &str) -> Res<String> {
-    let log = git::git(
-        p,
-        &["log", "--reverse", "--format=%H", &format!("{base}..{tip}")],
-    )?;
+    let log = git::log_shas(p, &format!("{base}..{tip}"))?;
     let shas: Vec<&str> = log.lines().collect();
-    let first = git::git(p, &["log", "-1", "--format=%B", shas[0]])?;
+    let first = git::message_of(p, shas[0])?;
     let mut msg = first.trim_end().to_string();
     let rest: Vec<String> = shas[1..]
         .iter()
-        .filter_map(|s| git::opt(p, &["log", "-1", "--format=%s", s]))
+        .filter_map(|s| git::subject_opt(p, s))
         .collect();
     if !rest.is_empty() {
         msg += "\n\nSquashed:\n";
@@ -700,15 +669,7 @@ fn compose(p: &std::path::Path, base: &str, tip: &str) -> Res<String> {
 /// Gitignored files in a worktree that removing it would delete: not the
 /// symlinks `wt` made, not anything under a `worktrees.disposable` name.
 pub fn ignored_files(repo: &Repo, w: &std::path::Path) -> Res<Vec<String>> {
-    let out = git::git(
-        w,
-        &[
-            "status",
-            "--porcelain",
-            "--ignored",
-            "--untracked-files=all",
-        ],
-    )?;
+    let out = git::status_with_ignored(w)?;
     Ok(out
         .lines()
         .filter_map(|l| l.strip_prefix("!! "))
@@ -920,19 +881,19 @@ fn landed_parents(
             continue;
         };
         if base == commit
-            || !git::ok(p, &["merge-base", "--is-ancestor", &base, commit])
-            || git::ok(p, &["merge-base", "--is-ancestor", &base, trunk])
+            || !git::is_ancestor(p, &base, commit)
+            || git::is_ancestor(p, &base, trunk)
         {
             continue;
         }
-        let Some(mb) = git::opt(p, &["merge-base", trunk, &base]) else {
+        let Some(mb) = git::merge_base_opt(p, trunk, &base) else {
             continue;
         };
         // Names are compared here, never handed back to git: as pathspecs a
         // quoted non-ASCII name or a `:`-magic name would match nothing and pass.
         // Submodules are listed whatever diff.ignoreSubmodules says.
         let names = |from: &str, to: &str| -> Res<HashSet<String>> {
-            let o = git::git(p, &git::pinned_diff(&["--name-only", "-z", from, to]))?;
+            let o = git::diff_names(p, from, to)?;
             Ok(o.split('\0')
                 .filter(|n| !n.is_empty())
                 .map(String::from)
@@ -969,7 +930,7 @@ fn sync_upstream(repo: &Repo, all: &[queue::Task], tip: &str) -> Res<Option<Stri
         .find(|b| {
             !bases
                 .iter()
-                .any(|o| o != *b && git::ok(p, &["merge-base", "--is-ancestor", b.as_str(), o]))
+                .any(|o| o != *b && git::is_ancestor(p, b.as_str(), o))
         })
         .cloned())
 }

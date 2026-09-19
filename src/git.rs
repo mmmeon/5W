@@ -919,6 +919,11 @@ pub fn merge_base(dir: &Path, a: &str, b: &str) -> Res<String> {
     git(dir, &["merge-base", a, b])
 }
 
+/// The best common ancestor of `a` and `b`; `None` when they share none.
+pub fn merge_base_opt(dir: &Path, a: &str, b: &str) -> Option<String> {
+    opt(dir, &["merge-base", a, b])
+}
+
 /// Every best common ancestor of `a` and `b`, one per line.
 pub fn merge_bases(dir: &Path, a: &str, b: &str) -> Option<String> {
     opt(dir, &["merge-base", "--all", a, b])
@@ -1083,4 +1088,90 @@ pub fn restore_from_head(dir: &Path, paths: &[&str], env: &[(&str, &str)]) -> Re
     let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
     args.extend(paths);
     raw(dir, &args, env, None)
+}
+
+/// Tracked changes in a worktree, `git status --porcelain` with untracked
+/// files left out.
+pub fn tracked_changes(dir: &Path) -> Res<String> {
+    git(dir, &["status", "--porcelain", "--untracked-files=no"])
+}
+
+/// A worktree's status with every untracked and ignored file listed.
+pub fn status_with_ignored(dir: &Path) -> Res<String> {
+    git(
+        dir,
+        &[
+            "status",
+            "--porcelain",
+            "--ignored",
+            "--untracked-files=all",
+        ],
+    )
+}
+
+/// The names changed between `from` and `to`, NUL-separated, under the diff
+/// settings `pinned_diff` fixes so a repository's own config cannot move them.
+pub fn diff_names(dir: &Path, from: &str, to: &str) -> Res<String> {
+    git(dir, &pinned_diff(&["--name-only", "-z", from, to]))
+}
+
+/// Replay `branch`'s commits above `upstream` onto `onto`, in `dir`'s worktree.
+pub fn rebase_onto(dir: &Path, onto: &str, upstream: &str) -> Res<Out> {
+    raw(dir, &["rebase", "--onto", onto, upstream], &[], None)
+}
+
+/// Replay the checked-out branch onto `onto`.
+pub fn rebase(dir: &Path, onto: &str) -> Res<Out> {
+    raw(dir, &["rebase", onto], &[], None)
+}
+
+/// Abandon a rebase in progress, leaving the branch where it started.
+pub fn rebase_abort(dir: &Path) {
+    let _ = raw(dir, &["rebase", "--abort"], &[], None);
+}
+
+/// Put the checked-out branch, the index and the working tree back to `sha`.
+pub fn reset_hard(dir: &Path, sha: &str) {
+    let _ = raw(dir, &["reset", "--hard", "--quiet", sha], &[], None);
+}
+
+/// Fast-forward the checked-out branch to `commit`, or fail saying why.
+pub fn ff_merge(dir: &Path, commit: &str) -> Res<Out> {
+    raw(dir, &["merge", "--ff-only", "--quiet", commit], &[], None)
+}
+
+/// The tree `rev` names.
+pub fn tree_of(dir: &Path, rev: &str) -> Res<String> {
+    git(dir, &["rev-parse", &format!("{rev}^{{tree}}")])
+}
+
+/// Move `name` to `new`, but only while it still points at `old`; `reason` goes
+/// in the reflog.
+pub fn update_ref(dir: &Path, name: &str, new: &str, old: &str, reason: &str) -> Res<()> {
+    git(dir, &["update-ref", "-m", reason, name, new, old]).map(|_| ())
+}
+
+/// A commit's author: name, email and date, a line each.
+pub fn author_of(dir: &Path, commit: &str) -> Res<String> {
+    git(dir, &["log", "-1", "--format=%an%n%ae%n%aI", commit])
+}
+
+/// The commits of `range`, oldest first, as `git log` walks them.
+pub fn log_shas(dir: &Path, range: &str) -> Res<String> {
+    git(dir, &["log", "--reverse", "--format=%H", range])
+}
+
+/// One commit's whole message.
+pub fn message_of(dir: &Path, commit: &str) -> Res<String> {
+    git(dir, &["log", "-1", "--format=%B", commit])
+}
+
+/// One commit's subject line; `None` when it names no commit.
+pub fn subject_opt(dir: &Path, commit: &str) -> Option<String> {
+    opt(dir, &["log", "-1", "--format=%s", commit])
+}
+
+/// Delete `branch`, merged or not.
+pub fn delete_branch(dir: &Path, branch: &str) -> Res<()> {
+    git(dir, &["branch", "-D", branch]).map(|_| ())
 }
