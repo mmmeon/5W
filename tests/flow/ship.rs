@@ -1,0 +1,599 @@
+//! Landing a reviewed branch: the gate, stacks, --sync, --squash and the landing record.
+
+use crate::common::*;
+
+/// The common path once nobody accepts first: the trunk never moves under the
+/// branch, so ship fast-forwards the submitted commit itself and commits the
+/// accept on top of what landed.
+#[test]
+fn ship_closes_a_submitted_task_after_the_fast_forward() {
+    let r = Repo::new("shipcloses");
+    r.ok(&r.main, &["add", "write the thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    let before = r.git(&r.main, &["rev-parse", "main"]);
+
+    // No accept, and no --sync: the only thing the trunk gained is the submit
+    // itself, so ship replays over it and closes the row on what landed.
+    let out = r.ok(&r.main, &["ship", "core/thing"]);
+    assert!(out.contains("ahead only by queue commits"), "{out}");
+    assert!(out.contains("#1 accepted"), "{out}");
+    assert!(r.main.join("thing.txt").exists());
+    assert!(!wt.exists());
+    assert_eq!(r.git(&r.main, &["branch", "--list", "core/thing"]), "");
+
+    // Two commits: the code, then the close on top of it, touching only the
+    // queue. What the row records as reviewed is the commit that landed — on
+    // the trunk, where the server and a later ship can both read it.
+    assert_eq!(
+        r.git(
+            &r.main,
+            &["rev-list", "--count", &format!("{before}..main")]
+        ),
+        "2"
+    );
+    let code = r.git(&r.main, &["rev-parse", "main~1"]);
+    let l = r.line(1);
+    assert!(
+        l.starts_with("- [x] #1")
+            && l.contains("via:review")
+            && l.contains(&format!("reviewed:{code}")),
+        "{l}"
+    );
+    let head = r.git(&r.main, &["rev-parse", "main"]);
+    assert_eq!(
+        r.git(&r.main, &["show", "--name-only", "--format=", &head]),
+        "TASKS.md"
+    );
+    assert_eq!(
+        r.git(&r.main, &["log", "-1", "--format=%s", &head]),
+        "chore(tasks): accept #1"
+    );
+    r.lint_history();
+}
+
+/// Commits added after the submit were never reviewed, so ship refuses them —
+/// before the fast-forward, with the trunk and the row exactly as they were.
+#[test]
+fn ship_of_a_branch_that_grew_after_submit_refuses_before_the_fast_forward() {
+    let r = Repo::new("shipgrew");
+    r.ok(&r.main, &["add", "write the thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.commit_in(&wt, "more.txt", "more\n");
+    let before = r.git(&r.main, &["rev-parse", "main"]);
+
+    let args = ["ship", "core/thing"];
+    let err = refusal(&r.cli(&r.main, &args), &args);
+    assert!(err.contains("#1") && err.contains("accept 1 --at"), "{err}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), before);
+    assert!(r.line(1).starts_with("- [~] #1"), "{}", r.line(1));
+    assert!(!r.main.join("thing.txt").exists());
+}
+
+/// Under `gate_trunk` the close is the landing record: one commit carrying the
+/// accept edit and the `Landed:`/`Change:` lines, which a gated server takes.
+#[test]
+fn under_gate_trunk_the_closing_commit_is_the_landing_record() {
+    let r = Repo::new("closerecord");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace("gate_trunk = false", "gate_trunk = true"),
+    )
+    .unwrap();
+    r.git(&r.main, &["commit", "-qam", "gate the trunk"]);
+    let server = server_of(&r);
+    r.ok(&r.main, &["add", "code"]);
+    r.ok(&r.main, &["wt", "new", "b/code"]);
+    let b = r.wt("b/code");
+    r.commit_in(&b, "code", "c\n");
+    r.ok(&b, &["submit", "1"]);
+    let before = r.git(&r.main, &["rev-parse", "main"]);
+
+    let out = r.ok(&r.main, &["ship", "b/code"]);
+    assert!(out.contains("#1 accepted"), "{out}");
+    // One commit closes and records: the code, then it. Not two.
+    assert_eq!(
+        r.git(
+            &r.main,
+            &["rev-list", "--count", &format!("{before}..main")]
+        ),
+        "2"
+    );
+    let head = r.git(&r.main, &["rev-parse", "main"]);
+    let body = r.git(&r.main, &["log", "-1", "--format=%B", &head]);
+    assert!(
+        body.contains("accept #1") && body.contains("Landed: ") && body.contains("Change: "),
+        "{body}"
+    );
+    assert_eq!(
+        r.git(&r.main, &["show", "--name-only", "--format=", &head]),
+        "TASKS.md"
+    );
+    let (ok, err) = push_to(&r, &["main"]);
+    assert!(ok, "{out}\n{err}");
+    assert_eq!(
+        r.git(&server, &["rev-parse", "main"]),
+        r.git(&r.main, &["rev-parse", "main"])
+    );
+    r.lint_history();
+}
+
+#[test]
+fn a_recorded_prefix_that_is_ambiguous_or_too_short_authorises_nothing() {
+    let r = Repo::new("ambiguous");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    r.commit_in(&wt, "x.txt", "x\n");
+    let w = r.git(&wt, &["rev-parse", "HEAD"]);
+    // `a` is what was submitted and reviewed; `b` shares its first 7 digits.
+    let (a, b) = commits_sharing_a_prefix(&r, &w);
+    let rewrite = |from: &str, to: &str| {
+        let t = r.tasks();
+        assert!(t.contains(from), "{from} not in:\n{t}");
+        std::fs::write(r.main.join("TASKS.md"), t.replace(from, to)).unwrap();
+        r.git(&r.main, &["commit", "-qam", "chore(tasks): rewrite #1"]);
+    };
+    r.git(&wt, &["reset", "-q", "--hard", &a]);
+    r.ok(&wt, &["submit", "1"]);
+    r.git(&wt, &["reset", "-q", "--hard", &b]);
+
+    // accept: a prefix both commits share names neither, nor does one under 7 digits.
+    rewrite(&format!("submitted:{a}"), &format!("submitted:{}", &a[..7]));
+    let err = r.refuses(&r.main, &["accept", "1"]);
+    assert!(err.contains("is ambiguous"), "{err}");
+    // review does not suggest the accept that refuses.
+    let out = r.ok(&r.main, &["review"]);
+    assert!(
+        out.contains("is ambiguous") && !out.contains("→ 5w accept 1\n"),
+        "{out}"
+    );
+    assert!(out.contains("5w accept 1 --at"), "{out}");
+    rewrite(
+        &format!("submitted:{}", &a[..7]),
+        &format!("submitted:{}", &b[..6]),
+    );
+    let err = r.refuses(&r.main, &["accept", "1"]);
+    assert!(err.contains("is not a commit name"), "{err}");
+    assert!(r.line(1).starts_with("- [~] #1"));
+
+    // ship: likewise for reviewed:, whatever the tip starts with.
+    r.ok(&r.main, &["accept", "1", "--at", &a]);
+    rewrite(&format!("reviewed:{a}"), &format!("reviewed:{}", &a[..7]));
+    let err = r.refuses(&r.main, &["ship", "a/x"]);
+    assert!(err.contains("is ambiguous"), "{err}");
+    rewrite(
+        &format!("reviewed:{}", &a[..7]),
+        &format!("reviewed:{}", &b[..1]),
+    );
+    let err = r.refuses(&r.main, &["ship", "a/x"]);
+    assert!(err.contains("is not a commit name"), "{err}");
+}
+
+#[test]
+fn a_change_after_accept_blocks_ship() {
+    let r = Repo::new("postaccept");
+    r.ok(&r.main, &["add", "x"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    r.commit_in(&wt, "f", "1\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["accept", "1"]);
+    r.commit_in(&wt, "f", "sneaky\n");
+    let out = r.fails(&r.main, &["ship", "a/x", "--sync"]);
+    assert!(out.contains("is not the change #1 accepted"), "{out}");
+    // Nothing irreversible happened.
+    assert!(wt.exists());
+    assert!(!r.main.join("f").exists());
+}
+
+#[test]
+fn a_forced_ship_of_a_changed_branch_says_so_once_and_only_once_it_lands() {
+    let r = Repo::new("postacceptforce");
+    r.ok(&r.main, &["add", "x"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    r.commit_in(&wt, "f", "1\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["accept", "1"]);
+    r.commit_in(&wt, "f", "changed\n");
+    r.commit_in(&r.main, "onmain", "m\n");
+    // Main is ahead by a commit of its own: behind, so the refusal stands
+    // alone, no --force notice first.
+    let out = r.refuses(&r.main, &["ship", "a/x", "--force"]);
+    assert!(
+        out.contains("--sync") && !out.contains("changed since"),
+        "{out}"
+    );
+    // The check runs before and after the rebase; the notice is said once.
+    let out = r.ok(&r.main, &["ship", "a/x", "--force", "--sync"]);
+    assert_eq!(
+        out.matches("ship: #1's branch changed since review at ")
+            .count(),
+        1,
+        "{out}"
+    );
+    assert!(r.main.join("f").exists());
+}
+
+#[test]
+fn squash_lands_one_commit_on_the_verified_trunk() {
+    let r = Repo::new("squash");
+    r.ok(&r.main, &["add", "x"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    r.commit_in(&wt, "f", "1\n");
+    r.commit_in(&wt, "g", "2\n");
+    r.commit_in(&wt, "f", "3\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["accept", "1"]);
+    // The trunk gains a file after the review: a squash onto main-by-name
+    // with a stale index would revert it.
+    r.ok(&r.main, &["add", "y"]);
+    let before = r.git(&r.main, &["rev-parse", "main"]);
+    r.ok(&r.main, &["ship", "a/x", "--sync", "--squash"]);
+    assert_eq!(
+        r.git(
+            &r.main,
+            &["rev-list", "--count", &format!("{before}..main")]
+        ),
+        "1"
+    );
+    assert_eq!(std::fs::read_to_string(r.main.join("f")).unwrap(), "3\n");
+    assert!(r.main.join("g").exists());
+    assert!(r.tasks().contains("#2 y"), "the trunk's newer row survived");
+}
+
+#[test]
+fn sync_after_a_squashed_parent_replays_only_the_childs_commits() {
+    let r = Repo::new("squashstack");
+    r.ok(&r.main, &["add", "bottom"]);
+    r.ok(&r.main, &["add", "top"]);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let a = r.wt("s/a");
+    r.commit_in(&a, "a", "one\n");
+    r.commit_in(&a, "a", "two\n");
+    r.ok(&a, &["submit", "1"]);
+    r.ok(&a, &["wt", "new", "s/b"]);
+    let b = r.wt("s/b");
+    r.commit_in(&b, "b", "b\n");
+    r.ok(&b, &["submit", "2"]);
+    r.ok(&r.main, &["accept", "1", "2"]);
+    r.ok(&r.main, &["ship", "s/a", "--sync", "--squash"]);
+    // s/a's two commits are not on main, only the squash of them: replaying
+    // them onto it conflicts on `a`.
+    let out = r.ok(&r.main, &["ship", "s/b", "--sync"]);
+    assert!(
+        out.contains("authorised by #2") && out.contains("which landed; same change"),
+        "{out}"
+    );
+    assert_eq!(std::fs::read_to_string(r.main.join("a")).unwrap(), "two\n");
+    assert!(r.main.join("b").exists());
+    assert_eq!(
+        r.git(&r.main, &["rev-list", "--count", "main", "--", "a"]),
+        "1"
+    );
+}
+
+#[test]
+fn an_unreviewed_ship_says_so_only_once_it_lands() {
+    let r = Repo::new("unreviewed");
+    r.ok(&r.main, &["wt", "new", "u/x"]);
+    r.commit_in(&r.wt("u/x"), "x", "x\n");
+    // Main gains a commit of its own, so u/x is behind by more than queue
+    // edits: the refusal is the only line, not a notice first.
+    r.ok(&r.main, &["add", "moves main"]);
+    r.commit_in(&r.main, "onmain", "m\n");
+    let out = r.refuses(&r.main, &["ship", "u/x"]);
+    assert!(
+        out.contains("behind main") && !out.contains("shipping unreviewed"),
+        "{out}"
+    );
+    let out = r.ok(&r.main, &["ship", "u/x", "--sync"]);
+    assert!(
+        out.contains("ship: no task references u/x — shipping unreviewed"),
+        "{out}"
+    );
+    assert!(r.main.join("x").exists());
+}
+
+#[test]
+fn an_unreviewed_ship_the_fast_forward_refuses_is_one_line() {
+    let r = Repo::new("unreviewedff");
+    r.ok(&r.main, &["wt", "new", "u/x"]);
+    let wt = r.wt("u/x");
+    let edited = format!("{}\n", r.tasks());
+    r.commit_in(&wt, "TASKS.md", &edited);
+    // Main's checkout holds an uncommitted queue row: git refuses the fast-forward.
+    std::fs::write(
+        r.main.join("TASKS.md"),
+        format!("{}- [ ] #9 peer\n", r.tasks()),
+    )
+    .unwrap();
+    let out = r.refuses(&r.main, &["ship", "u/x"]);
+    assert!(
+        out.contains("fast-forward") && !out.contains("shipping unreviewed"),
+        "{out}"
+    );
+    assert!(wt.exists());
+}
+
+#[test]
+fn ship_accepted_lands_every_accepted_branch_bottom_of_stack_first() {
+    let r = Repo::new("shipaccepted");
+    r.ok(&r.main, &["add", "bottom"]);
+    r.ok(&r.main, &["add", "top"]);
+    r.ok(&r.main, &["add", "apart"]);
+    r.ok(&r.main, &["add", "unreviewed"]);
+    // Named so that name order and stack order disagree.
+    r.ok(&r.main, &["wt", "new", "z/bottom"]);
+    let bottom = r.wt("z/bottom");
+    r.commit_in(&bottom, "bottom", "b\n");
+    r.ok(&bottom, &["submit", "1"]);
+    r.ok(&r.main, &["wt", "new", "a/top", "--from", "z/bottom"]);
+    let top = r.wt("a/top");
+    r.commit_in(&top, "top", "t\n");
+    r.ok(&top, &["submit", "2"]);
+    r.ok(&r.main, &["wt", "new", "m/apart"]);
+    let apart = r.wt("m/apart");
+    r.commit_in(&apart, "apart", "a\n");
+    r.ok(&apart, &["submit", "3"]);
+    r.ok(&r.main, &["wt", "new", "u/open"]);
+    let open = r.wt("u/open");
+    r.commit_in(&open, "open", "o\n");
+    r.ok(&open, &["submit", "4"]);
+    r.ok(&r.main, &["accept", "2", "1", "3"]);
+
+    assert!(
+        r.fails(&r.main, &["ship", "--accepted", "-m", "x", "--squash"])
+            .contains("drop it")
+    );
+    assert!(
+        r.fails(&r.main, &["ship", "--accepted", "z/bottom"])
+            .contains("drop the branch name")
+    );
+
+    let out = r.ok(&r.main, &["ship", "--accepted", "--sync"]);
+    let at = |b: &str| {
+        out.find(&format!("ship: {b} is on main"))
+            .unwrap_or(usize::MAX)
+    };
+    assert!(at("z/bottom") < at("a/top"), "{out}");
+    assert!(at("m/apart") < usize::MAX, "{out}");
+    for f in ["bottom", "top", "apart"] {
+        assert!(r.main.join(f).exists(), "{f} not landed:\n{out}");
+    }
+    assert!(!r.main.join("open").exists());
+    r.git(
+        &r.main,
+        &["rev-parse", "--verify", "-q", "refs/heads/u/open"],
+    );
+    assert!(
+        r.ok(&r.main, &["ship", "--accepted"])
+            .contains("no accepted branch")
+    );
+}
+
+#[test]
+fn a_parent_that_never_landed_does_not_authorise_its_child_plain_name() {
+    a_parent_that_never_landed_does_not_authorise_its_child("parent.txt");
+}
+
+#[test]
+fn a_parent_that_never_landed_does_not_authorise_its_child_non_ascii_name() {
+    a_parent_that_never_landed_does_not_authorise_its_child("é");
+}
+
+#[test]
+fn a_parent_that_never_landed_does_not_authorise_its_child_pathspec_magic_name() {
+    a_parent_that_never_landed_does_not_authorise_its_child(":!*");
+}
+
+#[test]
+fn a_parent_that_never_landed_does_not_authorise_its_child_when_it_changed_a_submodule() {
+    // A repository that hides submodules from diffs must not hide a parent
+    // whose only change is a gitlink.
+    let r = Repo::new("unlandedsub");
+    r.git(&r.main, &["config", "diff.ignoreSubmodules", "all"]);
+    r.ok(&r.main, &["add", "bottom"]);
+    r.ok(&r.main, &["add", "top"]);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let a = r.wt("s/a");
+    let sha = r.git(&a, &["rev-parse", "HEAD"]);
+    r.git(
+        &a,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sha},sub"),
+        ],
+    );
+    r.git(&a, &["commit", "-qm", "parent"]);
+    r.ok(&a, &["submit", "1"]);
+    r.ok(&r.main, &["wt", "new", "s/b", "--from", "s/a"]);
+    let b = r.wt("s/b");
+    r.commit_in(&b, "b", "b\n");
+    r.ok(&b, &["submit", "2"]);
+    r.ok(&r.main, &["accept", "1", "2"]);
+    let a_tip = r.git(&r.main, &["rev-parse", "s/a"]);
+    // The gitlink has no checkout, so the worktree reads as modified.
+    r.git(
+        &r.main,
+        &["worktree", "remove", "--force", a.to_str().unwrap()],
+    );
+    r.git(&r.main, &["branch", "-D", "s/a"]);
+    r.git(&b, &["rebase", "-q", "--onto", "main", &a_tip]);
+    let out = r.fails(&r.main, &["ship", "s/b"]);
+    assert!(out.contains("is not the change #2 accepted"), "{out}");
+    assert!(!r.main.join("b").exists());
+}
+
+#[test]
+fn a_stacked_branch_changed_after_review_is_refused_once_its_parent_landed() {
+    let r = Repo::new("stackdrift");
+    r.ok(&r.main, &["add", "bottom"]);
+    r.ok(&r.main, &["add", "top"]);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let a = r.wt("s/a");
+    r.commit_in(&a, "a", "a\n");
+    r.ok(&a, &["submit", "1"]);
+    r.ok(&r.main, &["wt", "new", "s/b", "--from", "s/a"]);
+    let b = r.wt("s/b");
+    r.commit_in(&b, "b", "b\n");
+    r.ok(&b, &["submit", "2"]);
+    r.ok(&r.main, &["accept", "1", "2"]);
+    r.commit_in(&b, "b", "b, after review\n");
+    let out = r.fails(&r.main, &["ship", "--accepted", "--sync"]);
+    assert!(
+        out.contains("stopped at s/b: s/b is not the change #2 accepted")
+            && out.contains("(shipped s/a)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn ship_accepted_stops_at_the_first_refusal_naming_the_branch() {
+    let r = Repo::new("shipacceptedstop");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["add", "two"]);
+    for (id, b) in [("1", "a/one"), ("2", "b/two")] {
+        r.ok(&r.main, &["wt", "new", b]);
+        let wt = r.wt(b);
+        r.commit_in(&wt, id, "x\n");
+        r.ok(&wt, &["submit", id]);
+    }
+    r.ok(&r.main, &["accept", "1", "2"]);
+    // A commit of main's own: both are behind by more than queue edits, so
+    // without --sync the first one refuses and nothing lands.
+    r.commit_in(&r.main, "onmain", "m\n");
+    let out = r.fails(&r.main, &["ship", "--accepted"]);
+    let refusal = out.lines().last().unwrap_or("");
+    assert!(
+        refusal.starts_with("5w: stopped at a/one: ")
+            && refusal.contains("--sync")
+            && refusal.contains("none shipped"),
+        "{out}"
+    );
+    assert!(!r.main.join("1").exists());
+    // A dirty worktree stops b/two after a/one landed; the refusal says both.
+    std::fs::write(r.wt("b/two").join("stray"), "s\n").unwrap();
+    r.git(&r.wt("b/two"), &["add", "stray"]);
+    let out = r.fails(&r.main, &["ship", "--accepted", "--sync"]);
+    let refusal = out.lines().last().unwrap_or("");
+    assert!(
+        refusal.starts_with("5w: stopped at b/two: ")
+            && refusal.contains("uncommitted")
+            && refusal.contains("(shipped a/one)"),
+        "{out}"
+    );
+    assert!(r.main.join("1").exists() && !r.main.join("2").exists());
+    r.git(
+        &r.main,
+        &["rev-parse", "--verify", "-q", "refs/heads/b/two"],
+    );
+}
+
+#[test]
+fn ship_accepted_records_landings_after_a_branch_turns_gate_trunk_on() {
+    let (r, out, ok, err) = ship_accepted_over_a_config_change(
+        "shipacceptedgateon",
+        false,
+        &[&[("gate_trunk = false", "gate_trunk = true")]],
+    );
+    assert!(out.contains("landing of #2 recorded"), "{out}");
+    assert!(ok, "{out}\n{err}");
+    assert!(r.main.join("code").exists());
+}
+
+#[test]
+fn ship_accepted_still_records_landings_after_a_branch_turns_gate_trunk_off() {
+    let (r, out, ok, err) = ship_accepted_over_a_config_change(
+        "shipacceptedgateoff",
+        true,
+        &[&[("gate_trunk = true", "gate_trunk = false")]],
+    );
+    assert!(
+        out.contains("landing of #1 recorded") && out.contains("landing of #2 recorded"),
+        "{out}"
+    );
+    assert!(ok, "{out}\n{err}");
+    assert!(r.main.join("code").exists());
+}
+
+#[test]
+fn ship_accepted_records_landings_through_a_push_that_turns_gate_trunk_on_then_off() {
+    let (r, out, ok, err) = ship_accepted_over_a_config_change(
+        "shipacceptedgateonoff",
+        false,
+        &[
+            &[("gate_trunk = false", "gate_trunk = true")],
+            &[("gate_trunk = true", "gate_trunk = false")],
+        ],
+    );
+    assert!(out.contains("landing of #2 recorded"), "{out}");
+    assert!(ok, "{out}\n{err}");
+    assert!(r.main.join("code").exists());
+}
+
+#[test]
+fn gate_trunk_does_not_report_a_broken_record_from_before_it_was_on() {
+    let r = Repo::new("gatebrokenoldrecord");
+    let server = server_of(&r);
+    let before = r.git(&server, &["rev-parse", "main"]);
+    r.commit_in(&r.main, "old.txt", "old\n");
+    r.git(
+        &r.main,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "chore(tasks): land #1\n\nLanded: nonsense",
+        ],
+    );
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        &cfg.replace("gate_trunk = false", "gate_trunk = true"),
+    );
+    r.commit_in(&r.main, "new.txt", "new\n");
+    let uncovered = r.git(&r.main, &["rev-parse", "--short=12", "HEAD"]);
+    let (ok, err) = push_to(&r, &["main"]);
+    assert!(
+        !ok && err.contains(&format!(
+            "{uncovered}: code on main that no landing record covers"
+        )) && !err.contains("covers nothing")
+            && err.contains("1 finding(s)"),
+        "{err}"
+    );
+    assert_eq!(r.git(&server, &["rev-parse", "main"]), before);
+}
+
+#[test]
+fn ship_accepted_stops_after_a_branch_renames_what_the_gate_reads() {
+    let (r, out, ok, err) = ship_accepted_over_a_config_change(
+        "shipacceptedrename",
+        true,
+        &[&[(
+            "commit_prefix = \"chore(tasks)\"",
+            "commit_prefix = \"queue\"",
+        )]],
+    );
+    // a0/cfg lands under the config it replaces; the rest waits for its push.
+    assert!(
+        out.contains("landing of #1 recorded")
+            && out.contains("push main, then")
+            && !out.contains("b/code is on main"),
+        "{out}"
+    );
+    assert!(ok, "{out}\n{err}");
+    assert!(!r.main.join("code").exists());
+}

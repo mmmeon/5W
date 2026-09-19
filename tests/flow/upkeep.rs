@@ -1,0 +1,962 @@
+//! Staying current: update-files, doctor's notes and self-update.
+
+use crate::common::*;
+
+#[test]
+fn a_project_requiring_a_newer_5w_is_refused_clearly() {
+    let r = Repo::new("requires");
+    // init pins the version that wrote it.
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    assert!(
+        cfg.contains(&format!("requires = \"{}\"", env!("CARGO_PKG_VERSION"))),
+        "{cfg}"
+    );
+    r.ok(&r.main, &["doctor"]);
+
+    set_requires(&r, "99.0.0");
+    let out = r.refuses(&r.main, &["ready"]);
+    assert!(
+        out.contains("requires 5w 99.0.0 or later") && out.contains("releases/tag/v99.0.0"),
+        "{out}"
+    );
+    // A newer key alongside does not mask the pin.
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap() + "future_key = true\n";
+    std::fs::write(r.main.join(".5w.toml"), cfg).unwrap();
+    r.git(&r.main, &["commit", "-qam", "future"]);
+    assert!(r.fails(&r.main, &["ready"]).contains("requires 5w 99.0.0"));
+    // Nothing that does not need the project is blocked.
+    r.ok(&r.main, &["--version"]);
+}
+
+#[test]
+fn a_requires_given_twice_reads_as_the_last_for_the_check_and_update_files_pin() {
+    let r = Repo::new("requires-twice");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let pin = |v: &str| format!("requires = \"{v}\"");
+    // init's pin first, a newer one last: the last is the pin, as the config stores it.
+    let init = pin(env!("CARGO_PKG_VERSION"));
+    let twice = |v: &str| {
+        cfg.replacen(
+            "gate_trunk = false",
+            &format!("gate_trunk = false\n{}", pin(v)),
+            1,
+        )
+    };
+    std::fs::write(r.main.join(".5w.toml"), twice("99.0.0")).unwrap();
+    r.git(&r.main, &["commit", "-qam", "pin twice"]);
+    assert!(r.fails(&r.main, &["ready"]).contains("requires 5w 99.0.0"));
+
+    // --pin rewrites the last and drops the other.
+    std::fs::write(r.main.join(".5w.toml"), twice("0.0.9")).unwrap();
+    r.git(&r.main, &["commit", "-qam", "older pin last"]);
+    assert!(r.ok(&r.main, &["doctor"]).contains(&pin("0.0.9")));
+    r.ok(&r.main, &["update-files", "--pin"]);
+    let now = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let pins: Vec<&str> = now.lines().filter(|l| l.starts_with("requires")).collect();
+    assert_eq!(pins, [init.as_str()], "{now}");
+    assert_eq!(
+        now,
+        twice(env!("CARGO_PKG_VERSION")).replacen(&format!("{init}\n"), "", 1)
+    );
+    r.git(&r.main, &["commit", "-qam", "repin"]);
+    assert!(!r.ok(&r.main, &["doctor"]).contains("requires ="));
+}
+
+#[test]
+fn an_unknown_key_says_a_newer_5w_may_know_it() {
+    let r = Repo::new("unknownkey");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap() + "future_key = true\n";
+    std::fs::write(r.main.join(".5w.toml"), cfg).unwrap();
+    r.git(&r.main, &["commit", "-qam", "future"]);
+    assert!(
+        r.fails(&r.main, &["doctor"])
+            .contains("a newer one may know it")
+    );
+    // The queue reads the trunk's last config that parses, and says why.
+    let out = r.ok(&r.main, &["ready"]);
+    assert!(
+        out.contains("is broken")
+            && out.contains("a newer one may know it")
+            && out.contains("upgrade 5w, or ship the repair"),
+        "{out}"
+    );
+}
+
+#[test]
+fn doctor_finds_stale_installed_files_and_update_files_refreshes_them() {
+    let r = Repo::new("stale");
+    r.ok(&r.main, &["hook", "install"]);
+    let proto = std::fs::read_to_string(r.main.join("PROTOCOL.md")).unwrap();
+    assert!(proto.starts_with(&format!(
+        "<!-- 5w {} protocol -->",
+        env!("CARGO_PKG_VERSION")
+    )));
+    assert!(!r.ok(&r.main, &["doctor"]).contains("note: PROTOCOL.md"));
+
+    // As if an older 5w had installed both.
+    let old = proto
+        .replacen(env!("CARGO_PKG_VERSION"), "0.0.9", 1)
+        .replace("## Commits", "## Commit rules");
+    std::fs::write(r.main.join("PROTOCOL.md"), old).unwrap();
+    r.git(&r.main, &["commit", "-qam", "old protocol"]);
+    let hook = r.main.join(".git/hooks/pre-commit");
+    let h = std::fs::read_to_string(&hook)
+        .unwrap()
+        .replace(env!("CARGO_PKG_VERSION"), "0.0.9");
+    std::fs::write(&hook, h).unwrap();
+    set_requires(&r, "0.0.9");
+
+    let doc = r.ok(&r.main, &["doctor"]);
+    assert!(doc.contains("PROTOCOL.md is from 0.0.9"), "{doc}");
+    assert!(doc.contains("pre-commit hook is from an older 5w"), "{doc}");
+    assert!(doc.contains("requires = \"0.0.9\""), "{doc}");
+
+    let up = r.ok(&r.main, &["update-files", "--pin"]);
+    assert!(
+        up.contains("updated PROTOCOL.md")
+            && up.contains("updated pre-commit hook")
+            && up.contains("requires"),
+        "{up}"
+    );
+    // Left for review, not committed.
+    let status = r.git(&r.main, &["status", "--porcelain"]);
+    assert!(
+        status.contains("PROTOCOL.md") && status.contains(".5w.toml"),
+        "{status}"
+    );
+    r.git(&r.main, &["commit", "-qam", "update 5w files"]);
+    let doc = r.ok(&r.main, &["doctor"]);
+    assert!(
+        !doc.contains("note: PROTOCOL")
+            && !doc.contains("hook is from")
+            && !doc.contains("requires ="),
+        "{doc}"
+    );
+    assert!(r.ok(&r.main, &["update-files"]).contains("up to date"));
+}
+
+#[test]
+fn version_latest_reports_the_newest_release_and_changes_nothing() {
+    let rel = Releases::new("latest");
+    let path = std::env::var("PATH").unwrap();
+    let before = std::fs::read(&rel.exe).unwrap();
+
+    let (ok, out) = rel.run(&rel.root, &path, &["version"]);
+    assert!(
+        ok && out.trim() == format!("5w {}", env!("CARGO_PKG_VERSION")),
+        "{out}"
+    );
+
+    // No release published yet: said so, in one line.
+    let (ok, out) = rel.run(&rel.root, &path, &["version", "--latest"]);
+    assert!(!ok && out.contains("no release found at file://"), "{out}");
+
+    let o = Command::new("sha256sum").arg("--version").output();
+    if o.is_err() {
+        eprintln!("skipped the rest: no sha256sum to write the fixture");
+        return;
+    }
+    rel.write_sums();
+    let (ok, out) = rel.run(&rel.root, &path, &["version", "--latest"]);
+    assert!(
+        ok && out.contains(&format!("newest release {FAKE}"))
+            && out.contains("5w self-update --latest")
+            && out.lines().count() == 1,
+        "{out}"
+    );
+    assert_eq!(std::fs::read(&rel.exe).unwrap(), before);
+
+    // A release with no SHA256SUMS.asc is not installed.
+    std::fs::write(rel.root.join("key.asc"), "").unwrap();
+    let (ok, out) = rel.run(&rel.root, &path, &["self-update", "--latest"]);
+    assert!(!ok && out.contains("no SHA256SUMS.asc"), "{out}");
+    assert_eq!(std::fs::read(&rel.exe).unwrap(), before);
+
+    // Without the tools it shells out to: one line naming the missing one.
+    let empty = rel.root.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let empty = empty.to_str().unwrap();
+    let (ok, out) = rel.run(&rel.root, empty, &["version", "--latest"]);
+    assert!(!ok && out.contains("needs curl on PATH"), "{out}");
+    let (ok, out) = rel.run(&rel.root, empty, &["self-update", "--latest"]);
+    assert!(
+        !ok && out.contains("needs curl on PATH") && out.lines().count() == 1,
+        "{out}"
+    );
+    // gpg missing while curl is there.
+    let only_curl = rel.root.join("only-curl");
+    std::fs::create_dir_all(&only_curl).unwrap();
+    let curl = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v curl"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(curl.trim(), only_curl.join("curl")).unwrap();
+    let (ok, out) = rel.run(
+        &rel.root,
+        only_curl.to_str().unwrap(),
+        &["self-update", "--latest"],
+    );
+    assert!(!ok && out.contains("needs gpg on PATH"), "{out}");
+    assert_eq!(std::fs::read(&rel.exe).unwrap(), before);
+}
+
+#[test]
+fn self_update_installs_only_a_signed_matching_release() {
+    for tool in ["gpg", "sha256sum", "curl"] {
+        if Command::new(tool).arg("--version").output().is_err() {
+            eprintln!("skipped: no {tool} in the test environment");
+            return;
+        }
+    }
+    let rel = Releases::new("selfupdate");
+    let path = std::env::var("PATH").unwrap();
+    let before = std::fs::read(&rel.exe).unwrap();
+    let release = gpg_key(&rel.root, "key");
+    let other = gpg_key(&rel.root, "other");
+    rel.write_sums();
+    let sums = rel.dir().join("SHA256SUMS");
+    let sign = |gpg: &dyn Fn(&[&str]) -> Output| {
+        let asc = rel.dir().join("SHA256SUMS.asc");
+        let o = gpg(&[
+            "--yes",
+            "--armor",
+            "--detach-sign",
+            "-o",
+            asc.to_str().unwrap(),
+            sums.to_str().unwrap(),
+        ]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    let untouched = |out: &str| {
+        assert_eq!(std::fs::read(&rel.exe).unwrap(), before, "{out}");
+        let left: Vec<_> = std::fs::read_dir(rel.root.join("bin")).unwrap().collect();
+        assert_eq!(left.len(), 1, "{out}");
+    };
+
+    // A key from the environment is not trusted for a download from the network.
+    let (ok, out) = rel.run_with(
+        &rel.root,
+        &path,
+        &["self-update", "--latest"],
+        &[("FIVEW_RELEASES_URL", "https://example.invalid/releases")],
+    );
+    assert!(
+        !ok && out.contains("FIVEW_RELEASE_KEY is honoured only with a file://")
+            && out.lines().count() == 1,
+        "{out}"
+    );
+    untouched(&out);
+
+    // Signed by a key that is not the release key.
+    sign(&other);
+    let (ok, out) = rel.run(&rel.root, &path, &["self-update", "--latest"]);
+    assert!(
+        !ok && out.contains("not signed by the 5W release key"),
+        "{out}"
+    );
+    untouched(&out);
+
+    // Two signatures, one of them the release key's.
+    let asc = rel.dir().join("SHA256SUMS.asc");
+    let other_sig = std::fs::read(&asc).unwrap();
+    sign(&release);
+    let mut both = std::fs::read(&asc).unwrap();
+    both.extend(other_sig);
+    std::fs::write(&asc, both).unwrap();
+    let (ok, out) = rel.run(&rel.root, &path, &["self-update", "--latest"]);
+    assert!(
+        !ok && out.contains("not signed by the 5W release key"),
+        "{out}"
+    );
+    untouched(&out);
+
+    // Signed by the release key, but not SHA256SUMS as a release writes it:
+    // every such file is refused whole.
+    let good_sums = std::fs::read_to_string(&sums).unwrap();
+    let line = good_sums.trim_end();
+    for bad in [
+        format!("{good_sums}\n"),
+        format!("{good_sums}# note\n"),
+        format!("{good_sums}{good_sums}"),
+        line.to_string(),
+        good_sums.replacen("  ", " ", 1),
+        good_sums.replacen("  5w-", "  ../5w-", 1),
+        good_sums.replacen("  5w-", " *5w-", 1),
+        good_sums.replacen(FAKE, "9.9.9-rc1", 1),
+    ] {
+        std::fs::write(&sums, &bad).unwrap();
+        sign(&release);
+        let (ok, out) = rel.run(&rel.root, &path, &["self-update", "--latest"]);
+        assert!(
+            !ok && out.contains("not in the release format"),
+            "{bad:?}: {out}"
+        );
+        untouched(&out);
+    }
+
+    // A signed commit is text the release key signed that can carry a sums line:
+    // its payload as SHA256SUMS, its signature as SHA256SUMS.asc.
+    let asset = rel.dir().join(Releases::asset());
+    let good = std::fs::read(&asset).unwrap();
+    let evil = b"#!/bin/sh\necho evil\n";
+    let o = Command::new("sha256sum")
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(evil)?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    let evil_hash = String::from_utf8_lossy(&o.stdout)[..64].to_string();
+    let git = |args: &[&str]| {
+        let o = Command::new("git")
+            .args(args)
+            .current_dir(rel.root.join("commit"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GNUPGHOME", rel.root.join("gnupg-key"))
+            .env("GIT_AUTHOR_NAME", "key")
+            .env("GIT_AUTHOR_EMAIL", "key@example.com")
+            .env("GIT_COMMITTER_NAME", "key")
+            .env("GIT_COMMITTER_EMAIL", "key@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    std::fs::create_dir_all(rel.root.join("commit")).unwrap();
+    git(&["init", "-q"]);
+    let fpr = String::from_utf8_lossy(&release(&["--with-colons", "--list-secret-keys"]).stdout)
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("fpr:")
+                .map(|f| f.trim_matches(':').to_string())
+        })
+        .unwrap();
+    let msg = format!("{evil_hash}  {}\n", Releases::asset());
+    git(&[
+        "-c",
+        &format!("user.signingkey={fpr}"),
+        "commit",
+        "-q",
+        "-S",
+        "--allow-empty",
+        "-m",
+        &msg,
+    ]);
+    let raw = git(&["cat-file", "commit", "HEAD"]);
+    let (mut payload, mut signature, mut in_sig) = (String::new(), String::new(), false);
+    for l in raw.split_inclusive('\n') {
+        if let Some(first) = l.strip_prefix("gpgsig ") {
+            signature.push_str(first);
+            in_sig = true;
+        } else if in_sig && l.starts_with(' ') {
+            signature.push_str(&l[1..]);
+        } else {
+            in_sig = false;
+            payload.push_str(l);
+        }
+    }
+    assert!(
+        payload.contains(&msg) && signature.contains("BEGIN PGP SIGNATURE"),
+        "{raw}"
+    );
+    std::fs::write(&sums, &payload).unwrap();
+    std::fs::write(&asc, &signature).unwrap();
+    std::fs::write(&asset, evil).unwrap();
+    let (ok, out) = rel.run(&rel.root, &path, &["self-update", "--latest"]);
+    // The signature is good; the text is not a release's.
+    assert!(!ok && out.contains("not in the release format"), "{out}");
+    untouched(&out);
+    // Served as the latest release's sums too.
+    let latest = rel.root.join("releases/latest/download/SHA256SUMS");
+    let good_latest = std::fs::read(&latest).unwrap();
+    std::fs::write(&latest, &payload).unwrap();
+    let (ok, out) = rel.run(&rel.root, &path, &["version", "--latest"]);
+    assert!(!ok && out.contains("is not a 5w SHA256SUMS"), "{out}");
+    std::fs::write(&latest, good_latest).unwrap();
+    std::fs::write(&asset, &good).unwrap();
+    std::fs::write(&sums, &good_sums).unwrap();
+
+    // Signed, but the binary is not the one the sums name.
+    sign(&release);
+    std::fs::write(&asset, evil).unwrap();
+    let (ok, out) = rel.run(&rel.root, &path, &["self-update", "--latest"]);
+    assert!(!ok && out.contains("does not match SHA256SUMS"), "{out}");
+    untouched(&out);
+    std::fs::write(&asset, good).unwrap();
+
+    // A pin given twice is the last, as the config reads it.
+    let r = Repo::new("selfupdate-pin-twice");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        format!("requires = \"{FAKE}\"\n{cfg}"),
+    )
+    .unwrap();
+    r.git(&r.main, &["commit", "-qam", "pin twice"]);
+    let (ok, out) = rel.run(&r.main, &path, &["self-update"]);
+    assert!(ok && out.contains("satisfies requires"), "{out}");
+    untouched(&out);
+
+    // By default, the version the project pins — even one this binary refuses.
+    let r = Repo::new("selfupdate-pin");
+    set_requires(&r, FAKE);
+    let (ok, out) = rel.run(&r.main, &path, &["ready"]);
+    assert!(!ok && out.contains(&format!("requires 5w {FAKE}")), "{out}");
+    let (ok, out) = rel.run(&r.main, &path, &["self-update"]);
+    assert!(
+        ok && out.contains(&format!("5w {} → {FAKE}", env!("CARGO_PKG_VERSION"))),
+        "{out}"
+    );
+    let o = Command::new(&rel.exe).arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        format!("5w {FAKE}")
+    );
+    assert_eq!(std::fs::read_dir(rel.root.join("bin")).unwrap().count(), 1);
+}
+
+#[test]
+fn queue_commits_are_signed_when_the_repository_signs() {
+    if Command::new("gpg").arg("--version").output().is_err() {
+        eprintln!("skipped: no gpg");
+        return;
+    }
+    let r = Repo::new("signed");
+    let home = r.root.join("gnupg");
+    std::fs::create_dir_all(&home).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let gpg = |args: &[&str]| {
+        Command::new("gpg")
+            .env("GNUPGHOME", &home)
+            .args(["--batch", "--pinentry-mode", "loopback", "--passphrase", ""])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(
+        gpg(&[
+            "--quick-generate-key",
+            "t <t@example.com>",
+            "ed25519",
+            "sign",
+            "never"
+        ])
+        .status
+        .success()
+    );
+    let fpr = String::from_utf8_lossy(&gpg(&["--with-colons", "--list-secret-keys"]).stdout)
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("fpr:")
+                .map(|f| f.trim_matches(':').to_string())
+        })
+        .unwrap();
+    r.git(&r.main, &["config", "commit.gpgsign", "true"]);
+    r.git(&r.main, &["config", "user.signingkey", &fpr]);
+
+    let mut c = Command::new(bin5w());
+    c.args(["add", "signed row"]).current_dir(&r.main);
+    env(&mut c, &r.root);
+    c.env("GNUPGHOME", &home);
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+
+    let mut v = Command::new("git");
+    v.args(["log", "-1", "--format=%G? %GF"])
+        .current_dir(&r.main);
+    env(&mut v, &r.root);
+    v.env("GNUPGHOME", &home);
+    let shown = String::from_utf8_lossy(&v.output().unwrap().stdout)
+        .trim()
+        .to_string();
+    assert!(shown.ends_with(&fpr) && !shown.starts_with('N'), "{shown}");
+}
+
+#[test]
+fn worktree_paths_are_normalized() {
+    let r = Repo::new("wt-paths");
+    r.ok(&r.main, &["add", "test task"]);
+
+    // Configure the worktree root to use a relative path to trigger the normalization issue
+    let config_path = r.main.join(".5w.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config = config.replace(
+        "[worktrees]",
+        "[worktrees]\nroot = \"../wt-rel\"\ninstall = \"true\"",
+    );
+    r.commit_in(&r.main, ".5w.toml", &config);
+
+    // Create a new worktree using the relative path configuration; --install prints its directory
+    let output = r.ok_with_relative_wt(&r.main, &["wt", "new", "feature/test", "--install"]);
+    assert!(output.contains("(in "), "{output}");
+
+    // Verify the output path is normalized (no .. components)
+    assert!(
+        !output.contains(".."),
+        "wt new output should not contain .. components, got:\n{}",
+        output
+    );
+
+    // Also verify wt path returns normalized paths
+    let path_output = r.ok_with_relative_wt(&r.main, &["wt", "path", "feature/test"]);
+    assert!(
+        !path_output.trim().contains(".."),
+        "wt path output should not contain .. components, got: {}",
+        path_output
+    );
+
+    // Refusals naming a directory under the root print it clean too
+    std::fs::create_dir_all(r.root.join("wt-rel/feature-fresh")).unwrap();
+    std::fs::create_dir_all(r.root.join("wt-rel/feature-taken")).unwrap();
+    r.git(&r.main, &["branch", "feature/taken"]);
+    for args in [
+        &["wt", "new", "feature/fresh"][..],
+        &["wt", "add", "feature/taken"][..],
+    ] {
+        let o = r.cli_with_relative_wt(&r.main, args);
+        let out = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(!o.status.success() && out.contains("exists"), "{out}");
+        assert!(!out.contains(".."), "{args:?}: {out}");
+    }
+}
+
+#[test]
+fn relative_wt_root_env_is_read_from_the_primary_checkout() {
+    let r = Repo::new("wt-env-rel");
+    r.ok(&r.main, &["wt", "new", "a/first"]);
+    let sub = r.wt("a/first").join("deep/er");
+    std::fs::create_dir_all(&sub).unwrap();
+    let run = |cwd: &Path, args: &[&str]| {
+        let mut c = Command::new(bin5w());
+        c.args(args).current_dir(cwd);
+        env(&mut c, &r.root);
+        c.env("FIVEW_WT_ROOT", "../wt-rel");
+        let o = c.output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(
+            o.status.success(),
+            "{args:?}: {out}{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        out
+    };
+    // From a subdirectory of another worktree: lands under <primary>/../wt-rel, where `wt path` says.
+    run(&sub, &["wt", "new", "a/second", "--from", "main"]);
+    let want = r.root.join("wt-rel/a-second");
+    assert!(want.join("README").exists(), "not at {}", want.display());
+    assert_eq!(
+        run(&sub, &["wt", "path", "a/second"]).trim(),
+        want.to_str().unwrap()
+    );
+    assert_eq!(
+        run(&r.main, &["wt", "path", "a/second"]).trim(),
+        want.to_str().unwrap()
+    );
+    // The refusal check looks at the same directory git would use.
+    std::fs::create_dir_all(r.root.join("wt-rel/a-third")).unwrap();
+    let mut c = Command::new(bin5w());
+    c.args(["wt", "new", "a/third"]).current_dir(&sub);
+    env(&mut c, &r.root);
+    c.env("FIVEW_WT_ROOT", "../wt-rel");
+    let o = c.output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("exists"), "{err}");
+}
+
+#[test]
+fn empty_wt_root_env_is_treated_as_unset() {
+    let r = Repo::new("wt-env-empty");
+    for (val, branch) in [("", "a/empty"), ("  ", "a/blank")] {
+        let mut c = Command::new(bin5w());
+        c.args(["wt", "new", branch]).current_dir(&r.main);
+        env(&mut c, &r.root);
+        c.env("FIVEW_WT_ROOT", val);
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let slug = branch.replace('/', "-");
+        // The default root beside the primary, never inside it.
+        assert!(r.root.join("repo-wt").join(&slug).join("README").exists());
+        assert!(!r.main.join(&slug).exists());
+        assert!(!r.main.join(val).join(&slug).exists());
+    }
+}
+
+#[test]
+fn wt_rm_finds_force_anywhere_in_the_arguments() {
+    let r = Repo::new("wt-rm-force");
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    std::fs::write(wt.join("scratch"), "dirty").unwrap();
+    assert!(r.refuses(&r.main, &["wt", "rm", "a/x"]).contains("--force"));
+    r.ok(&r.main, &["wt", "rm", "--force", "a/x"]);
+    assert!(!wt.exists());
+    assert!(
+        r.fails(&r.main, &["wt", "rm", "--forse", "a/x"])
+            .contains("unknown flag")
+    );
+}
+
+#[test]
+fn wt_prune_lists_then_removes_only_empty_clean_unnamed_branches() {
+    let r = Repo::new("wt-prune");
+    std::fs::write(r.main.join(".gitignore"), ".env\ntarget\n").unwrap();
+    r.git(&r.main, &["add", ".gitignore"]);
+    r.git(&r.main, &["commit", "-qm", "ignore"]);
+    // Empty, clean, and no open task suggests the name: removable, worktree or not, stacked or not.
+    r.ok(&r.main, &["wt", "new", "t/empty"]);
+    r.ok(&r.main, &["wt", "new", "t/stacked", "--from", "t/empty"]);
+    r.git(&r.main, &["branch", "t/bare"]);
+    // Kept: a commit past its parent; a task naming it; uncommitted or ignored files.
+    r.ok(&r.main, &["wt", "new", "t/work"]);
+    r.commit_in(&r.wt("t/work"), "x", "x\n");
+    r.ok(&r.main, &["add", "named", "branch:t/named"]);
+    r.ok(&r.main, &["wt", "new", "t/named"]);
+    r.ok(&r.main, &["wt", "new", "t/dirty"]);
+    std::fs::write(r.wt("t/dirty").join("scratch"), "s\n").unwrap();
+    r.ok(&r.main, &["wt", "new", "t/ignored"]);
+    std::fs::write(r.wt("t/ignored").join(".env"), "SECRET=1\n").unwrap();
+    r.ok(&r.main, &["wt", "new", "t/disposable"]);
+    std::fs::create_dir_all(r.wt("t/disposable").join("target")).unwrap();
+    std::fs::write(r.wt("t/disposable").join("target/o"), "o\n").unwrap();
+    r.ok(&r.main, &["wt", "new", "t/perennial"]);
+    r.git(
+        &r.main,
+        &[
+            "config",
+            "git-town-branch.t/perennial.branchtype",
+            "perennial",
+        ],
+    );
+
+    let empty_wt = r.wt("t/empty");
+    let dry = r.ok(&r.main, &["wt", "prune"]);
+    for b in ["t/empty", "t/stacked", "t/bare", "t/disposable"] {
+        assert!(dry.contains(&format!("remove {b}")), "{b}: {dry}");
+    }
+    assert!(
+        dry.contains("kept t/dirty") && dry.contains("kept t/ignored"),
+        "{dry}"
+    );
+    assert!(dry.contains(".env"), "{dry}");
+    for b in ["t/work", "t/named", "t/perennial", "main"] {
+        assert!(!dry.contains(&format!(" {b}")), "{b}: {dry}");
+    }
+    assert!(dry.contains("--yes"), "{dry}");
+    // A dry run touches nothing.
+    assert!(empty_wt.exists());
+    r.git(&r.main, &["rev-parse", "--verify", "t/bare"]);
+
+    assert!(
+        r.fails(&r.main, &["wt", "prune", "--yse"])
+            .contains("unknown flag")
+    );
+
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(out.contains("removed"), "{out}");
+    assert!(!empty_wt.exists());
+    let branches = r.git(&r.main, &["branch", "--format=%(refname:short)"]);
+    for b in ["t/empty", "t/stacked", "t/bare", "t/disposable"] {
+        assert!(!branches.lines().any(|l| l == b), "{b}: {branches}");
+        assert!(
+            r.git(&r.main, &["config", "--get-regexp", "git-town-branch"])
+                .lines()
+                .all(|l| !l.starts_with(&format!("git-town-branch.{b}."))),
+            "{b}"
+        );
+    }
+    for b in [
+        "main",
+        "t/work",
+        "t/named",
+        "t/dirty",
+        "t/ignored",
+        "t/perennial",
+    ] {
+        assert!(branches.lines().any(|l| l == b), "{b}: {branches}");
+    }
+    assert!(r.wt("t/ignored").join(".env").exists());
+    assert!(r.main.join(".gitignore").exists());
+}
+
+#[test]
+fn wt_prune_keeps_the_suggested_branch_of_a_task_not_closed() {
+    let r = Repo::new("wt-prune-open");
+    r.ok(&r.main, &["add", "open work", "area:t"]);
+    // Before the first commit and before submit: nothing names the branch yet.
+    r.ok(&r.main, &["wt", "new", "t/task-1"]);
+    let wt = r.wt("t/task-1");
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(!out.contains("t/task-1"), "{out}");
+    assert!(wt.exists());
+    r.git(&r.main, &["rev-parse", "--verify", "t/task-1"]);
+}
+
+#[test]
+fn wt_prune_keeps_a_task_branch_after_the_area_changes() {
+    let r = Repo::new("wt-prune-area");
+    r.ok(&r.main, &["add", "open work", "area:a"]);
+    r.ok(&r.main, &["wt", "new", "a/task-1"]);
+    // The suggestion is now b/task-1; the worker's a/task-1 is still the task's.
+    r.ok(&r.main, &["set", "1", "area", "b"]);
+    r.ok(&r.main, &["wt", "new", "x/task-99"]);
+    let stray = r.wt("x/task-99");
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(!out.contains("a/task-1"), "{out}");
+    assert!(r.wt("a/task-1").exists());
+    r.git(&r.main, &["rev-parse", "--verify", "a/task-1"]);
+    // No task 99: its branch goes.
+    assert!(!stray.exists(), "{out}");
+    let branches = r.git(&r.main, &["branch", "--format=%(refname:short)"]);
+    assert!(!branches.lines().any(|l| l == "x/task-99"), "{branches}");
+}
+
+#[test]
+fn wt_prune_keeps_a_worktree_outside_the_worktree_root() {
+    let r = Repo::new("wt-prune-outside");
+    let manual = r.root.join("manual");
+    r.git(
+        &r.main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            &manual.to_string_lossy(),
+            "-b",
+            "manual/keep",
+        ],
+    );
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(
+        out.contains("kept manual/keep — worktree outside worktrees.root"),
+        "{out}"
+    );
+    assert!(manual.exists());
+    r.git(&r.main, &["rev-parse", "--verify", "manual/keep"]);
+}
+
+#[test]
+fn wt_prune_keeps_a_branch_under_a_rebase_or_bisect() {
+    let r = Repo::new("wt-prune-rebase");
+    r.ok(&r.main, &["wt", "new", "t/rebasing"]);
+    r.ok(&r.main, &["wt", "new", "t/bisecting"]);
+    r.commit_in(&r.main, "later", "later\n");
+    let wt = r.wt("t/rebasing");
+    let mut c = Command::new("git");
+    c.args(["rebase", "-i", "main"]).current_dir(&wt);
+    env(&mut c, &r.root);
+    c.env("GIT_SEQUENCE_EDITOR", "sed -i 1ibreak");
+    assert!(c.output().unwrap().status.success());
+    r.git(&r.wt("t/bisecting"), &["bisect", "start"]);
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    for b in ["t/rebasing", "t/bisecting"] {
+        assert!(
+            out.contains(&format!("kept {b} — a rebase or bisect")),
+            "{out}"
+        );
+        r.git(&r.main, &["rev-parse", "--verify", b]);
+    }
+    assert!(wt.exists());
+}
+
+#[test]
+fn doctor_names_a_trunk_copy_of_a_branch_and_discard_copy_takes_only_an_exact_one() {
+    let r = Repo::new("copy");
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    std::fs::create_dir_all(wt.join("new/deep")).unwrap();
+    std::fs::write(wt.join("new/deep/file"), "added\n").unwrap();
+    std::fs::write(wt.join("README"), "hi\nthere\n").unwrap();
+    r.git(&wt, &["add", "-A"]);
+    r.git(&wt, &["commit", "-qm", "change"]);
+    r.ok(&r.main, &["wt", "new", "b/y"]);
+    r.commit_in(&r.wt("b/y"), "README", "other\n");
+
+    // Clean trunk: nothing to name, nothing to discard.
+    assert!(!r.ok(&r.main, &["doctor"]).contains("discard-copy"));
+    assert!(
+        r.fails(&r.main, &["wt", "discard-copy", "a/x"])
+            .contains("no uncommitted changes")
+    );
+
+    // The same change copied into the trunk checkout, part of it staged.
+    std::fs::create_dir_all(r.main.join("new/deep")).unwrap();
+    std::fs::write(r.main.join("new/deep/file"), "added\n").unwrap();
+    std::fs::write(r.main.join("README"), "hi\nthere\n").unwrap();
+    r.git(&r.main, &["add", "README"]);
+    let doc = r.ok(&r.main, &["doctor"]);
+    assert!(doc.contains("`5w wt discard-copy a/x`"), "{doc}");
+    assert!(!doc.contains("b/y"), "{doc}");
+
+    // Not exact — a byte differs, or something else is changed too: refused, untouched.
+    std::fs::write(r.main.join("new/deep/file"), "added \n").unwrap();
+    assert!(!r.ok(&r.main, &["doctor"]).contains("discard-copy"));
+    assert!(
+        r.fails(&r.main, &["wt", "discard-copy", "a/x"])
+            .contains("not exactly a/x's diff")
+    );
+    assert_eq!(
+        std::fs::read_to_string(r.main.join("new/deep/file")).unwrap(),
+        "added \n"
+    );
+    std::fs::write(r.main.join("new/deep/file"), "added\n").unwrap();
+    std::fs::write(r.main.join("mine"), "keep\n").unwrap();
+    assert!(
+        r.fails(&r.main, &["wt", "discard-copy", "a/x"])
+            .contains("not exactly")
+    );
+    std::fs::remove_file(r.main.join("mine")).unwrap();
+    assert!(
+        r.fails(&r.main, &["wt", "discard-copy", "b/y"])
+            .contains("not exactly")
+    );
+
+    // Partly staged: the staged text is in neither HEAD nor the branch.
+    std::fs::write(r.main.join("README"), "staged\n").unwrap();
+    r.git(&r.main, &["add", "README"]);
+    std::fs::write(r.main.join("README"), "hi\nthere\n").unwrap();
+    assert!(
+        r.fails(&r.main, &["wt", "discard-copy", "a/x"])
+            .contains("partly staged")
+    );
+    r.git(&r.main, &["add", "README"]);
+
+    let out = r.ok(&r.main, &["wt", "discard-copy", "a/x"]);
+    assert!(out.contains("discarded 2 file(s)"), "{out}");
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    assert!(!r.main.join("new").exists());
+    assert_eq!(
+        r.git(&r.main, &["diff", "main...a/x", "--name-only"]),
+        "README\nnew/deep/file"
+    );
+    assert!(!r.ok(&r.main, &["doctor"]).contains("discard-copy"));
+}
+
+#[test]
+fn doctor_survives_what_the_copy_check_cannot_hash() {
+    use std::os::unix::ffi::OsStrExt;
+    let r = Repo::new("copy-unhashable");
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    r.commit_in(&r.wt("a/x"), "README", "changed\n");
+    std::fs::write(r.main.join("README"), "changed\n").unwrap();
+    // An untracked nested repository, and a file whose name is not UTF-8.
+    let nested = r.main.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    r.git(&nested, &["init", "-q"]);
+    assert!(r.ok(&r.main, &["doctor"]).contains("ok"));
+    std::fs::write(
+        r.main.join(std::ffi::OsStr::from_bytes(b"bad-\xff-name")),
+        "x\n",
+    )
+    .unwrap();
+    let doc = r.ok(&r.main, &["doctor"]);
+    assert!(doc.contains("ok"), "{doc}");
+    assert!(!doc.contains("discard-copy"), "{doc}");
+    assert!(r.ok(&r.main, &["audit"]).contains("doctor"));
+    let out = r.fails(&r.main, &["wt", "discard-copy", "a/x"]);
+    assert!(out.contains("nothing discarded"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(r.main.join("README")).unwrap(),
+        "changed\n"
+    );
+    assert!(nested.join(".git").exists());
+}
+
+#[test]
+fn discard_copy_refuses_a_file_that_becomes_a_directory_or_back() {
+    let r = Repo::new("copy-filedir");
+    std::fs::write(r.main.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(r.main.join("gone"), "file\n").unwrap();
+    std::fs::create_dir_all(r.main.join("d")).unwrap();
+    std::fs::write(r.main.join("d/x"), "x\n").unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "base"]);
+
+    // gone: a file on the trunk, a directory on the branch.
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    std::fs::remove_file(wt.join("gone")).unwrap();
+    std::fs::create_dir_all(wt.join("gone")).unwrap();
+    std::fs::write(wt.join("gone/q"), "q\n").unwrap();
+    r.git(&wt, &["add", "-A"]);
+    r.git(&wt, &["commit", "-qm", "file to dir"]);
+    std::fs::remove_file(r.main.join("gone")).unwrap();
+    std::fs::create_dir_all(r.main.join("gone")).unwrap();
+    std::fs::write(r.main.join("gone/q"), "q\n").unwrap();
+    std::fs::write(r.main.join("gone/p.log"), "mine\n").unwrap();
+    assert!(!r.ok(&r.main, &["doctor"]).contains("discard-copy"));
+    let out = r.fails(&r.main, &["wt", "discard-copy", "a/x"]);
+    assert!(out.contains("nothing discarded"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(r.main.join("gone/p.log")).unwrap(),
+        "mine\n"
+    );
+    assert!(r.main.join("gone/q").exists());
+    std::fs::remove_dir_all(r.main.join("gone")).unwrap();
+    r.git(&r.main, &["checkout", "--", "gone"]);
+
+    // d: a directory on the trunk, a symlink on the branch.
+    r.ok(&r.main, &["wt", "new", "b/y"]);
+    let wt = r.wt("b/y");
+    std::fs::remove_dir_all(wt.join("d")).unwrap();
+    std::os::unix::fs::symlink("README", wt.join("d")).unwrap();
+    r.git(&wt, &["add", "-A"]);
+    r.git(&wt, &["commit", "-qm", "dir to link"]);
+    std::fs::remove_dir_all(r.main.join("d")).unwrap();
+    std::os::unix::fs::symlink("README", r.main.join("d")).unwrap();
+    assert!(!r.ok(&r.main, &["doctor"]).contains("discard-copy"));
+    let out = r.fails(&r.main, &["wt", "discard-copy", "b/y"]);
+    assert!(out.contains("nothing discarded"), "{out}");
+    let status = r.git(&r.main, &["status", "--porcelain"]);
+    assert!(
+        status.contains(" D d/x") && status.contains("?? d"),
+        "{status}"
+    );
+}
+
+#[test]
+fn discard_copy_refuses_an_ignored_directory_where_the_branch_deletes_a_file() {
+    let r = Repo::new("copy-ignored-dir");
+    std::fs::write(r.main.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(r.main.join("gone"), "file\n").unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "base"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    r.git(&wt, &["rm", "-q", "gone"]);
+    r.git(&wt, &["commit", "-qm", "drop gone"]);
+    // The trunk lost `gone` too, and has only an ignored file where it was.
+    std::fs::remove_file(r.main.join("gone")).unwrap();
+    std::fs::create_dir_all(r.main.join("gone")).unwrap();
+    std::fs::write(r.main.join("gone/p.log"), "mine\n").unwrap();
+    assert!(!r.ok(&r.main, &["doctor"]).contains("discard-copy"));
+    let out = r.fails(&r.main, &["wt", "discard-copy", "a/x"]);
+    assert!(out.contains("nothing discarded"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(r.main.join("gone/p.log")).unwrap(),
+        "mine\n"
+    );
+}
+
+#[test]
+fn discard_copy_hashes_a_name_starting_with_a_quote_as_itself() {
+    untracked_name_is_not_its_twin("copy-quote", "\"x\"", "x");
+}
+
+#[test]
+fn discard_copy_hashes_a_name_ending_in_cr_as_itself() {
+    untracked_name_is_not_its_twin("copy-cr", "y\r", "y");
+}

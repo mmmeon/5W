@@ -1,0 +1,2206 @@
+//! The protocol, without the tool: lint, the hooks and hand edits.
+
+use crate::common::*;
+
+#[test]
+fn lint_passes_a_correct_hand_edit_and_names_each_violation() {
+    let r = Repo::new("lint");
+    r.ok(&r.main, &["add", "agent work"]);
+    r.ok(&r.main, &["add", "a call", "lane:owner"]);
+    r.git(&r.main, &["branch", "a/x"]);
+    let sha = r.git(&r.main, &["rev-parse", "a/x"]);
+
+    // A correct hand submit passes.
+    hand_edit(
+        &r,
+        "- [ ] #1 agent work",
+        &format!("- [~] #1 agent work branch:a/x submitted:{sha}"),
+    );
+    r.ok(&r.main, &["lint"]);
+    r.git(&r.main, &["commit", "-qm", "chore(tasks): submit #1"]);
+
+    let cases: &[(&str, String, &str)] = &[
+        (
+            "- [ ] #2 a call >owner",
+            "- [x] #2 a call >owner via:self".into(),
+            "closes via:decided",
+        ),
+        ("- [ ] #2 a call >owner\n", "".into(), "deleted"),
+        (
+            &format!("- [~] #1 agent work branch:a/x submitted:{sha}"),
+            "- [x] #1 agent work branch:a/x via:review".into(),
+            "without reviewed",
+        ),
+        (
+            &format!("- [~] #1 agent work branch:a/x submitted:{sha}"),
+            "- [ ] #1 agent work branch:a/x".into(),
+            "without rework",
+        ),
+        (
+            "- [ ] #2 a call >owner",
+            "- [ ] #2 a call >owner\n- [ ] #1 reused id".into(),
+            "twice",
+        ),
+        (
+            "- [ ] #2 a call >owner",
+            "- [~] #2 a call >owner".into(),
+            "without branch",
+        ),
+        // A sha written by hand is the full name; under 7 digits is none at all.
+        (
+            &format!("submitted:{sha}"),
+            format!("submitted:{}", &sha[..12]),
+            "is not a full sha",
+        ),
+        (
+            &format!("- [~] #1 agent work branch:a/x submitted:{sha}"),
+            format!(
+                "- [x] #1 agent work branch:a/x via:review reviewed:{}",
+                &sha[..12]
+            ),
+            "is not a full sha",
+        ),
+        (
+            &format!("submitted:{sha}"),
+            format!("submitted:{}", &sha[..6]),
+            "submitted without submitted:<sha>",
+        ),
+    ];
+    for (from, to, want) in cases {
+        let before = r.tasks();
+        hand_edit(&r, from, to);
+        let out = r.fails(&r.main, &["lint"]);
+        assert!(out.contains(want), "want {want:?} in:\n{out}");
+        std::fs::write(r.main.join("TASKS.md"), before).unwrap();
+        r.git(&r.main, &["add", "TASKS.md"]);
+    }
+
+    // A prefix the tool recorded (releases through 0.1.3 wrote 12 digits) passes
+    // in its submit or accept commit, and stays valid while the row keeps it.
+    // Any other length there is a hand edit.
+    hand_edit(
+        &r,
+        &format!("submitted:{sha}"),
+        &format!("submitted:{}", &sha[..8]),
+    );
+    r.git(
+        &r.main,
+        &["commit", "-qm", "chore(tasks): submit #1 for review"],
+    );
+    assert!(
+        r.fails(&r.main, &["lint", "HEAD"])
+            .contains("is not a full sha")
+    );
+    r.git(&r.main, &["reset", "-q", "--hard", "HEAD~1"]);
+    let short = format!("submitted:{}", &sha[..12]);
+    hand_edit(&r, &format!("submitted:{sha}"), &short);
+    r.git(&r.main, &["commit", "-qm", "chore(tasks): shorten #1"]);
+    assert!(
+        r.fails(&r.main, &["lint", "HEAD"])
+            .contains("is not a full sha")
+    );
+    r.git(
+        &r.main,
+        &[
+            "commit",
+            "-q",
+            "--amend",
+            "-m",
+            "chore(tasks): submit #1 for review",
+        ],
+    );
+    r.ok(&r.main, &["lint", "HEAD"]);
+    hand_edit(&r, "- [~] #1 agent work", "- [~] #1 agent work again");
+    r.ok(&r.main, &["lint"]);
+    r.git(&r.main, &["reset", "-q", "--hard"]);
+
+    // Shape: a queue edit mixed with code, and one made on a branch.
+    hand_edit(&r, "- [ ] #2 a call", "- [ ] #2 a better call");
+    std::fs::write(r.main.join("code.rs"), "x\n").unwrap();
+    r.git(&r.main, &["add", "code.rs"]);
+    assert!(r.fails(&r.main, &["lint"]).contains("its own commit"));
+    r.git(&r.main, &["reset", "-q", "code.rs"]);
+    r.ok(&r.main, &["lint"]);
+    r.git(&r.main, &["reset", "-q", "--hard"]);
+    r.git(&r.main, &["checkout", "-q", "a/x"]);
+    hand_edit(&r, "- [ ] #2 a call", "- [ ] #2 a better call");
+    assert!(
+        r.fails(&r.main, &["lint"])
+            .contains("queue edits go on main")
+    );
+}
+
+#[test]
+fn lint_flags_rework_gained_outside_a_reject() {
+    let r = Repo::new("lint-rework");
+    r.ok(&r.main, &["add", "agent work"]);
+    r.ok(&r.main, &["add", "other"]);
+    r.ok(&r.main, &["done", "2", "--self"]);
+
+    // An open row that gains a reason was never rejected.
+    hand_edit(
+        &r,
+        "- [ ] #1 agent work",
+        "- [ ] #1 agent work rework:\"bad\"",
+    );
+    let out = r.fails(&r.main, &["lint"]);
+    assert!(out.contains("gained rework:"), "{out}");
+    r.git(&r.main, &["reset", "-q", "--hard"]);
+
+    // Nor was a closed row reopened with one.
+    hand_edit(
+        &r,
+        "- [x] #2 other via:self",
+        "- [ ] #2 other rework:\"bad\"",
+    );
+    let out = r.fails(&r.main, &["lint"]);
+    assert!(out.contains("gained rework:"), "{out}");
+    r.git(&r.main, &["reset", "-q", "--hard"]);
+
+    // A real reject passes, and so does fixing its reason afterwards.
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    r.commit_in(&wt, "f", "1\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["reject", "1", "bad"]);
+    r.ok(&r.main, &["lint", "HEAD"]);
+    hand_edit(&r, "rework:\"bad\"", "rework:\"worse\"");
+    r.ok(&r.main, &["lint"]);
+    r.git(&r.main, &["reset", "-q", "--hard"]);
+
+    // Released versions through 0.1.3 let `5w reject` send back an open task:
+    // that commit is the tool's, and a range lint of old history passes it.
+    r.ok(&r.main, &["add", "third"]);
+    hand_edit(&r, "- [ ] #3 third", "- [ ] #3 third rework:\"old\"");
+    r.git(&r.main, &["commit", "-qm", "chore(tasks): reject #3"]);
+    r.lint_history();
+    // So does a batch commit whose subject names that reject among its edits.
+    r.ok(&r.main, &["add", "fifth"]);
+    let batch_edit = || {
+        hand_edit(
+            &r,
+            "- [ ] #4 fifth",
+            "- [ ] #4 fifth rework:\"old\"\n- [ ] #5 sixth",
+        )
+    };
+    batch_edit();
+    r.git(
+        &r.main,
+        &["commit", "-qm", "chore(tasks): add #5, reject #4"],
+    );
+    r.lint_history();
+    // A queue subject names exactly the rows its commit changes, each once:
+    // a batch's list, and a single edit's one row.
+    for subject in [
+        "chore(tasks): add #9, reject #4",
+        "chore(tasks): add #5, reject #4, accept #1",
+        "chore(tasks): add #5, reject #4, reject #4",
+        "chore(tasks): reject #4",
+        "chore(tasks): add #5 — sixth",
+        "chore(tasks): set #100 level 1",
+    ] {
+        r.git(&r.main, &["reset", "-q", "--hard", "HEAD~1"]);
+        batch_edit();
+        r.git(&r.main, &["commit", "-qm", subject]);
+        let out = r.fails(&r.main, &["lint", "HEAD"]);
+        assert!(
+            out.contains("its subject names") && out.contains("but it changes #4 #5"),
+            "{subject}: {out}"
+        );
+    }
+    r.git(&r.main, &["reset", "-q", "--hard", "HEAD~2"]);
+    // The same edit under any other message is a hand edit, and a range names it.
+    r.ok(&r.main, &["add", "fourth"]);
+    hand_edit(&r, "- [ ] #4 fourth", "- [ ] #4 fourth rework:\"old\"");
+    r.git(&r.main, &["commit", "-qm", "chore(tasks): note #4"]);
+    let out = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(out.contains("#4: gained rework:"), "{out}");
+    r.git(&r.main, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // A new row cannot arrive with a reason either.
+    hand_edit(
+        &r,
+        "- [ ] #4 fourth",
+        "- [ ] #4 fourth\n- [ ] #5 new rework:\"x\"",
+    );
+    let out = r.fails(&r.main, &["lint"]);
+    assert!(out.contains("#5: a new row carries rework:"), "{out}");
+}
+
+#[test]
+fn lint_of_a_commit_or_range_flags_an_id_in_both_files_even_from_a_merge() {
+    let r = Repo::new("lint-both");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    let closed = r.tasks();
+    r.git(&r.main, &["branch", "side"]);
+    r.ok(&r.main, &["archive"]);
+    r.lint_history();
+    let root = r.git(&r.main, &["rev-list", "--max-parents=0", "main"]);
+    let range = format!("{root}..main");
+
+    // A commit that puts the archived row back in TASKS.md.
+    std::fs::write(r.main.join("TASKS.md"), &closed).unwrap();
+    r.git(&r.main, &["commit", "-qam", "restore the row"]);
+    for args in [&["lint", "HEAD"][..], &["lint", &range]] {
+        let out = r.fails(&r.main, args);
+        assert!(out.contains("#1: in both TASKS.md and DONE.md"), "{out}");
+    }
+    r.git(&r.main, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // A merge whose resolution does the same, changing neither file against
+    // one parent: lint reads the tree it makes, not only what it changed.
+    r.git(&r.main, &["checkout", "-q", "side"]);
+    r.commit_in(&r.main, "f", "1\n");
+    r.git(&r.main, &["checkout", "-q", "main"]);
+    r.git(
+        &r.main,
+        &["merge", "-q", "--no-commit", "-s", "ours", "side"],
+    );
+    std::fs::write(r.main.join("TASKS.md"), &closed).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    r.git(&r.main, &["commit", "-qm", "merge side"]);
+    for args in [&["lint", "HEAD"][..], &["lint", &range]] {
+        let out = r.fails(&r.main, args);
+        assert!(out.contains("#1: in both TASKS.md and DONE.md"), "{out}");
+    }
+}
+
+#[test]
+fn lint_passes_ordinary_merges_that_carry_a_parent_queue() {
+    let r = Repo::new("lint-merges-clean");
+    let wt = merge_base_queue(&r);
+    // The trunk moves on; the feature branch merges it in, then more work.
+    r.ok(&r.main, &["add", "fourth"]);
+    r.git(&wt, &["merge", "-q", "--no-edit", "main"]);
+    r.ok(&wt, &["lint", "HEAD"]);
+    r.commit_in(&wt, "f", "2\n");
+    r.ok(&r.main, &["add", "fifth"]);
+    r.ok(&r.main, &["archive"]);
+    // Rows the trunk archived move for the feature too.
+    r.git(&wt, &["merge", "-q", "--no-edit", "main"]);
+    r.ok(&wt, &["lint", "HEAD"]);
+    // Two more branches, one cut before the archive.
+    r.git(&r.main, &["branch", "a", "main~1"]);
+    r.git(&r.main, &["branch", "b", "main"]);
+    for (b, f) in [("a", "a"), ("b", "b")] {
+        r.git(&r.main, &["checkout", "-q", b]);
+        r.commit_in(&r.main, f, "x\n");
+    }
+    r.git(&r.main, &["checkout", "-q", "main"]);
+    r.git(&r.main, &["merge", "-q", "--no-ff", "--no-edit", "feat"]);
+    r.ok(&r.main, &["lint", "HEAD"]);
+    r.git(&r.main, &["merge", "-q", "--no-ff", "--no-edit", "a", "b"]);
+    assert!(r.git(&r.main, &["rev-parse", "--verify", "HEAD^3"]).len() >= 40);
+    r.ok(&r.main, &["lint", "HEAD"]);
+    r.ok(&r.main, &["add", "sixth"]);
+    r.lint_history();
+}
+
+#[test]
+fn lint_judges_a_merge_queue_against_its_parents() {
+    let r = Repo::new("lint-merge-rows");
+    merge_base_queue(&r);
+    r.git(&r.main, &["branch", "side", "main~2"]);
+    r.git(&r.main, &["checkout", "-q", "side"]);
+    r.commit_in(&r.main, "s", "1\n");
+    r.git(&r.main, &["checkout", "-q", "main"]);
+    r.lint_history();
+    let root = r.git(&r.main, &["rev-list", "--max-parents=0", "main"]);
+    let range = format!("{root}..main");
+    let merge = |tasks: &str| {
+        r.git(
+            &r.main,
+            &["merge", "-q", "--no-commit", "-s", "ours", "side"],
+        );
+        std::fs::write(r.main.join("TASKS.md"), tasks).unwrap();
+        r.git(&r.main, &["add", "TASKS.md"]);
+        r.git(&r.main, &["commit", "-qm", "merge side", "--no-verify"]);
+    };
+    let tasks = r.tasks();
+
+    // A resolution that drops a row the trunk has.
+    let dropped: String = tasks
+        .lines()
+        .filter(|l| !l.contains("#3 third"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    merge(&dropped);
+    for args in [&["lint", "HEAD"][..], &["lint", &range]] {
+        let out = r.fails(&r.main, args);
+        assert!(out.contains("#3: deleted"), "{out}");
+    }
+    r.git(&r.main, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // One that takes the side's older rows is judged as the trunk sees it.
+    let side = r.git(&r.main, &["show", "side:TASKS.md"]);
+    merge(&format!("{side}\n"));
+    for args in [&["lint", "HEAD"][..], &["lint", &range]] {
+        let out = r.fails(&r.main, args);
+        assert!(out.contains("#2: rejected without rework"), "{out}");
+    }
+    r.git(&r.main, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // A row edited as no parent had it is a queue edit inside a merge.
+    merge(&tasks.replace("#3 third", "#3 third, retitled"));
+    for args in [&["lint", "HEAD"][..], &["lint", &range]] {
+        let out = r.fails(&r.main, args);
+        assert!(out.contains("a merge changes #3 against"), "{out}");
+    }
+    r.git(&r.main, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // The trunk's queue, unchanged, passes.
+    merge(&tasks);
+    r.lint_history();
+}
+
+#[test]
+fn lint_passes_a_clean_merge_in_a_criss_cross_history() {
+    let r = Repo::new("lint-criss-cross");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["wt", "new", "feat"]);
+    let wt = r.wt("feat");
+    r.commit_in(&wt, "f", "1\n");
+    let f1 = r.git(&wt, &["rev-parse", "HEAD"]);
+    r.ok(&r.main, &["add", "third"]);
+    r.ok(&r.main, &["add", "fourth"]);
+    // Each side merges the other as it was: two merge bases.
+    r.git(&wt, &["merge", "-q", "--no-edit", "main"]);
+    r.git(&r.main, &["merge", "-q", "--no-ff", "--no-edit", &f1]);
+    r.ok(&r.main, &["set", "4", "level", "2"]);
+    r.commit_in(&wt, "f", "2\n");
+    let bases = r.git(&wt, &["merge-base", "--all", "HEAD", "main"]);
+    assert_eq!(bases.lines().count(), 2, "{bases}");
+    r.git(&wt, &["merge", "-q", "--no-edit", "main"]);
+    r.ok(&wt, &["lint", "HEAD"]);
+    let root = r.git(&r.main, &["rev-list", "--max-parents=0", "main"]);
+    r.ok(&wt, &["lint", &format!("{root}..HEAD")]);
+    r.git(&r.main, &["merge", "-q", "--no-ff", "--no-edit", "feat"]);
+    r.lint_history();
+}
+
+#[test]
+fn lint_passes_a_resolved_conflict_on_a_row_both_clones_edited() {
+    let r = Repo::new("lint-merge-conflict");
+    r.ok(&r.main, &["hook", "install"]);
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["add", "third"]);
+    let clone = clone_of(&r);
+    r.ok(&clone, &["set", "3", "area", "ui"]);
+    r.ok(&r.main, &["set", "3", "level", "1"]);
+    let theirs = std::fs::read_to_string(clone.join("TASKS.md")).unwrap();
+    let ours = r.tasks();
+    let root = r.git(&r.main, &["rev-list", "--max-parents=0", "main"]);
+    let range = format!("{root}..main");
+    let pull = || {
+        let pulled = git_may_conflict(
+            &r,
+            &r.main,
+            &["pull", "-q", "--no-rebase", "--no-edit", "../clone", "main"],
+        );
+        assert!(!pulled, "the same row edited on both sides conflicts");
+    };
+    let both = ours
+        .lines()
+        .map(|l| match l.contains("#3 third") {
+            true => format!("{l} @ui\n"),
+            false => format!("{l}\n"),
+        })
+        .collect::<String>();
+    // A resolution that keeps both edits passes the pre-commit hook, and lint
+    // of the commit agrees.
+    pull();
+    std::fs::write(r.main.join("TASKS.md"), &both).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    r.ok(&r.main, &["lint", "--staged"]);
+    r.git(&r.main, &["commit", "-q", "--no-edit"]);
+    r.ok(&r.main, &["lint", "HEAD"]);
+    r.ok(&r.main, &["lint", &range]);
+    r.git(&r.main, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // Taking their row whole discards the trunk's level: refused at commit
+    // time as in a range.
+    pull();
+    std::fs::write(r.main.join("TASKS.md"), &theirs).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    let out = r.fails(&r.main, &["lint", "--staged"]);
+    assert!(out.contains("a merge changes #3 against"), "{out}");
+    r.git(&r.main, &["commit", "-q", "--no-edit", "--no-verify"]);
+    let out = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(out.contains("a merge changes #3 against"), "{out}");
+    r.git(&r.main, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // A resolution that also retitles a row neither side changed is a queue edit
+    // inside a merge, at commit time as in a range.
+    pull();
+    std::fs::write(
+        r.main.join("TASKS.md"),
+        both.replace("#1 first", "#1 retitled"),
+    )
+    .unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    let out = r.fails(&r.main, &["lint", "--staged"]);
+    assert!(out.contains("a merge changes #1 against"), "{out}");
+    r.git(&r.main, &["commit", "-q", "--no-edit", "--no-verify"]);
+    let out = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(out.contains("a merge changes #1 against"), "{out}");
+}
+
+#[test]
+fn lint_refuses_a_merge_that_undoes_or_breaks_the_trunk_edit_of_a_row_both_sides_changed() {
+    let theirs_whole: Resolve = |_, theirs| theirs.to_string();
+    let close = &["done", "5", "--self"][..];
+    let cases: [(&[&str], &[&str], Resolve); 5] = [
+        // The side's row whole reverts the close.
+        (close, &["set", "5", "level", "1"], theirs_whole),
+        // The side's open state with the trunk's via.
+        (close, &["set", "5", "level", "1"], |_, theirs| {
+            with_row(theirs, 5, &format!("{} via:self", row_of(theirs, 5)))
+        }),
+        // The trunk's close with the side's level: a closed row changed.
+        (close, &["set", "5", "level", "1"], |ours, _| {
+            with_row(ours, 5, &format!("{} !1", row_of(ours, 5)))
+        }),
+        // The side's row undoes the accept.
+        (&["accept", "4"], &["set", "4", "level", "1"], theirs_whole),
+        // The side's row strips the reject's rework:.
+        (
+            &["reject", "4", "bad"],
+            &["set", "4", "level", "1"],
+            theirs_whole,
+        ),
+    ];
+    for (i, (trunk, side, resolve)) in cases.into_iter().enumerate() {
+        let r = Repo::new(&format!("lint-merge-undo-{i}"));
+        let clone = apart(&r, trunk, side);
+        let base = r.git(&r.main, &["rev-parse", "main~1"]);
+        let theirs = std::fs::read_to_string(clone.join("TASKS.md")).unwrap();
+        merge_clone_as(&r, &resolve(&r.tasks(), &theirs));
+        let id = format!("#{}", trunk[1]);
+        for args in [&["lint", "HEAD"][..], &["lint", &format!("{base}..main")]] {
+            let out = r.fails(&r.main, args);
+            assert!(out.contains(&id), "case {i}: {out}");
+        }
+    }
+}
+
+#[test]
+fn lint_passes_a_merge_that_keeps_a_close_over_an_edit_made_while_open() {
+    let r = Repo::new("lint-merge-close-wins");
+    let clone = apart(&r, &["set", "5", "level", "1"], &["done", "5", "--self"]);
+    let base = r.git(&r.main, &["rev-parse", "main~1"]);
+    let theirs = std::fs::read_to_string(clone.join("TASKS.md")).unwrap();
+    merge_clone_as(&r, &theirs);
+    r.ok(&r.main, &["lint", "HEAD"]);
+    r.ok(&r.main, &["lint", &format!("{base}..main")]);
+    r.git(&r.main, &["reset", "-q", "--hard", "HEAD~1"]);
+    // Keeping the level as well changes the closed row.
+    let closed = row_of(&theirs, 5);
+    merge_clone_as(&r, &with_row(&theirs, 5, &format!("{closed} !1")));
+    let out = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(
+        out.contains(
+            "#5: a closed row changed — reopen it first (take the closed side's row whole)"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_range_names_a_side_hand_edit_at_its_commit_not_at_the_merge_that_brings_it() {
+    let r = Repo::new("lint-merge-side-edit");
+    let clone = apart(&r, &["set", "3", "level", "1"], &["done", "1", "--self"]);
+    let tasks = std::fs::read_to_string(clone.join("TASKS.md")).unwrap();
+    std::fs::write(
+        clone.join("TASKS.md"),
+        tasks.replace("#1 first", "#1 first, rewritten"),
+    )
+    .unwrap();
+    r.git(&clone, &["commit", "-qam", "tidy", "--no-verify"]);
+    let bad = r.git(&clone, &["rev-parse", "--short=12", "HEAD"]);
+    let base = r.git(&r.main, &["rev-parse", "main~1"]);
+    assert!(git_may_conflict(
+        &r,
+        &r.main,
+        &["pull", "-q", "--no-rebase", "--no-edit", "../clone", "main"]
+    ));
+    let merge = r.git(&r.main, &["rev-parse", "--short=12", "HEAD"]);
+    let out = r.fails(&r.main, &["lint", &format!("{base}..main")]);
+    assert!(
+        out.contains(&format!("{bad} #1: a closed row changed")),
+        "{out}"
+    );
+    assert!(!out.contains(&merge), "{out}");
+    // The merge alone trusts its side: a side edit outside the range goes unseen.
+    r.ok(&r.main, &["lint", "HEAD"]);
+}
+
+#[test]
+fn a_trunk_hand_edit_is_named_once_after_a_pull_merge() {
+    let r = Repo::new("lint-merge-pull-bad");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    let clone = clone_of(&r);
+    let (bad, before) = bad_trunk_edit(&r, &r.main);
+    // The clone commits locally, then pulls: its own commit is the first parent.
+    r.ok(&clone, &["add", "third"]);
+    r.git(
+        &clone,
+        &["pull", "-q", "--no-rebase", "--no-edit", "origin", "main"],
+    );
+    r.git(&clone, &["rev-parse", "--verify", "HEAD^2"]);
+    // And pushes: the remote trunk is the merge, as ci's checkout sees it.
+    r.git(&clone, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    only_bad_is_named(&r, &clone, &bad, &before);
+}
+
+#[test]
+fn a_trunk_hand_edit_is_named_once_after_a_fast_forward_landing() {
+    let r = Repo::new("lint-merge-ff-bad");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["wt", "new", "feat"]);
+    let wt = r.wt("feat");
+    r.commit_in(&wt, "f", "1\n");
+    let (bad, before) = bad_trunk_edit(&r, &r.main);
+    r.git(&wt, &["merge", "-q", "--no-edit", "main"]);
+    r.git(&r.main, &["merge", "-q", "--ff-only", "feat"]);
+    only_bad_is_named(&r, &r.main, &bad, &before);
+}
+
+#[test]
+fn lint_does_not_blame_a_merge_for_a_trunk_commit_it_brings_in() {
+    let r = Repo::new("lint-merge-trunk-finding");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["wt", "new", "feat"]);
+    let wt = r.wt("feat");
+    r.commit_in(&wt, "f", "1\n");
+    // A hand edit lands on the trunk, flagged there, and stays in history.
+    let tasks = r.tasks().replace("#1 first", "#1 first, retitled");
+    std::fs::write(r.main.join("TASKS.md"), tasks).unwrap();
+    r.git(&r.main, &["commit", "-qam", "retitle", "--no-verify"]);
+    r.fails(&r.main, &["lint", "HEAD"]);
+    let before = r.git(&r.main, &["rev-parse", "main"]);
+
+    r.git(&wt, &["merge", "-q", "--no-edit", "main"]);
+    r.ok(&wt, &["lint", "HEAD"]);
+    r.ok(&r.main, &["add", "third"]);
+    let before_landing = r.git(&r.main, &["rev-parse", "main"]);
+    r.git(&r.main, &["merge", "-q", "--no-ff", "--no-edit", "feat"]);
+    r.ok(&r.main, &["lint", "HEAD"]);
+    r.ok(&r.main, &["lint", &format!("{before}..main")]);
+    r.ok(
+        &r.main,
+        &[
+            "ci",
+            "--ref",
+            "refs/heads/main",
+            "--base",
+            &before_landing,
+            "--head",
+            "main",
+        ],
+    );
+}
+
+/// Two clones that each add a row give it the same id; the merge renumbers one
+/// past every parent's highest id — a new row, as an add is. Renumbering into
+/// an id either side holds is not.
+#[test]
+fn lint_passes_a_merge_that_renumbers_a_colliding_new_row() {
+    let r = Repo::new("lint-merge-renumber");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    let clone = clone_of(&r);
+    r.ok(&clone, &["add", "from the clone"]);
+    r.ok(&r.main, &["add", "from main"]);
+    let ours = r.tasks();
+    let row = |id: u64| {
+        ours.lines()
+            .find(|l| l.contains("from main"))
+            .unwrap()
+            .replace("#3 from main", &format!("#{id} from the clone"))
+    };
+    let root = r.git(&r.main, &["rev-list", "--max-parents=0", "main"]);
+    let range = format!("{root}..main");
+    let merge = |tasks: String| {
+        assert!(!git_may_conflict(
+            &r,
+            &r.main,
+            &["pull", "-q", "--no-rebase", "--no-edit", "../clone", "main"]
+        ));
+        std::fs::write(r.main.join("TASKS.md"), tasks).unwrap();
+        r.git(&r.main, &["add", "TASKS.md"]);
+        r.git(&r.main, &["commit", "-q", "--no-edit", "--no-verify"]);
+    };
+    let with = |line: String| ours.replace("#3 from main", &format!("#3 from main\n{line}"));
+
+    merge(with(row(4)));
+    r.ok(&r.main, &["lint", "HEAD"]);
+    r.ok(&r.main, &["lint", &range]);
+    r.git(&r.main, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    merge(with(row(2)));
+    let out = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(out.contains("#2"), "{out}");
+}
+
+#[test]
+fn a_single_edit_subject_may_rewrite_its_own_row_but_changes_no_other() {
+    let r = Repo::new("lint-single-subject");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second", "area:core"]);
+    r.ok(&r.main, &["set", "2", "needs", "1"]);
+
+    hand_edit(&r, "@core needs:1", "needs:#1 @core");
+    r.git(&r.main, &["commit", "-qm", "tidy the queue by hand"]);
+
+    // `set` to the value a row has commits nothing, and says so — alone or in
+    // a batch, though it would spell the line differently.
+    let tip = r.git(&r.main, &["rev-parse", "main"]);
+    let out = r.ok(&r.main, &["set", "2", "needs", "#1"]);
+    assert!(out.contains("nothing to commit"), "{out}");
+    let (ok, out) = r.batch("set 2 needs 1\n");
+    assert!(ok && out.contains("nothing to commit"), "{out}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), tip);
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    assert!(r.line(2).contains("needs:#1 @core"));
+
+    // Releases through 0.1.3 committed it as a rewrite of the row's line that
+    // reads the same: that history lints, and audit counts it as 5w's.
+    hand_edit(&r, "needs:#1 @core", "@core needs:1");
+    r.git(&r.main, &["commit", "-qm", "chore(tasks): set #2 needs 1"]);
+    r.lint_history();
+    let out = r.ok(&r.main, &["audit"]);
+    assert!(out.contains("outside 1 queue commits"), "{out}");
+
+    // A subject naming one row on a commit that changes another is a hand edit.
+    hand_edit(&r, "- [ ] #1 first", "- [ ] #1 first !1");
+    r.git(
+        &r.main,
+        &["commit", "-qm", "chore(tasks): set #100 level 1"],
+    );
+    let out = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(
+        out.contains("its subject names #100, but it changes #1"),
+        "{out}"
+    );
+    let out = r.ok(&r.main, &["audit"]);
+    assert!(out.contains("outside 2 queue commits"), "{out}");
+    assert!(
+        out.contains("set #100 level 1 — its subject and the rows it changes disagree"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_same_value_edit_still_fixes_the_checkout_and_the_rows_section() {
+    let r = Repo::new("same-value-writes");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml"))
+        .unwrap()
+        .replace(
+            "[lanes.manual]\nkind = \"manual\"",
+            "[lanes.manual]\nkind = \"manual\"\nsection = \"## By hand\"",
+        );
+    std::fs::write(r.main.join(".5w.toml"), cfg).unwrap();
+    r.git(
+        &r.main,
+        &["commit", "-qam", "manual rows sit under By hand"],
+    );
+    r.ok(&r.main, &["add", "first", "level:2"]);
+    r.ok(&r.main, &["add", "by hand", "lane:manual"]);
+    assert!(r.tasks().contains("## By hand\n\n- [ ] #2 by hand >manual"));
+
+    // The committed row already reads so, but the checkout's copy does not:
+    // it is rewritten, alone or in a batch, and nothing is left dirty.
+    for batch in [false, true] {
+        let t = r.tasks().replace("#1 first !2", "#1 first !4");
+        std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+        let out = match batch {
+            false => r.ok(&r.main, &["set", "1", "level", "2"]),
+            true => r.batch("set 1 level 2\n").1,
+        };
+        assert!(!out.contains("nothing to commit"), "{out}");
+        assert!(r.line(1).ends_with("#1 first !2"), "{}", r.tasks());
+        assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    }
+
+    // A row outside its lane's section reads the same, but `set` to its lane
+    // moves it there, alone or in a batch, and lint passes the commit.
+    let moved = "## Open\n\n- [ ] #1 first !2\n\n## By hand\n\n- [ ] #2 by hand >manual";
+    let astray = "## Open\n\n- [ ] #1 first !2\n- [ ] #2 by hand >manual\n\n## By hand\n";
+    for input in ["", "set 2 lane manual\nset 1 level 3\n"] {
+        let t = r.tasks();
+        assert!(t.contains(moved), "{t}");
+        std::fs::write(r.main.join("TASKS.md"), t.replace(moved, astray)).unwrap();
+        r.git(&r.main, &["commit", "-qam", "a row astray"]);
+        let out = match input {
+            "" => r.ok(&r.main, &["set", "2", "lane", "manual"]),
+            i => r.batch(i).1,
+        };
+        assert!(!out.contains("nothing to commit"), "{out}");
+        assert!(
+            r.tasks().contains("## By hand\n\n- [ ] #2 by hand >manual"),
+            "{}",
+            r.tasks()
+        );
+        r.ok(&r.main, &["lint", "HEAD"]);
+        r.ok(&r.main, &["set", "1", "level", "2"]);
+    }
+}
+
+#[test]
+fn a_same_value_edit_fixes_a_stale_staged_row() {
+    let r = Repo::new("same-value-staged");
+    r.ok(&r.main, &["add", "first", "level:2"]);
+    r.ok(&r.main, &["add", "second"]);
+    let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+    let staged = || r.git(&r.main, &["show", ":TASKS.md"]);
+
+    // The committed row reads !2 but the index holds !4: the edit commits
+    // nothing, yet the index takes it, so a plain commit cannot bring !4 back.
+    for batch in [false, true] {
+        let t = r.tasks().replace("#1 first !2", "#1 first !4");
+        std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+        r.git(&r.main, &["add", "TASKS.md"]);
+        let out = match batch {
+            false => r.ok(&r.main, &["set", "1", "level", "2"]),
+            true => r.batch("set 1 level 2\n").1,
+        };
+        assert!(out.contains("  checkout fixed: #1 matches main"), "{out}");
+        assert!(!out.contains("committed"), "{out}");
+        assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), head);
+        assert_eq!(staged(), r.git(&r.main, &["show", "HEAD:TASKS.md"]));
+        assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    }
+
+    // A peer's unrelated staged row stays staged; only #1 is fixed.
+    let t = r
+        .tasks()
+        .replace("#1 first !2", "#1 first !4")
+        .replace("#2 second", "#2 second, by a peer");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    let out = r.ok(&r.main, &["set", "1", "level", "2"]);
+    assert!(out.contains("  checkout fixed: #1 matches main"), "{out}");
+    let s = staged();
+    assert!(
+        s.contains("#1 first !2") && s.contains("#2 second, by a peer"),
+        "{s}"
+    );
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "M  TASKS.md");
+}
+
+#[test]
+fn an_archive_that_commits_nothing_stages_both_files_together() {
+    let r = Repo::new("archive-staged-only");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["archive"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["add", "third"]);
+    let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+
+    // A peer closes #3 by hand and stages only that: nothing is closed on the
+    // trunk, so archive commits nothing, but the staged move of #3 takes both
+    // files, and the line does not claim the checkout matches main.
+    let t = r
+        .tasks()
+        .replace("- [ ] #3 third", "- [x] #3 third via:self");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    let out = r.ok(&r.main, &["archive"]);
+    assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), head);
+    assert!(out.contains("  checkout updated: #3"), "{out}");
+    assert!(!out.contains("matches main"), "{out}");
+    let (sq, sa) = (
+        r.git(&r.main, &["show", ":TASKS.md"]),
+        r.git(&r.main, &["show", ":DONE.md"]),
+    );
+    assert!(
+        !sq.contains("#3 third") && sa.contains("- [x] #3 third"),
+        "{sq}\n{sa}"
+    );
+    r.ok(&r.main, &["lint", "--staged"]);
+}
+
+#[test]
+fn an_archive_of_a_staged_close_stages_a_done_file_the_trunk_lacks() {
+    let r = Repo::new("archive-staged-no-done");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+    assert!(r.git(&r.main, &["ls-files", "DONE.md"]).is_empty());
+
+    // #2 is closed only in the staged copy and DONE.md is on neither the trunk
+    // nor the index: the staged move takes a new DONE.md holding just that row.
+    hand_edit(&r, "- [ ] #2 second", "- [x] #2 second via:self");
+    let out = r.ok(&r.main, &["archive"]);
+    assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), head, "{out}");
+    let (sq, sa) = (
+        r.git(&r.main, &["show", ":TASKS.md"]),
+        r.git(&r.main, &["show", ":DONE.md"]),
+    );
+    assert!(
+        !sq.contains("#2 second") && sa.contains("- [x] #2 second") && !sa.contains("#1"),
+        "{sq}\n{sa}"
+    );
+    r.ok(&r.main, &["lint", "--staged"]);
+    r.lint_history();
+
+    // An untracked DONE.md holding only archive's own header has nothing to
+    // leave half-tracked: the staged move goes ahead the same.
+    let r = Repo::new("archive-staged-header-done");
+    r.ok(&r.main, &["add", "first"]);
+    hand_edit(&r, "- [ ] #1 first", "- [x] #1 first via:self");
+    std::fs::write(r.main.join("DONE.md"), ARCHIVE_HEADER).unwrap();
+    r.ok(&r.main, &["archive"]);
+    assert!(
+        r.git(&r.main, &["show", ":DONE.md"])
+            .contains("- [x] #1 first")
+    );
+    r.ok(&r.main, &["lint", "--staged"]);
+}
+
+#[test]
+fn an_archive_refuses_an_untracked_done_file_of_its_own_and_names_a_clean_fix() {
+    let r = Repo::new("archive-staged-untracked-done");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    // A checkout-only archive leaves #1 in an untracked DONE.md.
+    let t = r
+        .tasks()
+        .replace("- [ ] #1 first", "- [x] #1 first via:self");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    r.ok(&r.main, &["archive"]);
+    assert!(r.git(&r.main, &["ls-files", "DONE.md"]).is_empty());
+
+    // #2 is then closed in both the working copy and the index, which still
+    // has #1: staging DONE.md would stage rows that are not the plan's.
+    let close2 = |t: &str| t.replace("- [ ] #2 second", "- [x] #2 second via:self");
+    std::fs::write(r.main.join("TASKS.md"), close2(&r.tasks())).unwrap();
+    let staged = close2(&r.git(&r.main, &["show", "HEAD:TASKS.md"]));
+    let path = r.main.join(".git").join("staged-tasks");
+    std::fs::write(&path, format!("{staged}\n")).unwrap();
+    let blob = r.git(&r.main, &["hash-object", "-w", path.to_str().unwrap()]);
+    std::fs::remove_file(&path).unwrap();
+    r.git(
+        &r.main,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("100644,{blob},TASKS.md"),
+        ],
+    );
+    let (tasks, done, index) = (
+        r.tasks(),
+        std::fs::read_to_string(r.main.join("DONE.md")).unwrap(),
+        r.git(&r.main, &["show", ":TASKS.md"]),
+    );
+    let err = r.fails(&r.main, &["archive"]);
+    assert_eq!(err.trim().lines().count(), 1, "{err}");
+    assert!(
+        err.contains("`git add -f DONE.md && git add -p TASKS.md`"),
+        "{err}"
+    );
+    assert_eq!(r.tasks(), tasks);
+    assert_eq!(
+        std::fs::read_to_string(r.main.join("DONE.md")).unwrap(),
+        done
+    );
+    assert_eq!(r.git(&r.main, &["show", ":TASKS.md"]), index);
+
+    // Following the fix line (here every hunk `add -p` offers is #1's removal)
+    // leaves a staged copy lint passes, and archive then runs.
+    r.git(&r.main, &["add", "-f", "DONE.md"]);
+    r.git(&r.main, &["add", "TASKS.md"]);
+    r.ok(&r.main, &["lint", "--staged"]);
+    r.ok(&r.main, &["archive"]);
+    r.ok(&r.main, &["lint", "--staged"]);
+
+    // Plain notes in an untracked DONE.md are refused the same, untouched.
+    let r = Repo::new("archive-staged-notes-done");
+    r.ok(&r.main, &["add", "first"]);
+    hand_edit(&r, "- [ ] #1 first", "- [x] #1 first via:self");
+    std::fs::write(r.main.join("DONE.md"), "my notes\n").unwrap();
+    let (tasks, index) = (r.tasks(), r.git(&r.main, &["show", ":TASKS.md"]));
+    let err = r.fails(&r.main, &["archive"]);
+    assert!(err.contains("untracked DONE.md has content"), "{err}");
+    assert_eq!(r.tasks(), tasks);
+    assert_eq!(r.git(&r.main, &["show", ":TASKS.md"]), index);
+    assert_eq!(
+        std::fs::read_to_string(r.main.join("DONE.md")).unwrap(),
+        "my notes\n"
+    );
+}
+
+#[test]
+fn an_archive_into_a_missing_directory_creates_it_and_moves_the_row() {
+    let r = Repo::new("archive-missing-dir");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml"))
+        .unwrap()
+        .replace("archive = \"DONE.md\"", "archive = \"docs/CLOSED.md\"");
+    assert!(cfg.contains("docs/CLOSED.md"), "{cfg}");
+    std::fs::write(r.main.join(".5w.toml"), cfg).unwrap();
+    r.git(&r.main, &["commit", "-qam", "archive into docs"]);
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    assert!(!r.main.join("docs").exists());
+
+    let out = r.ok(&r.main, &["archive"]);
+    let closed = std::fs::read_to_string(r.main.join("docs/CLOSED.md")).unwrap();
+    assert!(closed.contains("- [x] #1 first"), "{out}\n{closed}");
+    assert!(!r.tasks().contains("#1 first"), "{}", r.tasks());
+    assert!(
+        r.git(&r.main, &["show", "main:docs/CLOSED.md"])
+            .contains("- [x] #1 first")
+    );
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    r.ok(&r.main, &["lint"]);
+}
+
+#[test]
+fn an_archive_that_cannot_write_the_archive_file_writes_nothing() {
+    let r = Repo::new("archive-unwritable");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    // The archive's path is a directory: no file can land there, so neither
+    // working file changes and the trunk does not move.
+    std::fs::create_dir_all(r.main.join("DONE.md/inside")).unwrap();
+    let (head, tasks) = (r.git(&r.main, &["rev-parse", "main"]), r.tasks());
+    let err = r.refuses(&r.main, &["archive"]);
+    assert!(err.contains("cannot write DONE.md"), "{err}");
+    assert!(err.contains("nothing written"), "{err}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
+    assert_eq!(r.tasks(), tasks);
+    assert!(r.main.join("DONE.md/inside").is_dir());
+    let stray = std::fs::read_dir(&r.main)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("5w-"))
+        .collect::<Vec<_>>();
+    assert!(stray.is_empty(), "{stray:?}");
+}
+
+#[test]
+fn a_queue_tracked_as_a_symlink_refuses_writes_and_names_the_fix() {
+    let r = Repo::new("symlinked-queue");
+    r.ok(&r.main, &["add", "first"]);
+    let (wt, local) = wt_with_local_queue_line(&r);
+    link_queue(&r);
+    let head = r.git(&r.main, &["rev-parse", "main"]);
+    let err = r.refuses(&wt, &["add", "second"]);
+    assert!(err.contains("TASKS.md is a symlink on main"), "{err}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
+    assert!(r.main.join("TASKS.md").is_symlink());
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    // Reads still go through the link.
+    assert!(r.ok(&r.main, &["show", "1"]).contains("first"));
+
+    // Typed in a worktree, the fix still lands in the checkout.
+    follow_fix_in(&r, &wt, &err);
+    assert_eq!(std::fs::read_to_string(wt.join("TASKS.md")).unwrap(), local);
+    // The fix itself passes lint.
+    r.ok(&r.main, &["lint", "--staged"]);
+    r.git(&r.main, &["commit", "-qm", "queue back in place"]);
+    r.ok(&r.main, &["add", "second"]);
+    let entry = r.git(&r.main, &["ls-tree", "main", "TASKS.md"]);
+    assert!(entry.starts_with("100644 "), "{entry}");
+    assert!(r.tasks().contains("#2 second"), "{}", r.tasks());
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_queue_symlink_to_a_non_queue_file_names_a_path_scoped_restore() {
+    let r = Repo::new("symlinked-queue-source");
+    r.ok(&r.main, &["add", "first"]);
+    let (wt, local) = wt_with_local_queue_line(&r);
+    // One commit points the link at a source file and adds another file.
+    std::fs::remove_file(r.main.join("TASKS.md")).unwrap();
+    std::os::unix::fs::symlink("README", r.main.join("TASKS.md")).unwrap();
+    std::fs::write(r.main.join("app.rs"), "fn main() {}\n").unwrap();
+    r.git(&r.main, &["add", "TASKS.md", "app.rs"]);
+    r.git(&r.main, &["commit", "-qm", "retarget", "--no-verify"]);
+    let err = r.refuses(&wt, &["add", "second"]);
+    assert!(err.contains("not a queue file"), "{err}");
+    assert!(!err.contains("cp ") && !err.contains("revert"), "{err}");
+
+    follow_fix_in(&r, &wt, &err);
+    assert_eq!(std::fs::read_to_string(wt.join("TASKS.md")).unwrap(), local);
+    assert!(!r.main.join("TASKS.md").is_symlink());
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "T  TASKS.md");
+    r.ok(&r.main, &["lint", "--staged"]);
+    r.git(&r.main, &["commit", "-qm", "queue back in place"]);
+    assert!(r.main.join("app.rs").exists());
+    r.ok(&r.main, &["add", "second"]);
+    assert!(r.tasks().contains("#2 second"), "{}", r.tasks());
+}
+
+#[test]
+fn a_queue_symlink_merged_from_a_side_branch_restores_the_trunk_queue() {
+    let r = Repo::new("symlinked-queue-merged");
+    merge_a_side_link(&r);
+    let err = r.refuses(&r.main, &["add", "fourth"]);
+    assert!(err.contains("~1 -- TASKS.md"), "{err}");
+    follow_fix(&r, &err);
+    r.ok(&r.main, &["lint", "--staged"]);
+    r.git(&r.main, &["commit", "-qm", "queue back in place"]);
+    r.ok(&r.main, &["lint", "HEAD"]);
+    let tasks = r.tasks();
+    for row in ["#1 first", "#2 second", "#3 third"] {
+        assert!(tasks.contains(row), "{tasks}");
+    }
+    r.ok(&r.main, &["add", "fourth"]);
+    assert!(r.tasks().contains("#4 fourth"), "{}", r.tasks());
+    assert!(r.main.join("app.rs").exists());
+}
+
+#[test]
+fn lint_judges_a_queue_link_made_a_file_against_the_file_before_the_link() {
+    let r = Repo::new("lint-unlinked-queue");
+    merge_a_side_link(&r);
+    // The merge that took the link is flagged, as a commit making one is.
+    let err = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(err.contains("makes it a symlink"), "{err}");
+    // So is a merge whose resolution restores the stale file.
+    r.git(&r.main, &["branch", "stale", "side~1"]);
+    r.git(
+        &r.main,
+        &["merge", "-q", "--no-commit", "-s", "ours", "stale"],
+    );
+    std::fs::remove_file(r.main.join("TASKS.md")).unwrap();
+    r.git(&r.main, &["checkout", "side~1", "--", "TASKS.md"]);
+    r.git(&r.main, &["commit", "-qm", "merge stale", "--no-verify"]);
+    let err = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(err.contains("#3: deleted"), "{err}");
+    r.git(&r.main, &["reset", "-q", "--hard", "HEAD~1"]);
+    // The side commit's parent predates #3: restoring from it drops a row.
+    std::fs::remove_file(r.main.join("TASKS.md")).unwrap();
+    r.git(&r.main, &["checkout", "side~1", "--", "TASKS.md"]);
+    let err = r.fails(&r.main, &["lint", "--staged"]);
+    assert!(err.contains("#3") && err.contains("deleted"), "{err}");
+    r.git(&r.main, &["commit", "-qm", "stale restore", "--no-verify"]);
+    let err = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(err.contains("#3") && err.contains("deleted"), "{err}");
+}
+
+#[test]
+fn a_queue_symlink_set_by_a_root_commit_names_a_fix_by_hand() {
+    let r = Repo::new("symlinked-queue-root");
+    r.ok(&r.main, &["add", "first"]);
+    // A new history whose first commit already tracks the link.
+    r.git(&r.main, &["checkout", "-q", "--orphan", "fresh"]);
+    std::fs::remove_file(r.main.join("TASKS.md")).unwrap();
+    std::os::unix::fs::symlink("README", r.main.join("TASKS.md")).unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "fresh", "--no-verify"]);
+    r.git(&r.main, &["branch", "-M", "fresh", "main"]);
+    let err = r.refuses(&r.main, &["add", "second"]);
+    assert!(err.contains("by hand"), "{err}");
+    assert!(!err.contains('`'), "{err}");
+}
+
+#[test]
+fn a_queue_symlinked_only_in_the_checkout_refuses_writes() {
+    let r = Repo::new("working-symlinked-queue");
+    r.ok(&r.main, &["add", "first"]);
+    let (wt, local) = wt_with_local_queue_line(&r);
+    // TASKS.md stays a file on main; the checkout's copy is a link outside it.
+    let outside = r.root.join("elsewhere.md");
+    std::fs::copy(r.main.join("TASKS.md"), &outside).unwrap();
+    std::fs::remove_file(r.main.join("TASKS.md")).unwrap();
+    std::os::unix::fs::symlink(&outside, r.main.join("TASKS.md")).unwrap();
+    let before = std::fs::read_to_string(&outside).unwrap();
+    let head = r.git(&r.main, &["rev-parse", "main"]);
+    let err = r.refuses(&wt, &["add", "second"]);
+    assert!(err.contains("TASKS.md in "), "{err}");
+    assert!(
+        err.contains(&format!("symlink to {}", outside.display())),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), before);
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
+
+    follow_fix_in(&r, &wt, &err);
+    assert_eq!(std::fs::read_to_string(wt.join("TASKS.md")).unwrap(), local);
+    assert!(!r.main.join("TASKS.md").is_symlink());
+    r.ok(&r.main, &["add", "second"]);
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), before);
+    assert!(r.tasks().contains("#2 second"), "{}", r.tasks());
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn lint_flags_a_queue_file_made_a_symlink() {
+    let r = Repo::new("lint-symlinked-queue");
+    r.ok(&r.main, &["add", "first"]);
+    link_queue(&r);
+    let err = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(
+        err.contains("TASKS.md") && err.contains("makes it a symlink"),
+        "{err}"
+    );
+}
+
+#[test]
+fn lint_flags_a_queue_symlink_pointed_elsewhere() {
+    let r = Repo::new("lint-retargeted-queue");
+    r.ok(&r.main, &["add", "first"]);
+    link_queue(&r);
+    // Retargeted at another file, the link shows no row change at all.
+    std::fs::remove_file(r.main.join("TASKS.md")).unwrap();
+    std::os::unix::fs::symlink("README", r.main.join("TASKS.md")).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    r.git(&r.main, &["commit", "-qm", "retarget", "--no-verify"]);
+    let err = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(err.contains("points its symlink elsewhere"), "{err}");
+
+    // The same change staged.
+    std::fs::remove_file(r.main.join("TASKS.md")).unwrap();
+    std::os::unix::fs::symlink(".5w.toml", r.main.join("TASKS.md")).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    let err = r.fails(&r.main, &["lint", "--staged"]);
+    assert!(err.contains("points its symlink elsewhere"), "{err}");
+}
+
+#[test]
+fn a_queue_write_removes_a_private_index_a_killed_run_left() {
+    let r = Repo::new("stale-private-index");
+    // A killed run (say, at the pinentry during commit-tree) leaves its private
+    // index in the git dir; the next write removes it under the lock.
+    let stale = r.main.join(".git/5w-index-99999");
+    std::fs::write(&stale, "stale\n").unwrap();
+    // The user's look-alikes stay.
+    let mine: Vec<_> = ["5w-index-mine", "5w-index-99999.bak", "5w-index-1-2"]
+        .iter()
+        .map(|n| r.main.join(".git").join(n))
+        .collect();
+    for m in &mine {
+        std::fs::write(m, "mine\n").unwrap();
+    }
+    r.ok(&r.main, &["add", "first"]);
+    assert!(r.tasks().contains("#1 first"));
+    assert!(!stale.exists());
+    assert!(mine.iter().all(|m| m.exists()));
+}
+
+#[test]
+fn an_archive_whose_checkout_index_is_locked_says_it_committed_and_keeps_a_hand_line() {
+    let r = Repo::new("archive-index-locked");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    // A hand line of the checkout's own, away from the rows.
+    let t = r.tasks().replacen("# Tasks\n", "# Tasks\n\nmy note\n", 1);
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    // A temporary file a killed run left in the git dir goes under the lock.
+    let stale = r.main.join(".git/5w-write-99999-0-TASKS.md");
+    std::fs::write(&stale, "stale\n").unwrap();
+    // One of the user's that only looks alike stays.
+    let mine = r.main.join(".git/5w-write-mine-TASKS.md");
+    std::fs::write(&mine, "mine\n").unwrap();
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    let head = r.git(&r.main, &["rev-parse", "main"]);
+
+    let err = r.refuses(&r.main, &["archive"]);
+    assert_ne!(r.git(&r.main, &["rev-parse", "main"]), head);
+    assert!(
+        err.contains("committed #1 to main, but the checkout was not updated"),
+        "{err}"
+    );
+    assert!(
+        err.contains("| git -C") && err.contains("apply --cached"),
+        "{err}"
+    );
+    assert!(!err.contains("checkout main --"), "{err}");
+    assert!(!stale.exists() && mine.exists());
+    assert!(err.contains("--3way"), "{err}");
+    assert!(r.tasks().contains("#1 first") && r.tasks().contains("my note"));
+
+    // Following the fix once the lock is gone catches the checkout up to main
+    // and keeps the hand line.
+    std::fs::remove_file(r.main.join(".git/index.lock")).unwrap();
+    follow_fix(&r, &err);
+    let t = r.tasks();
+    assert!(!t.contains("#1 first") && t.contains("my note"), "{t}");
+    let done = std::fs::read_to_string(r.main.join("DONE.md")).unwrap();
+    assert!(done.contains("- [x] #1 first"), "{done}");
+    assert_eq!(r.git(&r.main, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), " M TASKS.md");
+}
+
+#[test]
+fn a_first_archive_the_checkout_missed_names_the_fix_in_the_duplicate_ids_refusal() {
+    let r = Repo::new("first-archive-behind");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    r.refuses(&r.main, &["archive"]);
+    std::fs::remove_file(r.main.join(".git/index.lock")).unwrap();
+
+    // The checkout still has #1 in its queue and no archive of its own, so every
+    // read sees #1 twice before any write could catch it up: the refusal names
+    // the diff that does.
+    let err = r.refuses(&r.main, &["ready"]);
+    assert!(
+        err.contains("duplicate ids") && err.contains("#1 in both TASKS.md and DONE.md"),
+        "{err}"
+    );
+    assert!(
+        err.contains("diff ") && err.contains("| git -C") && err.contains("apply --cached"),
+        "{err}"
+    );
+    assert!(r.main.join(".git/5w-missed-main").exists());
+    follow_fix(&r, &err);
+    r.ok(&r.main, &["ready"]);
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    let done = std::fs::read_to_string(r.main.join("DONE.md")).unwrap();
+    assert!(done.contains("- [x] #1 first"), "{done}");
+    // The fix typed by hand leaves the marker of the missed commit; the next
+    // `lint --staged` (the hook) finds the checkout caught up and removes it.
+    assert!(r.main.join(".git/5w-missed-main").exists());
+    r.ok(&r.main, &["lint", "--staged"]);
+    assert!(!r.main.join(".git/5w-missed-main").exists());
+}
+
+#[test]
+fn a_commit_over_a_missed_first_archive_does_not_delete_the_archive() {
+    let r = Repo::new("first-archive-commit");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["hook", "install"]);
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    r.refuses(&r.main, &["archive"]);
+    std::fs::remove_file(r.main.join(".git/index.lock")).unwrap();
+    // The checkout's index still holds the queue before the archive, and no
+    // archive: committed as it stands, it would take DONE.md off main and put
+    // #1 back in TASKS.md.
+    assert_eq!(
+        r.git(&r.main, &["status", "--porcelain", "--", "DONE.md"]),
+        "D  DONE.md"
+    );
+    let commit = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.args(args).current_dir(&r.main);
+        env(&mut c, &r.root);
+        let o = c.output().unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
+    };
+    // The queue files alone pass every other rule: the hook refuses the move back
+    // and names the diff that catches the checkout up.
+    let (ok, err) = commit(&["commit", "-qm", "wip"]);
+    assert!(!ok, "{err}");
+    assert!(
+        err.contains("#1: archived in DONE.md, back in TASKS.md") && err.contains("apply --cached"),
+        "{err}"
+    );
+    std::fs::write(r.main.join("README"), "changed\n").unwrap();
+    let (ok, err) = commit(&["commit", "-qam", "unrelated"]);
+    assert!(!ok && err.contains("back in TASKS.md"), "{err}");
+    assert!(
+        r.git(&r.main, &["ls-tree", "--name-only", "main"])
+            .contains("DONE.md")
+    );
+    let out = String::from_utf8_lossy(&r.cli(&r.main, &["doctor"]).stdout).to_string();
+    assert!(
+        out.contains("#1 is in both") && out.contains("apply --cached"),
+        "{out}"
+    );
+
+    // A commit that skipped the hook is caught by linting it.
+    let (ok, err) = commit(&[
+        "commit",
+        "-qm",
+        "wip",
+        "--no-verify",
+        "--",
+        "DONE.md",
+        "TASKS.md",
+    ]);
+    assert!(ok, "{err}");
+    let err = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(
+        err.contains("#1: archived in DONE.md, back in TASKS.md"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_commit_over_a_missed_later_archive_is_refused_by_the_hook() {
+    let r = Repo::new("later-archive-commit");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["archive"]);
+    r.ok(&r.main, &["done", "2", "--self"]);
+    r.ok(&r.main, &["hook", "install"]);
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    r.refuses(&r.main, &["archive"]);
+    std::fs::remove_file(r.main.join(".git/index.lock")).unwrap();
+    let marker = r.main.join(".git/5w-missed-main");
+    assert!(marker.exists());
+    let commit = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.args(args).current_dir(&r.main);
+        env(&mut c, &r.root);
+        let o = c.output().unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
+    };
+    // DONE.md is still there: only the marker tells the hook this is the missed
+    // archive and not an unarchive.
+    for args in [&["commit", "-qm", "wip"][..], &["commit", "-qam", "wip"]] {
+        let (ok, err) = commit(args);
+        assert!(!ok, "{args:?}: {err}");
+        assert!(
+            err.contains("#2: archived in DONE.md, back in TASKS.md")
+                && err.contains("missed a commit to main")
+                && err.contains("apply --cached"),
+            "{err}"
+        );
+    }
+    assert!(
+        r.git(&r.main, &["show", "main:DONE.md"])
+            .contains("#2 second")
+    );
+
+    // The next write catches the checkout up and removes the marker.
+    let out = r.ok(&r.main, &["add", "third"]);
+    assert!(out.contains("checkout caught up: #2"), "{out}");
+    assert!(!marker.exists());
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_checkout_fixed_by_hand_after_a_missed_archive_can_unarchive() {
+    let r = Repo::new("missed-archive-fixed-by-hand");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["archive"]);
+    r.ok(&r.main, &["done", "2", "--self"]);
+    r.ok(&r.main, &["hook", "install"]);
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    r.refuses(&r.main, &["archive"]);
+    std::fs::remove_file(r.main.join(".git/index.lock")).unwrap();
+    let marker = r.main.join(".git/5w-missed-main");
+    assert!(marker.exists());
+
+    // Doctor names the fix while the checkout is behind, and writes nothing.
+    let out = r.fails(&r.main, &["doctor"]);
+    assert!(
+        out.contains("missed a commit to main") && out.contains("apply --cached"),
+        "{out}"
+    );
+    assert!(marker.exists());
+
+    // The checkout fixed by hand: doctor notes the marker left over, and leaves
+    // it for a write or the hook.
+    r.git(
+        &r.main,
+        &[
+            "restore",
+            "--staged",
+            "--worktree",
+            "--source=HEAD",
+            "--",
+            "TASKS.md",
+            "DONE.md",
+        ],
+    );
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(
+        !out.contains("missed a commit") && out.contains("marker for main is left over"),
+        "{out}"
+    );
+    assert!(marker.exists());
+
+    // A deliberate unarchive staged over the fixed checkout passes the hook,
+    // which removes the marker: #2, the row the missed archive moved, is in
+    // DONE.md as main has it.
+    let row = "- [x] #1 first via:self";
+    let done = std::fs::read_to_string(r.main.join("DONE.md")).unwrap();
+    assert!(done.contains(row), "{done}");
+    std::fs::write(
+        r.main.join("DONE.md"),
+        done.replace(&format!("{row}\n"), ""),
+    )
+    .unwrap();
+    let tasks = r
+        .tasks()
+        .replace("## Done\n\n", &format!("## Done\n\n{row}\n"));
+    std::fs::write(r.main.join("TASKS.md"), tasks).unwrap();
+    r.git(&r.main, &["add", "TASKS.md", "DONE.md"]);
+    let mut c = Command::new("git");
+    c.args(["commit", "-qm", "chore(tasks): unarchive #1"])
+        .current_dir(&r.main);
+    env(&mut c, &r.root);
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!marker.exists());
+    r.ok(&r.main, &["lint", "HEAD"]);
+}
+
+#[test]
+fn a_row_staged_over_a_missed_archive_keeps_the_hook_refusing() {
+    let r = Repo::new("missed-archive-new-row");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["archive"]);
+    r.ok(&r.main, &["done", "2", "--self"]);
+    r.ok(&r.main, &["hook", "install"]);
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    r.refuses(&r.main, &["archive"]);
+    std::fs::remove_file(r.main.join(".git/index.lock")).unwrap();
+    let marker = r.main.join(".git/5w-missed-main");
+
+    // A new row staged by hand changes the index, not #2, which the checkout
+    // still has back in the queue: the marker stands.
+    let tasks = r
+        .tasks()
+        .replace("## Open\n\n", "## Open\n\n- [ ] #3 third\n");
+    assert!(tasks.contains("#3 third"), "{tasks}");
+    std::fs::write(r.main.join("TASKS.md"), tasks).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    let mut c = Command::new("git");
+    c.args(["commit", "-qm", "add third"]).current_dir(&r.main);
+    env(&mut c, &r.root);
+    let o = c.output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{err}");
+    assert!(
+        err.contains("#2: archived in DONE.md, back in TASKS.md")
+            && err.contains("missed a commit to main"),
+        "{err}"
+    );
+    assert!(marker.exists());
+    assert!(
+        r.git(&r.main, &["show", "main:DONE.md"])
+            .contains("#2 second")
+    );
+}
+
+#[test]
+fn a_checkout_index_update_that_fails_changes_neither_queue_entry() {
+    let r = Repo::new("index-both-or-neither");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    // A git that refuses to stage the archive in the checkout's own index: an
+    // update of both entries that takes the queue's alone leaves #1 in neither.
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+    let dir = r.root.join("fake-git");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("git"),
+        format!(
+            "#!/bin/sh\n\
+             if [ -z \"$GIT_INDEX_FILE\" ]; then case \" $* \" in *\" update-index \"*)\n\
+             case \" $* \" in *\" --index-info \"*) in=$(cat)\n\
+             case $in in *DONE.md*) echo 'busy' >&2; exit 1;; esac\n\
+             printf '%s\\n' \"$in\" | exec {real} \"$@\";;\n\
+             *DONE.md*) echo 'busy' >&2; exit 1;; esac;; esac; fi\n\
+             exec {real} \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        dir.join("git"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let mut c = Command::new(bin5w());
+    c.args(["archive"]).current_dir(&r.main);
+    env(&mut c, &r.root);
+    c.env("PATH", format!("{}:{}", dir.display(), path_with_5w()));
+    let err = refusal(&c.output().unwrap(), &["archive"]);
+    assert!(err.contains("committed #1 to main"), "{err}");
+
+    // Neither entry moved, so the fix's diff applies to both.
+    follow_fix(&r, &err);
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_write_after_a_locked_index_catches_the_checkout_up_to_the_trunk() {
+    let r = Repo::new("catch-up");
+    r.ok(&r.main, &["add", "first"]);
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    let err = r.refuses(&r.main, &["add", "second"]);
+    assert!(err.contains("committed #2 to main"), "{err}");
+    std::fs::remove_file(r.main.join(".git/index.lock")).unwrap();
+    // A hand line of the checkout's own stays.
+    let t = r.tasks().replacen("# Tasks\n", "# Tasks\n\nmy note\n", 1);
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+
+    // The next write puts the row the checkout missed back in before its own
+    // edit: nothing staged or working reads as a revert of #2.
+    let out = r.ok(&r.main, &["add", "third"]);
+    assert!(out.contains("checkout caught up: #2"), "{out}");
+    let t = r.tasks();
+    assert!(
+        t.contains("#1 first") && t.contains("#2 second") && t.contains("#3 third"),
+        "{t}"
+    );
+    assert!(t.contains("my note"), "{t}");
+    r.ok(&r.main, &["lint", "--staged"]);
+    assert_eq!(r.git(&r.main, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), " M TASKS.md");
+
+    // Caught up, the next write says nothing of it.
+    let out = r.ok(&r.main, &["add", "fourth"]);
+    assert!(!out.contains("caught up"), "{out}");
+}
+
+#[test]
+fn catching_the_checkout_up_moves_a_row_the_missed_archive_moved() {
+    let r = Repo::new("catch-up-archive");
+    r.ok(&r.main, &["add", "zero"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["archive"]);
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["done", "2", "--self"]);
+    // A peer's uncommitted row stays uncommitted.
+    let t = r.tasks().replace("## Done", "- [ ] #9 peer\n\n## Done");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    r.refuses(&r.main, &["archive"]);
+    std::fs::remove_file(r.main.join(".git/index.lock")).unwrap();
+
+    let out = r.ok(&r.main, &["add", "second"]);
+    assert!(out.contains("checkout caught up: #2"), "{out}");
+    r.ok(&r.main, &["lint", "--staged"]);
+    let t = r.tasks();
+    assert!(!t.contains("#2 first") && t.contains("#9 peer"), "{t}");
+    let done = std::fs::read_to_string(r.main.join("DONE.md")).unwrap();
+    assert!(done.contains("- [x] #2 first"), "{done}");
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), " M TASKS.md");
+}
+
+#[test]
+fn catching_the_checkout_up_leaves_a_row_edited_there_by_hand() {
+    let r = Repo::new("catch-up-edited");
+    r.ok(&r.main, &["add", "first"]);
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    r.refuses(&r.main, &["done", "1", "--self"]);
+    std::fs::remove_file(r.main.join(".git/index.lock")).unwrap();
+    // The checkout's #1 is edited by hand after the missed commit.
+    let t = r.tasks().replace("#1 first", "#1 first, reworded");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+
+    let out = r.ok(&r.main, &["add", "second"]);
+    assert!(out.contains("checkout caught up: #1"), "{out}");
+    // The index takes the trunk's #1; the working file keeps the hand edit.
+    r.ok(&r.main, &["lint", "--staged"]);
+    assert_eq!(r.git(&r.main, &["diff", "--cached", "--name-only"]), "");
+    let t = r.tasks();
+    assert!(
+        t.contains("- [ ] #1 first, reworded") && t.contains("#2 second"),
+        "{t}"
+    );
+}
+
+#[test]
+fn a_queue_write_refuses_while_the_queue_has_an_unresolved_conflict() {
+    // Ours drops the row: the markers hold one #1, so reads pass.
+    let r = queue_in_conflict("queue-conflict", "");
+    let head = r.git(&r.main, &["rev-parse", "main"]);
+    // Taken as it is, the write would collapse the conflict's stages into one
+    // entry and leave the markers in the file.
+    is_conflict_refusal(&r.refuses(&r.main, &["add", "second"]));
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
+    assert_ne!(r.git(&r.main, &["ls-files", "-u", "--", "TASKS.md"]), "");
+    assert!(r.tasks().contains("<<<<<<<") && !r.tasks().contains("#2 second"));
+
+    // Both sides keep a #1: the conflict, not its duplicate, is what to fix.
+    let r = queue_in_conflict("queue-conflict-dup", "- [ ] #1 first, ours\n");
+    is_conflict_refusal(&r.refuses(&r.main, &["ready"]));
+}
+
+#[test]
+fn doctor_names_an_unresolved_queue_conflict() {
+    let r = queue_in_conflict("doctor-conflict", "");
+    let out = r.fails(&r.main, &["doctor"]);
+    assert!(
+        out.contains("TASKS.md has an unresolved conflict in ")
+            && out.contains("TASKS.md line ")
+            && out.contains("holds a git conflict marker"),
+        "{out}"
+    );
+    // Markers removed by hand but never added: the stages still stand.
+    let clean = r
+        .tasks()
+        .lines()
+        .filter(|l| {
+            !l.starts_with("<<<<<<<") && !l.starts_with("=======") && !l.starts_with(">>>>>>>")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(r.main.join("TASKS.md"), clean).unwrap();
+    let out = r.fails(&r.main, &["doctor"]);
+    assert!(
+        out.contains("TASKS.md has an unresolved conflict in ") && !out.contains("marker"),
+        "{out}"
+    );
+    r.git(&r.main, &["add", "TASKS.md"]);
+    r.git(&r.main, &["commit", "-qm", "merged", "--no-verify"]);
+    r.ok(&r.main, &["doctor"]);
+}
+
+#[test]
+fn an_archive_that_cannot_rename_out_of_the_git_dir_copies_beside_each_file() {
+    let r = Repo::new("archive-exdev");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    // A stale temporary file beside the queue goes; a user's look-alike stays.
+    let stale = r.main.join(".TASKS.md.5w-write-99999-0");
+    let mine = r.main.join(".TASKS.md.5w-write-mine");
+    std::fs::write(&stale, "stale\n").unwrap();
+    std::fs::write(&mine, "mine\n").unwrap();
+
+    // One filesystem bind-mounted twice shares a device id, yet a rename from
+    // the git dir into the checkout fails EXDEV; the test hook fails it so.
+    let mut c = Command::new(bin5w());
+    c.args(["archive"]).current_dir(&r.main);
+    env(&mut c, &r.root);
+    c.env("FIVEW_TEST_EXDEV", "1");
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+
+    let t = r.tasks();
+    assert!(!t.contains("#1 first") && t.contains("#2 second"), "{t}");
+    let done = std::fs::read_to_string(r.main.join("DONE.md")).unwrap();
+    assert!(done.contains("- [x] #1 first"), "{done}");
+    assert!(!stale.exists() && mine.exists());
+    assert_eq!(
+        r.git(&r.main, &["status", "--porcelain"]),
+        "?? .TASKS.md.5w-write-mine"
+    );
+    let left: Vec<_> = std::fs::read_dir(r.main.join(".git"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("5w-write-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    r.ok(&r.main, &["lint"]);
+}
+
+#[test]
+fn an_archive_whose_queue_rename_fails_leaves_the_row_in_both_files() {
+    let r = Repo::new("archive-rename-fails");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    // A hand line of the checkout's own, away from the rows.
+    let t = r.tasks().replacen("# Tasks\n", "# Tasks\n\nmy note\n", 1);
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    // The signing program runs between writing the files aside and renaming
+    // them: it takes away the queue's, so only that rename fails.
+    let git_dir = r.main.join(".git");
+    let gpg = r.root.join("fake-gpg");
+    std::fs::write(
+        &gpg,
+        format!(
+            "#!/bin/sh\nrm -f {}/5w-write-*TASKS.md\ncat >/dev/null\nprintf '\\n[GNUPG:] SIG_CREATED D 1 8 00 0 0\\n' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n'\n",
+            git_dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gpg, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    r.git(&r.main, &["config", "gpg.program", gpg.to_str().unwrap()]);
+    r.git(&r.main, &["config", "commit.gpgsign", "true"]);
+
+    let err = r.refuses(&r.main, &["archive"]);
+    assert!(
+        err.contains("committed #1 to main") && err.contains("cannot write TASKS.md"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("--cached") && !err.contains("DONE.md |"),
+        "{err}"
+    );
+    let done = std::fs::read_to_string(r.main.join("DONE.md")).unwrap();
+    assert!(done.contains("- [x] #1 first"), "{done}");
+    assert!(r.tasks().contains("#1 first"));
+
+    follow_fix(&r, &err);
+    let t = r.tasks();
+    assert!(!t.contains("#1 first") && t.contains("my note"), "{t}");
+    assert_eq!(r.git(&r.main, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), " M TASKS.md");
+    let left: Vec<_> = std::fs::read_dir(&git_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("5w-write-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn an_archive_skips_a_trunk_closed_row_the_checkout_reopened() {
+    let r = Repo::new("archive-reopened-by-hand");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["done", "2", "--self"]);
+    // #1 is reopened by hand in the working copy: it stays where it is on the
+    // trunk and in the checkout, and only #2 is archived.
+    let t = r
+        .tasks()
+        .replace("- [x] #1 first via:self", "- [ ] #1 first");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    let out = r.ok(&r.main, &["archive"]);
+    assert!(
+        out.contains(
+            "  note: #1 is closed on main but open in the checkout; not archived — `5w reopen 1` reopens it on main, or restore the checkout's row"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("  archived 1 → DONE.md"), "{out}");
+    let (tq, ta) = (
+        r.git(&r.main, &["show", "HEAD:TASKS.md"]),
+        r.git(&r.main, &["show", "HEAD:DONE.md"]),
+    );
+    assert!(
+        tq.contains("- [x] #1 first") && !ta.contains("#1 first") && ta.contains("#2 second"),
+        "{tq}\n{ta}"
+    );
+    assert!(r.tasks().contains("- [ ] #1 first"));
+    // The note's fix works and leaves no id in both files.
+    r.ok(&r.main, &["reopen", "1"]);
+    r.ok(&r.main, &["list"]);
+    r.lint_history();
+    r.ok(&r.main, &["lint", "--staged"]);
+}
+
+#[test]
+fn an_edit_of_a_row_archived_on_the_trunk_is_refused_even_when_the_checkout_still_has_it() {
+    let r = Repo::new("reopen-archived");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["archive"]);
+    let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+    let fix = "5w: #1 is archived; to reopen it, move its block from DONE.md back to TASKS.md unchanged and commit it as `chore(tasks): unarchive #1`, then `5w reopen 1`\n";
+    // Archived in the checkout too: refused, naming the move back.
+    assert_eq!(r.refuses(&r.main, &["reopen", "1"]), fix);
+    // The checkout's copies still show #1 open in TASKS.md and not in DONE.md:
+    // no edit may carry the row onto the trunk beside its archived copy.
+    let tasks = r.tasks().replace("## Done", "- [ ] #1 first\n\n## Done");
+    std::fs::write(r.main.join("TASKS.md"), tasks).unwrap();
+    let done = r
+        .git(&r.main, &["show", "HEAD:DONE.md"])
+        .replace("- [x] #1 first via:self", "");
+    std::fs::write(r.main.join("DONE.md"), done).unwrap();
+    r.ok(&r.main, &["list"]);
+    for args in [
+        &["reopen", "1"][..],
+        &["open", "1"],
+        &["set", "1", "level", "2"],
+    ] {
+        assert_eq!(r.refuses(&r.main, args), fix, "{args:?}");
+    }
+    assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), head);
+    r.lint_history();
+}
+
+#[test]
+fn an_unarchive_commit_moves_an_archived_row_back_to_be_reopened() {
+    let r = Repo::new("unarchive");
+    for t in ["a", "b", "c"] {
+        r.ok(&r.main, &["add", t]);
+    }
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["archive"]);
+    r.ok(&r.main, &["done", "2", "--self"]);
+    r.ok(&r.main, &["archive"]);
+    r.ok(&r.main, &["hook", "install"]);
+    let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+    assert!(
+        r.refuses(&r.main, &["reopen", "2"])
+            .contains("unarchive #2")
+    );
+    let git = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.args(args).current_dir(&r.main);
+        env(&mut c, &r.root);
+        let o = c.output().unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
+    };
+    // The move the refusal names: #2's block, as DONE.md has it, under TASKS.md's
+    // `## Done` — which leaves both files as the trunk had them before the
+    // second archive, so the content alone reads like a missed archive.
+    let move_back = |row: &str| {
+        let tasks = r
+            .tasks()
+            .replace("## Done\n\n", &format!("## Done\n\n{row}\n"));
+        std::fs::write(r.main.join("TASKS.md"), tasks).unwrap();
+        // `git` trims the output's last newline.
+        let done = format!("{}\n", r.git(&r.main, &["show", "HEAD:DONE.md"]))
+            .replace("- [x] #2 b via:self\n", "");
+        std::fs::write(r.main.join("DONE.md"), done).unwrap();
+    };
+    let reset = || r.git(&r.main, &["reset", "-q", "--hard", &head]);
+
+    // No checkout missed a commit, so the hook passes the move, staged or with
+    // `commit -a`, and the unarchive subject passes once committed; #2 reopens.
+    move_back("- [x] #2 b via:self");
+    r.git(&r.main, &["add", "TASKS.md", "DONE.md"]);
+    assert_eq!(
+        r.git(
+            &r.main,
+            &["diff", "--cached", "HEAD~1", "--", "TASKS.md", "DONE.md"]
+        ),
+        ""
+    );
+    let (ok, err) = git(&["commit", "-qm", "chore(tasks): unarchive #2"]);
+    assert!(ok, "{err}");
+    r.ok(&r.main, &["lint", "HEAD"]);
+    reset();
+    move_back("- [x] #2 b via:self");
+    let (ok, err) = git(&["commit", "-qam", "chore(tasks): unarchive #2"]);
+    assert!(ok, "{err}");
+    r.ok(&r.main, &["lint", "HEAD"]);
+    r.ok(&r.main, &["reopen", "2"]);
+    assert!(r.tasks().contains("- [ ] #2 b"), "{}", r.tasks());
+    r.lint_history();
+    reset();
+
+    // Under another subject the same move is flagged once committed.
+    move_back("- [x] #2 b via:self");
+    let (ok, err) = git(&["commit", "-qam", "reopen b"]);
+    assert!(ok, "{err}");
+    let err = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(
+        err.contains("#2: archived in DONE.md, back in TASKS.md")
+            && err.contains("`chore(tasks): unarchive #2`"),
+        "{err}"
+    );
+    reset();
+
+    // An unarchive commit that also edits the row is refused, by the hook and
+    // once committed.
+    move_back("- [x] #2 b, edited via:self");
+    let (ok, err) = git(&["commit", "-qam", "chore(tasks): unarchive #2"]);
+    assert!(!ok && err.contains("a closed row changed"), "{err}");
+    let (ok, err) = git(&[
+        "commit",
+        "-qam",
+        "chore(tasks): unarchive #2",
+        "--no-verify",
+    ]);
+    assert!(ok, "{err}");
+    let err = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(
+        err.contains("#2: an unarchive commit moves rows back unchanged"),
+        "{err}"
+    );
+    reset();
+
+    // An unarchive subject on a commit that moves no row is flagged too.
+    std::fs::write(r.main.join("README"), "changed\n").unwrap();
+    let (ok, err) = git(&["commit", "-qam", "chore(tasks): unarchive #2"]);
+    assert!(ok, "{err}");
+    let err = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(
+        err.contains("#2: named by an unarchive commit that does not move it"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_archive_of_a_row_deleted_by_hand_gives_the_checkout_the_archived_row() {
+    // #1 is closed on the trunk but deleted by hand from the checkout's queue,
+    // working or staged: the commit archives it, and the checkout's DONE.md
+    // gets the row too — whether the commit creates the file or changes it —
+    // so no copy of the checkout would delete it from the trunk.
+    for (name, on_trunk) in [
+        ("archive-deleted-new", false),
+        ("archive-deleted-old", true),
+    ] {
+        for stage in [false, true] {
+            let r = Repo::new(name);
+            r.ok(&r.main, &["add", "first"]);
+            r.ok(&r.main, &["add", "second"]);
+            r.ok(&r.main, &["add", "third"]);
+            r.ok(&r.main, &["add", "fourth"]);
+            if on_trunk {
+                r.ok(&r.main, &["done", "3", "--self"]);
+                r.ok(&r.main, &["archive"]);
+            }
+            // #4, closed after #1 and kept by the checkout, stays after it.
+            r.ok(&r.main, &["done", "1", "--self"]);
+            r.ok(&r.main, &["done", "4", "--self"]);
+            let t = r
+                .tasks()
+                .replace("- [x] #1 first via:self\n", "")
+                .replace("#2 second", "#2 second, edited");
+            std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+            if stage {
+                r.git(&r.main, &["add", "TASKS.md"]);
+            }
+            let out = r.ok(&r.main, &["archive"]);
+            assert!(out.contains("  archived 2 → DONE.md"), "{out}");
+            let head = r.git(&r.main, &["show", "HEAD:DONE.md"]);
+            let (one, four) = (head.find("- [x] #1 first"), head.find("- [x] #4 fourth"));
+            assert!(one.is_some() && one < four, "{head}");
+            let done = std::fs::read_to_string(r.main.join("DONE.md")).unwrap();
+            assert_eq!(done.trim_end(), head, "{out}");
+            assert_eq!(r.git(&r.main, &["show", ":DONE.md"]), head);
+            assert!(r.tasks().contains("#2 second, edited"));
+            let status = r.git(&r.main, &["status", "--porcelain"]);
+            let want = if stage { "M  TASKS.md" } else { " M TASKS.md" };
+            assert_eq!(status, want, "{out}");
+            r.ok(&r.main, &["lint", "--staged"]);
+            r.lint_history();
+        }
+    }
+}
+
+#[test]
+fn an_archive_with_every_trunk_closed_row_reopened_commits_nothing() {
+    let r = Repo::new("archive-all-reopened");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+    let reopen = |t: &str| t.replace("- [x] #1 first via:self", "- [ ] #1 first");
+
+    // Reopened in the working copy only, then staged: neither run commits,
+    // and DONE.md appears in no copy.
+    std::fs::write(r.main.join("TASKS.md"), reopen(&r.tasks())).unwrap();
+    for stage in [false, true] {
+        if stage {
+            r.git(&r.main, &["add", "TASKS.md"]);
+        }
+        let out = r.ok(&r.main, &["archive"]);
+        assert!(out.contains("  note: #1 is closed on main"), "{out}");
+        assert!(out.contains("  nothing closed on main to archive"), "{out}");
+        assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), head, "{out}");
+        assert!(!r.main.join("DONE.md").exists());
+        assert!(r.git(&r.main, &["ls-files", "DONE.md"]).is_empty());
+        let status = r.git(&r.main, &["status", "--porcelain"]);
+        let want = if stage { "M  TASKS.md" } else { " M TASKS.md" };
+        assert_eq!(status, want);
+        r.ok(&r.main, &["lint", "--staged"]);
+    }
+
+    // Reopened only in the index, the working copy still closed: skipped the same.
+    r.git(&r.main, &["checkout", "--", "TASKS.md"]);
+    std::fs::write(
+        r.main.join("TASKS.md"),
+        r.git(&r.main, &["show", "HEAD:TASKS.md"]) + "\n",
+    )
+    .unwrap();
+    let out = r.ok(&r.main, &["archive"]);
+    assert!(out.contains("  note: #1 is closed on main"), "{out}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), head, "{out}");
+    assert!(r.git(&r.main, &["ls-files", "DONE.md"]).is_empty());
+    r.ok(&r.main, &["lint", "--staged"]);
+}
+
+#[test]
+fn an_archive_with_nothing_closed_on_the_trunk_commits_nothing() {
+    let r = Repo::new("archive-working-only");
+    r.ok(&r.main, &["add", "first"]);
+    let root = r.git(&r.main, &["rev-list", "--max-parents=0", "HEAD"]);
+    let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+
+    // #1 is closed only in the working copy: the trunk has nothing closed, so
+    // no commit (not even DONE.md's header) and no claim that anything was archived.
+    let t = r
+        .tasks()
+        .replace("- [ ] #1 first", "- [x] #1 first via:self");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    let out = r.ok(&r.main, &["archive"]);
+    assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), head, "{out}");
+    assert!(!out.contains("archived"), "{out}");
+    assert!(out.contains("  nothing closed on main to archive"), "{out}");
+    assert!(out.contains("  checkout updated: #1"), "{out}");
+    r.ok(&r.main, &["lint", "--staged"]);
+    r.ok(&r.main, &["lint", &format!("{root}..main")]);
+}
+
+#[test]
+fn an_archive_counts_only_the_rows_closed_on_the_trunk() {
+    let r = Repo::new("archive-count");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    let t = r
+        .tasks()
+        .replace("- [ ] #2 second", "- [x] #2 second via:self");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    let out = r.ok(&r.main, &["archive"]);
+    assert!(out.contains("archive 1 closed tasks"), "{out}");
+    assert!(out.contains("  archived 1 → DONE.md"), "{out}");
+    let done = r.git(&r.main, &["show", "HEAD:DONE.md"]);
+    assert!(
+        done.contains("#1 first") && !done.contains("#2 second"),
+        "{done}"
+    );
+    r.lint_history();
+}
+
+#[test]
+fn a_closed_row_is_immutable_but_may_be_reflowed_or_archived() {
+    let r = Repo::new("immutable");
+    r.ok(&r.main, &["add", "One sentence here. And a second sentence that is long enough to push well past the title limit of the queue for sure."]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    hand_edit(&r, "- [x] #1 One", "- [x] #1 Uno");
+    assert!(r.fails(&r.main, &["lint"]).contains("closed row changed"));
+    r.git(&r.main, &["checkout", "--", "."]);
+    r.git(&r.main, &["reset", "-q", "--hard"]);
+    r.ok(&r.main, &["split", "--all"]);
+    r.ok(&r.main, &["archive"]);
+    r.lint_history();
+}
+
+#[test]
+fn the_hook_blocks_a_bad_hand_edit_and_warns_without_the_binary() {
+    let r = Repo::new("hook");
+    r.ok(&r.main, &["hook", "install"]);
+    r.ok(&r.main, &["add", "x"]);
+    hand_edit(&r, "- [ ] #1 x", "- [x] #1 x");
+    let bin = std::path::Path::new(&bin5w())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let commit = |path: String| {
+        let mut c = Command::new("git");
+        c.args(["commit", "-qm", "bad"]).current_dir(&r.main);
+        env(&mut c, &r.root);
+        c.env("PATH", path);
+        c.output().unwrap()
+    };
+    let with = commit(format!("{}:/usr/bin:/bin", bin.display()));
+    assert!(!with.status.success());
+    assert!(String::from_utf8_lossy(&with.stderr).contains("closed without via"));
+    let without = commit("/usr/bin:/bin".into());
+    assert!(without.status.success());
+    assert!(String::from_utf8_lossy(&without.stderr).contains("Follow PROTOCOL.md"));
+    // And range lint catches what the missing binary let through.
+    assert!(
+        r.fails(&r.main, &["lint", "HEAD"])
+            .contains("closed without via")
+    );
+    assert!(r.main.join("PROTOCOL.md").exists());
+}
+
+#[test]
+fn the_hook_lints_what_commit_a_and_commit_path_are_committing() {
+    // git hands the hook a temporary index (GIT_INDEX_FILE) for these: the
+    // commit is that index, not .git/index.
+    let r = Repo::new("hook-index");
+    r.ok(&r.main, &["hook", "install"]);
+    r.ok(&r.main, &["add", "x"]);
+    let bad = r.tasks().replace("- [ ] #1 x", "- [x] #1 x");
+    let commit = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.args(args).current_dir(&r.main);
+        env(&mut c, &r.root);
+        c.output().unwrap()
+    };
+    std::fs::write(r.main.join("TASKS.md"), &bad).unwrap();
+    let o = commit(&["commit", "-qam", "chore(tasks): bad"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && err.contains("closed without via"),
+        "{err}"
+    );
+
+    // Only TASKS.md is committed; the staged README is not, and is no queue edit.
+    std::fs::write(r.main.join("README"), "changed\n").unwrap();
+    r.git(&r.main, &["add", "README"]);
+    let o = commit(&["commit", "-qm", "chore(tasks): bad", "TASKS.md"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && err.contains("closed without via"),
+        "{err}"
+    );
+
+    // A good edit committed the same ways goes through.
+    let good = r.tasks().replace("- [x] #1 x", "- [x] #1 x via:self");
+    std::fs::write(r.main.join("TASKS.md"), &good).unwrap();
+    let o = commit(&["commit", "-qm", "chore(tasks): done #1", "TASKS.md"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        r.git(&r.main, &["diff", "--cached", "--name-only"]),
+        "README"
+    );
+}
+
+#[test]
+fn a_hook_in_a_linked_worktree_leaves_every_index_alone() {
+    // git sets GIT_DIR (the worktree's gitdir) and GIT_INDEX_FILE for a hook in a
+    // linked worktree; 5w's calls in other worktrees must not inherit them.
+    let r = Repo::new("hook-wt");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    std::fs::write(
+        r.main.join(".git/hooks/post-commit"),
+        "#!/bin/sh\n[ \"$(git symbolic-ref --short HEAD)\" = a/x ] && exec 5w submit 1\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        r.main.join(".git/hooks/post-commit"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    r.commit_in(&wt, "f", "1\n");
+    assert!(r.line(1).starts_with("- [~] #1"), "{}", r.tasks());
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    assert_eq!(r.git(&wt, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_git_dir_naming_another_repository_is_refused() {
+    let r = Repo::new("gitdir");
+    let other = r.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    r.git(&other, &["init", "-q", "-b", "main"]);
+    let run = |k: &str, v: &Path, cwd: &Path| {
+        let mut c = Command::new(bin5w());
+        c.args(["ready"]).current_dir(cwd);
+        env(&mut c, &r.root);
+        c.env(k, v);
+        c.output().unwrap()
+    };
+    let err = refusal(&run("GIT_DIR", &other.join(".git"), &r.main), &["ready"]);
+    assert!(err.contains("unset GIT_DIR"), "{err}");
+    let err = refusal(&run("GIT_WORK_TREE", &other, &r.main), &["ready"]);
+    assert!(err.contains("unset GIT_WORK_TREE"), "{err}");
+    // Naming the repository it runs in, relative or not, is no conflict.
+    assert!(run("GIT_DIR", Path::new(".git"), &r.main).status.success());
+    assert!(
+        run("GIT_DIR", &r.main.join(".git"), &r.main)
+            .status
+            .success()
+    );
+}

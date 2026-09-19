@@ -1,0 +1,434 @@
+//! init, finding the trunk, and reading .5w.toml.
+
+use crate::common::*;
+
+#[test]
+fn init_takes_the_checked_out_branch_as_the_trunk() {
+    let r = Repo::uninit("init-master", "master");
+    let out = r.ok(&r.main, &["init"]);
+    assert!(out.contains("committed on master"), "{out}");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    assert!(cfg.contains("trunk = \"master\""), "{cfg}");
+    assert_eq!(
+        r.git(&r.main, &["log", "-1", "--format=%s", "master"]),
+        "chore(tasks): adopt 5W"
+    );
+    // Later commands find the queue on master.
+    r.ok(&r.main, &["add", "x"]);
+    assert!(
+        r.git(&r.main, &["log", "-1", "--format=%s", "master"])
+            .starts_with("chore(tasks)")
+    );
+    assert!(r.tasks().contains("x"));
+    // Recorded in git config, so a primary checkout without .5w.toml still finds it.
+    assert!(out.contains("git config 5w.trunk master"), "{out}");
+    assert_eq!(r.git(&r.main, &["config", "5w.trunk"]), "master");
+    let first = r.git(&r.main, &["rev-list", "--max-parents=0", "HEAD"]);
+    r.git(&r.main, &["switch", "-q", "-c", "old", &first]);
+    r.ok(&r.main, &["add", "y"]);
+    assert!(r.git(&r.main, &["show", "master:TASKS.md"]).contains("y"));
+
+    let m = Repo::uninit("init-main", "main");
+    let out = m.ok(&m.main, &["init"]);
+    assert!(out.contains("committed on main"), "{out}");
+    assert!(!out.contains("5w.trunk"), "{out}");
+    let cfg = std::fs::read_to_string(m.main.join(".5w.toml")).unwrap();
+    assert!(cfg.contains("trunk = \"main\""), "{cfg}");
+    assert_eq!(
+        m.git(&m.main, &["config", "--default", "-", "5w.trunk"]),
+        "-"
+    );
+
+    // From a linked worktree on a feature branch: the primary's branch is the trunk.
+    let w = Repo::uninit("init-linked", "master");
+    let side = w.root.join("side");
+    w.git(
+        &w.main,
+        &["worktree", "add", "-q", "-b", "f/y", side.to_str().unwrap()],
+    );
+    let out = w.ok(&side, &["init"]);
+    assert!(out.contains("committed on master"), "{out}");
+    let cfg = std::fs::read_to_string(w.main.join(".5w.toml")).unwrap();
+    assert!(cfg.contains("trunk = \"master\""), "{cfg}");
+}
+
+#[test]
+fn a_clone_finds_a_non_main_trunk_from_committed_config() {
+    // `5w.trunk` is local: a clone has no pin, and its primary checkout is on a
+    // branch without .5w.toml. The committed config names the trunk.
+    let origin = Repo::uninit("clone-trunk", "master");
+    origin.ok(&origin.main, &["init"]);
+    origin.ok(&origin.main, &["add", "x"]);
+    let first = origin.git(&origin.main, &["rev-list", "--max-parents=0", "HEAD"]);
+    let clone = |name: &str| {
+        let c = origin.root.join(name);
+        origin.git(
+            &origin.root,
+            &[
+                "clone",
+                "-q",
+                origin.main.to_str().unwrap(),
+                c.to_str().unwrap(),
+            ],
+        );
+        origin.git(&c, &["switch", "-q", "-c", "old", &first]);
+        assert!(!c.join(".5w.toml").exists());
+        c
+    };
+    // Through origin/HEAD.
+    let c = clone("via-head");
+    assert_eq!(
+        origin.git(&c, &["config", "--default", "-", "5w.trunk"]),
+        "-"
+    );
+    assert!(origin.ok(&c, &["ready"]).contains("x"));
+    origin.ok(&c, &["add", "y"]);
+    assert!(origin.git(&c, &["show", "master:TASKS.md"]).contains("y"));
+    assert!(origin.git(&c, &["branch", "--list", "main"]).is_empty());
+    // Without origin/HEAD: the local master carries the config.
+    let c = clone("no-head");
+    origin.git(&c, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+    assert!(origin.ok(&c, &["ready"]).contains("x"));
+    origin.ok(&c, &["add", "z"]);
+    assert!(origin.git(&c, &["show", "master:TASKS.md"]).contains("z"));
+
+    // A main trunk is unchanged.
+    let m = Repo::uninit("clone-main", "main");
+    m.ok(&m.main, &["init"]);
+    m.ok(&m.main, &["add", "x"]);
+    let first = m.git(&m.main, &["rev-list", "--max-parents=0", "HEAD"]);
+    let c = m.root.join("clone");
+    m.git(
+        &m.root,
+        &["clone", "-q", m.main.to_str().unwrap(), c.to_str().unwrap()],
+    );
+    m.git(&c, &["switch", "-q", "-c", "old", &first]);
+    m.ok(&c, &["add", "y"]);
+    assert!(m.git(&c, &["show", "main:TASKS.md"]).contains("y"));
+}
+
+#[test]
+fn a_clone_without_a_local_trunk_reads_origin_and_names_the_branch_fix() {
+    // The trunk exists only as origin/<trunk>: reads see its queue, writes name
+    // the local branch to create, and nothing suggests `init`.
+    let origin = Repo::uninit("clone-no-local", "master");
+    origin.ok(&origin.main, &["init"]);
+    origin.ok(&origin.main, &["add", "x"]);
+    let first = origin.git(&origin.main, &["rev-list", "--max-parents=0", "HEAD"]);
+    let c = origin.root.join("clone");
+    origin.git(
+        &origin.root,
+        &[
+            "clone",
+            "-q",
+            origin.main.to_str().unwrap(),
+            c.to_str().unwrap(),
+        ],
+    );
+    origin.git(&c, &["switch", "-q", "-c", "old", &first]);
+    origin.git(&c, &["branch", "-q", "-D", "master"]);
+    assert!(origin.ok(&c, &["ready"]).contains("x"));
+    let msg = origin.refuses(&c, &["add", "y"]);
+    assert!(!msg.contains("init"), "{msg}");
+    assert!(msg.contains("git branch master origin/master"), "{msg}");
+    // Submitting and shipping a branch name the same fix, in one line.
+    origin.git(&c, &["branch", "f/x", "origin/master"]);
+    for args in [&["submit", "1", "f/x"][..], &["ship", "f/x"]] {
+        let msg = origin.refuses(&c, args);
+        assert!(
+            msg.contains("git branch master origin/master"),
+            "{args:?}: {msg}"
+        );
+    }
+    origin.git(&c, &["branch", "master", "origin/master"]);
+    origin.ok(&c, &["add", "y"]);
+    assert!(origin.git(&c, &["show", "master:TASKS.md"]).contains("y"));
+}
+
+#[test]
+fn init_off_a_branch_takes_origin_head_and_refuses_a_feature_branch() {
+    let origin = Repo::uninit("init-origin", "master");
+    let clone = origin.root.join("clone");
+    origin.git(
+        &origin.root,
+        &[
+            "clone",
+            "-q",
+            origin.main.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    // A feature branch is not where the queue lives: refused, nothing written.
+    origin.git(&clone, &["checkout", "-qb", "f/x"]);
+    let msg = origin.refuses(&clone, &["init"]);
+    assert!(msg.contains("git switch master"), "{msg}");
+    assert!(!clone.join(".5w.toml").exists());
+    // An empty FIVEW_TRUNK names no trunk, as everywhere else: still refused.
+    let mut c = Command::new(bin5w());
+    c.arg("init").current_dir(&clone);
+    env(&mut c, &origin.root);
+    let msg = refusal(&c.env("FIVEW_TRUNK", "").output().unwrap(), &["init"]);
+    assert!(msg.contains("git switch master"), "{msg}");
+    assert!(!clone.join(".5w.toml").exists());
+    // Detached: origin/HEAD names the trunk.
+    origin.git(&clone, &["checkout", "-q", "--detach"]);
+    let out = origin.ok(&clone, &["init"]);
+    let cfg = std::fs::read_to_string(clone.join(".5w.toml")).unwrap();
+    assert!(cfg.contains("trunk = \"master\""), "{cfg}\n{out}");
+    assert!(out.contains("not on master"), "{out}");
+
+    // The remote renamed master to main: after a prune origin/HEAD still names
+    // origin/master, which no longer exists, and is ignored.
+    origin.git(&origin.main, &["branch", "-m", "master", "main"]);
+    let stale = |name: &str| {
+        let c = origin.root.join(name);
+        origin.git(
+            &origin.root,
+            &[
+                "clone",
+                "-q",
+                "--no-checkout",
+                origin.main.to_str().unwrap(),
+                c.to_str().unwrap(),
+            ],
+        );
+        origin.git(
+            &c,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/master",
+            ],
+        );
+        c
+    };
+    let on_main = stale("stale-main");
+    origin.git(&on_main, &["checkout", "-q", "main"]);
+    let out = origin.ok(&on_main, &["init"]);
+    assert!(out.contains("committed on main"), "{out}");
+    let detached = stale("stale-detached");
+    origin.git(&detached, &["checkout", "-q", "--detach", "origin/main"]);
+    origin.git(&detached, &["branch", "-D", "main"]);
+    let out = origin.ok(&detached, &["init"]);
+    let cfg = std::fs::read_to_string(detached.join(".5w.toml")).unwrap();
+    assert!(cfg.contains("trunk = \"main\""), "{cfg}\n{out}");
+}
+
+#[test]
+fn a_config_syntax_error_is_a_one_line_refusal_naming_its_line() {
+    let r = Repo::new("config-syntax-one-line");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let at = |header: &str| cfg.lines().position(|l| l == header).unwrap() + 1;
+    let first = cfg.lines().count() + 1;
+    for (text, want) in [
+        // A header's ] belongs on its line, not on some later header's.
+        (
+            cfg.replace("[sections]\n", "[sections\n"),
+            format!("config line {}: unclosed [", at("[sections]")),
+        ),
+        (
+            cfg.replace("[levels]\n", "[levels\n"),
+            format!("config line {}: unclosed [", at("[levels]")),
+        ),
+        (
+            format!("{cfg}archive = \"DONE.md\n"),
+            format!("config line {first}: newline in string"),
+        ),
+        (
+            format!("{cfg}archive = \"\"\"DONE.md\n"),
+            "unterminated string".into(),
+        ),
+        (
+            format!("{cfg}archive = '''DONE.md\n"),
+            "unterminated string".into(),
+        ),
+        (
+            format!("{cfg}perennial = [\"a\",\n"),
+            "unterminated array".into(),
+        ),
+        (
+            format!("{cfg}perennial = [\"a\"\nfile = \"x\"\n"),
+            "array".into(),
+        ),
+        // Text the config supplies is folded into the line.
+        (
+            format!("{cfg}\"x\\ny\" = 1\n"),
+            format!("config line {first}: unknown key review.x\\ny ("),
+        ),
+        (
+            cfg.replace("default_lane = \"agent\"", "default_lane = \"a\\nb\""),
+            "default_lane must not hold a control character: \"a\\nb\"".into(),
+        ),
+    ] {
+        std::fs::write(r.main.join(".5w.toml"), &text).unwrap();
+        let err = r.refuses(&r.main, &["ready"]);
+        assert!(err.contains(&want), "{want:?} in {err:?}");
+    }
+}
+
+#[test]
+fn a_config_value_with_a_control_character_is_a_one_line_refusal_naming_its_key() {
+    let r = Repo::new("config-control-char");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let at = |line: &str| cfg.lines().position(|l| l == line).unwrap() + 1;
+    for (line, bad, key, extra) in [
+        ("trunk = \"main\"", "trunk = \"ma\\nin\"", "trunk", 0),
+        ("file = \"TASKS.md\"", "file = \"TAS\\nKS.md\"", "file", 0),
+        (
+            "archive = \"DONE.md\"",
+            "archive = \"DO\\tNE.md\"",
+            "archive",
+            0,
+        ),
+        (
+            "perennial = []",
+            "perennial = [\"re\\nlease\"]",
+            "perennial",
+            0,
+        ),
+        (
+            "commit_prefix = \"chore(tasks)\"",
+            "commit_prefix = \"chore\\r\"",
+            "commit_prefix",
+            0,
+        ),
+        (
+            "open = \"## Open\"",
+            "open = \"## Op\\u0000en\"",
+            "sections.open",
+            0,
+        ),
+        (
+            "links_file = \".worktree-links\"",
+            "links_file = \".work\\ntree-links\"",
+            "worktrees.links_file",
+            0,
+        ),
+        (
+            "kind = \"restricted\"",
+            "kind = \"restricted\"\nsection = \"## Re\\nstricted\"",
+            "lanes.restricted.section",
+            1,
+        ),
+        (
+            "area_docs = [\"README.md\", \"DESIGN.md\"]",
+            "area_docs = [\"READ\\nME.md\"]",
+            "delegate.area_docs",
+            0,
+        ),
+    ] {
+        std::fs::write(r.main.join(".5w.toml"), cfg.replace(line, bad)).unwrap();
+        let want = format!(
+            "config line {}: {key} must not hold a control character",
+            at(line) + extra
+        );
+        for cmd in [&["ready"][..], &["ls"], &["doctor"], &["add", "x"]] {
+            let err = r.refuses(&r.main, cmd);
+            assert!(err.contains(&want), "{cmd:?}: {want:?} in {err:?}");
+        }
+    }
+    // Free text may hold tabs and run to several lines, committed as the queue reads it.
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        &cfg.replace(
+            "[delegate]\n",
+            "[delegate]\nfooter = \"steps:\\n  go {id}\\n\"\n",
+        )
+        .replace("conventions = []", "conventions = [\"tabs\\tand\\nlines\"]")
+        .replace(
+            "kind = \"agent\"\n",
+            "kind = \"agent\"\nnote = \"one\\ntwo\"\n",
+        )
+        .replace("1 = \"mechanical", "1 = \"\\tmechanical")
+        .replace("\"Tests were run", "\"Tests\\twere run"),
+    );
+    r.ok(&r.main, &["add", "x", "level:1"]);
+    let brief = r.ok(&r.main, &["delegate", "1"]);
+    for want in ["one\ntwo", "\tmechanical", "tabs\tand\nlines"] {
+        assert!(brief.contains(want), "{want:?} in {brief}");
+    }
+    assert!(brief.ends_with("steps:\n  go 1\n"), "{brief}");
+    let out = r.ok(&r.main, &["review", "--checklist"]);
+    assert!(out.contains("Tests\twere run"), "{out}");
+}
+
+#[test]
+fn a_committed_config_value_with_a_control_character_is_read_by_the_last_one_line_value() {
+    // The last: every config since the rename is broken too (a key this 5w does
+    // not know), so the last that reads still says TASKS.md.
+    for (n, (bad, key, extra)) in [
+        ("trunk = \"ma\\nin\"", "trunk", ""),
+        ("trunk = \"ma\\tin\"", "trunk", ""),
+        ("file = \"QUE\\nUE.md\"", "file", ""),
+        ("commit_prefix = \"cho\\tre\"", "commit_prefix", ""),
+        ("file = \"QUE\\nUE.md\"", "file", "shiny = 1\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Repo::new(&format!("config-control-char-committed-{n}"));
+        let good = std::fs::read_to_string(r.main.join(".5w.toml"))
+            .unwrap()
+            .replace("file = \"TASKS.md\"", "file = \"QUEUE.md\"")
+            + extra;
+        std::fs::write(r.main.join(".5w.toml"), &good).unwrap();
+        r.git(&r.main, &["mv", "TASKS.md", "QUEUE.md"]);
+        r.git(&r.main, &["commit", "-qam", "queue elsewhere"]);
+        r.ok(&r.main, &["add", "code"]);
+        r.ok(&r.main, &["wt", "new", "f/code"]);
+        // The broken config's note goes to stderr, apart from the path.
+        let o = r.cli(&r.main, &["wt", "path", "f/code"]);
+        let wt = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+        r.commit_in(&wt, "code.txt", "x\n");
+        r.ok(&r.main, &["submit", "1", "f/code"]);
+        let line = match key {
+            "trunk" => "trunk = \"main\"",
+            "file" => "file = \"QUEUE.md\"",
+            _ => "commit_prefix = \"chore(tasks)\"",
+        };
+        let at = good.lines().position(|l| l == line).unwrap() + 1;
+        std::fs::write(r.main.join(".5w.toml"), good.replace(line, bad)).unwrap();
+        r.git(
+            &r.main,
+            &["commit", "-qam", "break the config", "--no-verify"],
+        );
+        // Where the config is judged, the break is refused in one line.
+        let want = format!("config line {at}: {key} must not hold a control character");
+        for cmd in [
+            &["lint", "HEAD"][..],
+            &["ci", "--ref", "HEAD"],
+            &["ci", "--branch", "main"],
+        ] {
+            let err = r.refuses(&r.main, cmd);
+            assert!(err.contains(&want), "{bad} {cmd:?}: {want:?} in {err:?}");
+            assert!(!err.contains("ma\tin"), "{err:?}");
+        }
+        // A repair is told by that value, not the default: staged with the
+        // checkout's copy still broken, and with it fixed too.
+        if extra.is_empty() {
+            let broken = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+            std::fs::write(r.main.join(".5w.toml"), &good).unwrap();
+            r.git(&r.main, &["add", ".5w.toml"]);
+            r.ok(&r.main, &["lint", "--staged"]);
+            std::fs::write(r.main.join(".5w.toml"), broken).unwrap();
+            r.ok(&r.main, &["lint", "--staged"]);
+            r.git(&r.main, &["reset", "-q", "--hard"]);
+        }
+        // The queue and ship open by the trunk's last value that is one line.
+        for cmd in [&["ready"][..], &["show", "1"], &["add", "more"]] {
+            let out = r.ok(&r.main, cmd);
+            assert!(
+                out.contains(".5w.toml on main is broken"),
+                "{bad} {cmd:?}: {out}"
+            );
+        }
+        assert!(r.git(&r.main, &["show", "main:QUEUE.md"]).contains("more"));
+        r.ok(&r.main, &["accept", "1"]);
+        let err = r.refuses(&r.main, &["ship", "f/code", "--sync"]);
+        assert!(
+            err.contains("upgrade 5w, or ship the repair"),
+            "{bad}: {err}"
+        );
+    }
+}

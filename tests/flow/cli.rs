@@ -1,0 +1,344 @@
+//! The command line itself: flags, refusal shape, help and how 5w is invoked.
+
+use crate::common::*;
+
+#[test]
+fn a_flag_a_command_does_not_take_is_refused() {
+    let r = Repo::new("flags");
+    // A lane's close word is configuration: the flag `done` takes comes from it.
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml"))
+        .unwrap()
+        .replace(
+            "[lanes.owner]\nkind = \"decision\"",
+            "[lanes.owner]\nkind = \"decision\"\nclose = \"signed-off\"",
+        );
+    std::fs::write(r.main.join(".5w.toml"), cfg).unwrap();
+    r.git(&r.main, &["commit", "-qam", "owner closes signed-off"]);
+    r.ok(&r.main, &["add", "x", "--body", "--x text"]);
+    r.ok(&r.main, &["add", "y", "lane:owner"]);
+    r.ok(&r.main, &["add", "z"]);
+    let before = r.git(&r.main, &["rev-parse", "HEAD"]);
+    for (args, cmd) in [
+        (&["ready", "--bogus"][..], "ready"),
+        (&["ready", "@x", "--jsn"], "ready"),
+        (&["next", "--bogus"], "next"),
+        (&["ls", "--bogus"], "ls"),
+        (&["blocked", "--bogus"], "blocked"),
+        (&["all", "--bogus"], "all"),
+        (&["show", "1", "--ids"], "show"),
+        (&["review", "--bogus"], "review"),
+        (&["delegate", "1", "--bogus"], "delegate"),
+        (&["branch", "1", "--bogus"], "branch"),
+        (&["doctor", "--bogus"], "doctor"),
+        (&["levels", "--bogus"], "levels"),
+        (&["archive", "--bogus"], "archive"),
+        (&["open", "1", "--bogus"], "open"),
+        (&["split", "--bogus"], "split"),
+        (&["add", "w", "--bogus"], "add"),
+        (&["accept", "1", "--bogus"], "accept"),
+        (&["done", "3", "--self", "--bogus"], "done"),
+        (&["done", "2", "--signed-off", "--bogus"], "done"),
+    ] {
+        let out = r.fails(&r.main, args);
+        let flag = args.iter().rev().find(|a| a.starts_with("--")).unwrap();
+        assert_eq!(
+            out,
+            format!("5w: unknown flag {flag} for {cmd} (5w {cmd} --help)\n"),
+            "{args:?}"
+        );
+    }
+    assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), before);
+    // Every documented flag still works.
+    for args in [
+        &["ready", "--json", "--ids", "--limit", "1", "--full"][..],
+        &["next", "--json"],
+        &["ls", "--ids", "--limit", "1"],
+        &["list", "--full"],
+        &["blocked", "--json"],
+        &["all", "--ids", "--full"],
+        &["show", "1", "--json"],
+        &["review", "--checklist"],
+        &["review", "--json", "--full"],
+        &["review", "--ids"],
+        &["split", "--all"],
+    ] {
+        r.ok(&r.main, args);
+    }
+    assert!(r.tasks().contains("\n  --x text\n"), "{}", r.tasks());
+    r.ok(&r.main, &["done", "2", "--signed-off"]);
+    assert!(r.line(2).contains("via:signed-off"), "{}", r.line(2));
+    r.ok(&r.main, &["done", "3", "--self"]);
+    r.ok(&r.main, &["open", "3"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    r.commit_in(&wt, "f", "1\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["reject", "1", "--x reason", "--and-more"]);
+    assert!(
+        r.line(1).contains("rework:\"--x reason --and-more\""),
+        "{}",
+        r.line(1)
+    );
+    r.ok(&r.main, &["accept", "1", "--force", "--at", "a/x"]);
+    r.ok(&r.main, &["archive"]);
+    r.ok(&r.main, &["levels"]);
+    r.ok(&r.main, &["doctor"]);
+}
+
+#[test]
+fn a_flag_wt_report_init_lint_ship_ci_or_update_files_does_not_take_is_refused() {
+    let r = Repo::new("unknown-flag-tools");
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    r.ok(&r.main, &["report", "something odd"]);
+    let before = r.git(&r.main, &["rev-parse", "HEAD"]);
+    for (args, cmd) in [
+        (&["wt", "ls", "--bogus"][..], "wt ls"),
+        (&["wt", "setup", "--bogus"], "wt setup"),
+        (&["wt", "path", "a/x", "--bogus"], "wt path"),
+        (&["wt", "link", "--bogus"], "wt link"),
+        (&["wt", "install", "--bogus"], "wt install"),
+        (&["wt", "discard-copy", "--bogus"], "wt discard-copy"),
+        (&["wt", "new", "b/y", "--bogus"], "wt new"),
+        (&["wt", "add", "a/x", "--bogus"], "wt add"),
+        (&["wt", "rm", "a/x", "--bogus"], "wt rm"),
+        (&["wt", "prune", "--yes", "--bogus"], "wt prune"),
+        (&["report", "list", "--bogus"], "report list"),
+        (&["report", "show", "1", "--bogus"], "report show"),
+        (&["report", "rm", "1", "--bogus"], "report rm"),
+        (&["report", "send", "1", "--bogus"], "report send"),
+        (&["init", "--bogus"], "init"),
+        (&["lint", "--bogus"], "lint"),
+        (&["lint", "HEAD", "--bogus"], "lint"),
+        (&["ship", "a/x", "--bogus"], "ship"),
+        (&["ci", "--bogus"], "ci"),
+        (&["update-files", "--bogus"], "update-files"),
+    ] {
+        let out = r.refuses(&r.main, args);
+        assert_eq!(
+            out,
+            format!("5w: unknown flag --bogus for {cmd} (5w {cmd} --help)\n"),
+            "{args:?}"
+        );
+        // The help each refusal names exists.
+        let help = &[&args[..args.len() - 1], &["--help"]].concat();
+        assert!(r.ok(&r.main, help).contains("usage:"), "{help:?}");
+    }
+    assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), before);
+    assert!(r.wt("a/x").exists());
+    assert!(!r.ok(&r.main, &["report", "list"]).contains("(no reports)"));
+    // Every documented flag still works.
+    for args in [
+        &["wt", "ls"][..],
+        &["wt", "setup"],
+        &["wt", "new", "b/y", "--from", "a/x"],
+        &["report", "send", "1", "--print"],
+        &["init"],
+        &["lint", "--staged"],
+        &["lint", "HEAD"],
+    ] {
+        r.ok(&r.main, args);
+    }
+}
+
+#[test]
+fn a_refusal_that_once_appended_a_usage_block_is_one_line() {
+    let r = Repo::new("one-line-refusals");
+    r.ok(&r.main, &["add", "x"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    r.git(&wt, &["checkout", "-q", "--detach"]);
+    let before = r.git(&r.main, &["rev-parse", "HEAD"]);
+    for (cwd, args, want) in [
+        (
+            &r.main,
+            &["ship", "-x"][..],
+            "unknown flag -x for ship (5w ship --help)",
+        ),
+        (
+            &wt,
+            &["ship"],
+            "not on a branch: name the one to ship (5w ship --help)",
+        ),
+        (
+            &r.main,
+            &["ci", "-x"],
+            "unknown flag -x for ci (5w ci --help)",
+        ),
+        (
+            &r.main,
+            &["ci", "extra"],
+            "ci takes only flags, not \"extra\" (5w ci --help)",
+        ),
+        (
+            &r.main,
+            &["update-files", "extra"],
+            "update-files takes only --pin and --force, not \"extra\" (5w update-files --help)",
+        ),
+        (
+            &r.main,
+            &["add", "-x", "y"],
+            "text first, not a flag: -x (5w add --help)",
+        ),
+    ] {
+        assert_eq!(r.refuses(cwd, args), format!("5w: {want}\n"), "{args:?}");
+    }
+    assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), before);
+}
+
+#[test]
+fn lint_refuses_a_dash_flag_or_a_second_argument_in_one_line() {
+    let r = Repo::new("lint-args");
+    r.ok(&r.main, &["add", "x"]);
+    let flag = "5w: unknown flag -x for lint (5w lint --help)\n";
+    let usage = "5w: lint takes one of --staged | <rev> | <from>..<to> (5w lint --help)\n";
+    for (args, want) in [
+        (&["lint", "-x"][..], flag),
+        (&["lint", "HEAD", "-x"], flag),
+        (&["lint", "HEAD", "--staged"], usage),
+        (&["lint", "--staged", "HEAD"], usage),
+        (&["lint", "HEAD", "extra"], usage),
+        (&["lint", "HEAD~1..HEAD", "HEAD"], usage),
+    ] {
+        assert_eq!(r.fails(&r.main, args), want, "{args:?}");
+    }
+    for args in [
+        &["lint"][..],
+        &["lint", "--staged"],
+        &["lint", "HEAD"],
+        &["lint", "HEAD~1..HEAD"],
+        &["lint", "help"],
+        &["lint", "--help"],
+        &["lint", "-h"],
+    ] {
+        r.ok(&r.main, args);
+    }
+}
+
+#[test]
+fn lint_refuses_a_revision_that_is_not_a_commit_in_one_line() {
+    let r = Repo::new("lint-revs");
+    r.ok(&r.main, &["add", "x"]);
+    r.ok(&r.main, &["add", "y"]);
+    // `^HEAD` resolves to `^<sha>`, which lint once took for a commit on a branch.
+    for arg in [
+        "^HEAD",
+        "nope",
+        "^HEAD~1..HEAD",
+        "HEAD~1..^HEAD",
+        "HEAD..nope",
+        "^HEAD...",
+    ] {
+        let want =
+            format!("5w: lint: {arg} is not a commit or a <from>..<to> range (5w lint --help)\n");
+        assert_eq!(r.fails(&r.main, &["lint", arg]), want, "{arg}");
+    }
+    for arg in ["HEAD~1", "HEAD~1..", "..HEAD", "HEAD~1...HEAD"] {
+        r.ok(&r.main, &["lint", arg]);
+    }
+}
+
+#[test]
+fn no_color_is_global_but_never_eats_text() {
+    let r = Repo::new("nocolor");
+    // Before, after or among a command's arguments, on every tool.
+    r.ok(&r.main, &["--no-color", "add", "x", "--body", "--no-color"]);
+    r.ok(&r.main, &["add", "y", "--no-color", "@a"]);
+    assert!(r.tasks().contains("\n  --no-color\n"), "{}", r.tasks());
+    assert!(r.line(2).contains("@a"), "{}", r.line(2));
+    for args in [
+        &["ready", "--no-color"][..],
+        &["--no-color", "ready", "--json"],
+        &["show", "--no-color", "1"],
+        &["doctor", "--no-color"],
+        &["wt", "--no-color", "ls"],
+        &["report", "list", "--no-color"],
+    ] {
+        r.ok(&r.main, args);
+    }
+    r.ok(&r.main, &["wt", "new", "a/x", "--no-color"]);
+    let wt = r.wt("a/x");
+    r.commit_in(&wt, "f", "1\n");
+    r.ok(&wt, &["submit", "--no-color", "1"]);
+    // A reason is text once it begins.
+    r.ok(
+        &r.main,
+        &["reject", "--no-color", "1", "fails", "--no-color"],
+    );
+    assert!(
+        r.line(1).contains("rework:\"fails --no-color\""),
+        "{}",
+        r.line(1)
+    );
+}
+
+#[test]
+fn a_subcommand_help_prints_only_that_command() {
+    let r = Repo::new("subhelp");
+    let full = r.ok(&r.main, &["--help"]);
+    for (cmd, want) in [
+        ("add", "usage: 5w add <text> [fields]"),
+        ("submit", "usage: 5w submit <id> [branch]"),
+        ("accept", "usage: 5w accept <id>... [--at <rev>] [--force]"),
+        ("reject", "usage: 5w reject <id> <reason>"),
+        ("show", "usage: 5w show <id> [--json]"),
+        ("ready", "usage: 5w ready [filters] [out]"),
+        ("levels", "usage: 5w blocked | levels | all"),
+        ("reopen", "usage: 5w open <id>"),
+        (
+            "hook",
+            "usage: 5w hook install | uninstall [pre-commit | pre-receive]",
+        ),
+        ("doctor", "usage: 5w doctor"),
+    ] {
+        let o = r.cli(&r.main, &[cmd, "--help"]);
+        assert!(o.status.success(), "{cmd} --help failed");
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(out.starts_with(want), "{cmd} -h:\n{out}");
+        assert!(
+            out.lines().count() <= 3,
+            "{cmd} -h is the whole listing:\n{out}"
+        );
+        assert!(o.stderr.is_empty());
+    }
+    let ready = r.ok(&r.main, &["ready", "-h"]);
+    assert!(ready.contains("\nfilters ") && ready.contains("\nout "));
+    assert!(r.ok(&r.main, &["show", "-h"]).contains("\nids "));
+    // Commands with their own usage keep it; one USAGE does not list, the full listing.
+    assert!(
+        r.ok(&r.main, &["ship", "--help"])
+            .contains("usage: 5w ship")
+    );
+    assert!(r.ok(&r.main, &["wt", "--help"]).contains("wt"));
+    // The full listing names every wt subcommand the binary dispatches.
+    assert!(
+        full.contains("wt <new|add|ls|path|rm|prune|link|install|setup|discard-copy>"),
+        "{full}"
+    );
+    assert_eq!(r.ok(&r.main, &["branch", "--help"]), full);
+    // The full listing links the README on the web; a command's help does not.
+    assert!(
+        full.contains(&format!("docs     {}#readme", env!("CARGO_PKG_REPOSITORY"))),
+        "{full}"
+    );
+    assert!(!r.ok(&r.main, &["ready", "-h"]).contains("docs "));
+    assert!(!r.ok(&r.main, &["show", "-h"]).contains("http"));
+    // One example invocation under the usage line; a command's help does not repeat it.
+    assert!(
+        full.starts_with("usage: 5w <command> [args]\nexample  5w ready level:1\n"),
+        "{full}"
+    );
+    assert!(!r.ok(&r.main, &["ready", "-h"]).contains("example"));
+}
+
+#[test]
+fn symlinked_as_tasks_wt_ship() {
+    let r = Repo::new("argv0");
+    let bin = r.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(bin5w(), bin.join("wt")).unwrap();
+    let mut c = Command::new(bin.join("wt"));
+    c.args(["new", "x/y"]).current_dir(&r.main);
+    env(&mut c, &r.root);
+    assert!(c.output().unwrap().status.success());
+    assert!(r.git(&r.main, &["branch", "--list", "x/y"]).contains("x/y"));
+}

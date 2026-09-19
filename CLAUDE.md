@@ -22,9 +22,11 @@ user's view; [PROTOCOL.md](PROTOCOL.md) the queue's rules. This repository manag
 
 - **No dependencies.** The TOML subset, the argument parsing and the glob matching are hand-written on
   purpose; a crate is not the fix for a missing feature.
-- **Tests are end to end** (`tests/flow.rs`): scratch git repositories driven through the binary. A
-  fix starts as a test that fails without it — prove that by stashing the fix and running the test.
-  `FIVEW_TEST_BIN` runs the suite against a release artifact.
+- **Tests are end to end** (`tests/flow.rs`, one binary over one file per area in `tests/flow/`):
+  scratch git repositories driven through the binary. Put a new test in the file for the area it
+  exercises, beside the ones it belongs with — that is what keeps two branches in flight out of each
+  other's way. A fix starts as a test that fails without it — prove that by stashing the fix and
+  running the test. `FIVEW_TEST_BIN` runs the suite against a release artifact.
 - **Nothing project-specific in behaviour.** Lane names, games and forges are configuration or
   examples (`examples/ara.toml`); kinds carry behaviour.
 - **Output is read by agents:** compact off a terminal, refusals one line naming the fix, reasoning
