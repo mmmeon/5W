@@ -738,6 +738,34 @@ fn accept_takes_several_ids_in_one_commit_and_a_refusal_commits_nothing() {
 }
 
 impl Repo {
+    /// A command with `input` on stdin: (succeeded, stdout and stderr).
+    fn with_stdin(&self, args: &[&str], input: &str) -> (bool, String) {
+        use std::io::Write;
+        let mut c = Command::new(bin5w());
+        c.args(args)
+            .current_dir(&self.main)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        env(&mut c, &self.root);
+        let mut child = c.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let o = child.wait_with_output().unwrap();
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    }
+
     /// `5w batch` with `input` on stdin: (succeeded, stdout and stderr).
     fn batch(&self, input: &str) -> (bool, String) {
         use std::io::Write;
@@ -10840,4 +10868,92 @@ fn update_files_refuses_a_protocol_it_cannot_date() {
             .unwrap()
             .contains("requires = \"0.0.1\"")
     );
+}
+
+/// A body is a field like any other: rewritten whole, in one commit that lint
+/// and audit read as a re-field of an open row.
+#[test]
+fn set_body_rewrites_a_task_body_in_one_commit() {
+    let r = Repo::new("setbody");
+    r.ok(
+        &r.main,
+        &[
+            "add",
+            "count the raw call sites",
+            "--body",
+            "about 50, in ship and wt",
+        ],
+    );
+    assert!(
+        r.tasks().contains("\n  about 50, in ship and wt"),
+        "{}",
+        r.tasks()
+    );
+
+    let out = r.ok(&r.main, &["set", "1", "body", "191, across ten modules"]);
+    assert!(out.contains("body"), "{out}");
+    let t = r.tasks();
+    assert!(
+        t.contains("\n  191, across ten modules") && !t.contains("about 50"),
+        "{t}"
+    );
+    // One commit, naming the row it changed, touching only the queue.
+    let s = r.git(&r.main, &["log", "-1", "--format=%s"]);
+    assert!(s.starts_with("chore(tasks): set #1 body"), "{s}");
+    assert_eq!(
+        r.git(&r.main, &["show", "--name-only", "--format=", "HEAD"]),
+        "TASKS.md"
+    );
+
+    // `-` reads stdin, as `add --body -` does, and keeps every line.
+    let (ok, out) = r.with_stdin(&["set", "1", "body", "-"], "first line\nsecond line\n");
+    assert!(ok, "{out}");
+    assert!(
+        r.tasks().contains("\n  first line\n  second line\n"),
+        "{}",
+        r.tasks()
+    );
+
+    // An empty text clears it; setting it to what it already says commits nothing.
+    r.ok(&r.main, &["set", "1", "body", ""]);
+    assert!(!r.tasks().contains("first line"), "{}", r.tasks());
+    assert!(
+        r.ok(&r.main, &["set", "1", "body", ""])
+            .contains("nothing to commit"),
+        "{}",
+        r.tasks()
+    );
+
+    // A fence would hide every row below it from the parser.
+    assert!(
+        r.fails(&r.main, &["set", "1", "body", "```"])
+            .contains("fence")
+    );
+    // And a closed row refuses, as it does for every other field.
+    r.ok(&r.main, &["done", "1", "--self"]);
+    assert!(
+        r.fails(&r.main, &["set", "1", "body", "late"])
+            .contains("closed")
+    );
+    r.lint_history();
+}
+
+/// While a title is over `title_max` its tail is body text `split` owns, so a
+/// body rewrite waits for it rather than the two disagreeing about where the
+/// title ends.
+#[test]
+fn set_body_waits_for_split_while_a_title_is_over_long() {
+    let r = Repo::new("setbodysplit");
+    r.ok(&r.main, &["add", "short enough"]);
+    let long = "y".repeat(130);
+    let doc = format!("{}- [ ] #2 {long}\n", r.tasks());
+    std::fs::write(r.main.join("TASKS.md"), &doc).unwrap();
+    r.git(&r.main, &["commit", "-qam", "a long row, by hand"]);
+
+    let err = r.fails(&r.main, &["set", "2", "body", "a note"]);
+    assert!(err.contains("split") && err.contains("120"), "{err}");
+    // Once split owns the title, the body is the caller's to set.
+    r.ok(&r.main, &["split"]);
+    r.ok(&r.main, &["set", "2", "body", "a note"]);
+    assert!(r.tasks().contains("\n  a note\n"), "{}", r.tasks());
 }

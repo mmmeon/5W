@@ -24,7 +24,7 @@ read
 
 write (each commits itself to the trunk, and only itself)
   add <text> [fields] [--body <text>|-]   over-long text is split into title + body
-  set <id> <area|level|lane|needs|branch> <value|->
+  set <id> <area|level|lane|needs|branch|body> <value|->
   submit <id> [branch]    worker: hand it back
   accept <id>... [--at <rev>] [--force]   several ids: one commit each, stops at a refusal
   reject <id> <reason>
@@ -1321,7 +1321,7 @@ fn add(repo: &Repo, args: &[String]) -> Res<()> {
 }
 
 fn set(repo: &Repo, args: &[String]) -> Res<()> {
-    let usage = "usage: 5w set <id> <area|level|lane|needs|branch> <value|->";
+    let usage = "usage: 5w set <id> <area|level|lane|needs|branch|body> <value|->";
     let id = parse_id(args.first().ok_or(usage)?)?;
     let field = args.get(1).ok_or(usage)?.as_str();
     let value = args.get(2).ok_or(usage)?.as_str();
@@ -1330,6 +1330,10 @@ fn set(repo: &Repo, args: &[String]) -> Res<()> {
     // A closed task's fields are its record; its branch is what ship keys on.
     if t.state == State::Done {
         bail!("#{id} is closed; `{} open {id}` first", repo.cfg.cmd_tasks);
+    }
+    if field == "body" {
+        let long = queue::split_title(&t.text, repo.cfg.title_max).is_some();
+        return set_body(repo, id, long, value);
     }
     let ids: HashSet<u64> = q.tasks.iter().chain(&q.archived).map(|t| t.id).collect();
     let (kind, v) = match field {
@@ -1714,6 +1718,53 @@ pub fn accept_one(
         sha.map(|s| format!(" at {}", short(&s)))
             .unwrap_or_default()
     );
+    Ok(())
+}
+
+/// `5w set <id> body <text|->`: the body, rewritten whole. `-` reads stdin, as
+/// `add --body` does, so a brief written into a file lands without quoting; an
+/// empty text leaves the row with none.
+fn set_body(repo: &Repo, id: u64, long_title: bool, value: &str) -> Res<()> {
+    let tasks = repo.cfg.cmd_tasks.clone();
+    // `split` owns where a title ends: while one is still over-long its
+    // remainder belongs at the top of the body, and rewriting the body first
+    // would have split prepend that remainder to the text which replaced it.
+    if long_title {
+        bail!(
+            "#{id}'s title is over {} characters, so part of it belongs in the body — `{tasks} split` moves it there first, then set it",
+            repo.cfg.title_max
+        );
+    }
+    let text = match value {
+        "-" => {
+            let mut s = String::new();
+            std::io::stdin()
+                .read_to_string(&mut s)
+                .map_err(|e| e.to_string())?;
+            s
+        }
+        v => v.to_string(),
+    };
+    // Lines inside a fence are never rows: one opened here would hide every row
+    // below it from the parser, and from lint.
+    if text.lines().any(|l| l.trim_start().starts_with("```")) {
+        bail!("a body line cannot open a ``` fence: rows below it would stop being rows");
+    }
+    let body = queue::body_lines(&text, usize::MAX);
+    let n = body.len();
+    let msg = format!(
+        "{}: set #{id} body ({n} line{})",
+        repo.cfg.commit_prefix,
+        if n == 1 { "" } else { "s" }
+    );
+    store::transact(
+        repo,
+        |_| msg.clone(),
+        &[id],
+        |c| open_only(c, id, &tasks),
+        |f, _| f.queue.set_body(id, &body),
+    )?;
+    println!("  #{id} body: {n} line{}", if n == 1 { "" } else { "s" });
     Ok(())
 }
 
