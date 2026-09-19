@@ -964,13 +964,10 @@ fn brief(q: &Q, t: &Task, exists: bool, has_wt: bool) -> String {
 /// tokens)`, largest first. For `audit`; one git call for all the branches.
 pub fn brief_costs(repo: &Repo) -> Res<Vec<(u64, usize, usize)>> {
     let q = Q::load(repo)?;
-    let branches: HashSet<String> = git::git(
-        &repo.primary,
-        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
-    )?
-    .lines()
-    .map(String::from)
-    .collect();
+    let branches: HashSet<String> = git::branches(&repo.primary)?
+        .lines()
+        .map(String::from)
+        .collect();
     let trees: HashSet<String> = git::worktrees(&repo.primary)?
         .into_iter()
         .filter_map(|w| w.branch)
@@ -1168,7 +1165,7 @@ fn validate_field(repo: &Repo, w: &str, ids: &HashSet<u64>) -> Res<Kind> {
     match k {
         Kind::Area | Kind::Level => {}
         Kind::Branch => {
-            if !git::ok(&repo.primary, &["check-ref-format", "--branch", &w[7..]]) {
+            if !git::is_branch_name(&repo.primary, &w[7..]) {
                 bail!("not a valid branch name: {:?}", &w[7..]);
             }
         }
@@ -1417,14 +1414,7 @@ pub fn submit_at(repo: &Repo, t: &Task, branch: &str, tip: &str) -> Res<()> {
         bail!("{fix}");
     }
     let branch = branch.to_string();
-    let ahead = git::git(
-        &repo.primary,
-        &[
-            "rev-list",
-            "--count",
-            &format!("refs/heads/{}..{tip}", repo.trunk),
-        ],
-    )?;
+    let ahead = git::count(&repo.primary, &format!("refs/heads/{}..{tip}", repo.trunk))?;
     if ahead == "0" {
         eprintln!("warning: {branch} has nothing {} lacks", repo.trunk);
     }
@@ -1485,10 +1475,7 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
             match git::recorded(&repo.primary, sub) {
                 git::Recorded::Commit(c) if c == *tip => moved = Some("0".to_string()),
                 git::Recorded::Commit(c) => {
-                    let n = git::opt(
-                        &repo.primary,
-                        &["rev-list", "--count", &format!("{c}..{tip}")],
-                    );
+                    let n = git::count_opt(&repo.primary, &format!("{c}..{tip}"));
                     notes.push(format!(
                         "moved since submit (+{} commits)",
                         n.as_deref().unwrap_or("?")
@@ -1509,11 +1496,8 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
         let (mut stat, mut behind) = (None, None);
         if let (Some(b), Some(_)) = (b, &tip) {
             let range = format!("{}...{b}", repo.trunk);
-            stat = git::opt(&repo.primary, &["diff", "--shortstat", &range]);
-            behind = git::opt(
-                &repo.primary,
-                &["rev-list", "--count", &format!("{b}..{}", repo.trunk)],
-            );
+            stat = git::shortstat(&repo.primary, &range);
+            behind = git::count_opt(&repo.primary, &format!("{b}..{}", repo.trunk));
         }
         if o.json {
             let num = |v: &Option<String>| v.clone().unwrap_or("null".into());
@@ -1656,11 +1640,8 @@ pub fn accept_one(
                     let n = match git::recorded(&repo.primary, sub) {
                         git::Recorded::Commit(c) if c == tip => None,
                         git::Recorded::Commit(c) => Some(
-                            git::opt(
-                                &repo.primary,
-                                &["rev-list", "--count", &format!("{c}..{tip}")],
-                            )
-                            .unwrap_or("?".into()),
+                            git::count_opt(&repo.primary, &format!("{c}..{tip}"))
+                                .unwrap_or("?".into()),
                         ),
                         git::Recorded::Missing => Some("?".into()),
                         git::Recorded::Ambiguous => bail!(
@@ -1915,7 +1896,7 @@ fn archive(repo: &Repo) -> Res<()> {
         return Ok(());
     }
     let staged = match repo.trunk_checkout()? {
-        Some(w) => git::opt(&w, &["show", &format!(":{}", repo.cfg.file)]),
+        Some(w) => git::staged(&w, &repo.cfg.file),
         None => None,
     };
     let open: HashSet<u64> = q

@@ -757,6 +757,39 @@ pub fn toplevel(dir: &Path) -> Option<String> {
     opt(dir, &["rev-parse", "--show-toplevel"])
 }
 
+/// Every local branch, by short name, one per line.
+pub fn branches(dir: &Path) -> Res<String> {
+    git(
+        dir,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )
+}
+
+/// Whether git would take `name` as a branch name.
+pub fn is_branch_name(dir: &Path, name: &str) -> bool {
+    ok(dir, &["check-ref-format", "--branch", name])
+}
+
+/// Commits in `range`, counted.
+pub fn count(dir: &Path, range: &str) -> Res<String> {
+    git(dir, &["rev-list", "--count", range])
+}
+
+/// Commits in `range`, counted; `None` when either end is unknown.
+pub fn count_opt(dir: &Path, range: &str) -> Option<String> {
+    opt(dir, &["rev-list", "--count", range])
+}
+
+/// `git diff --shortstat` over `range`, as one line.
+pub fn shortstat(dir: &Path, range: &str) -> Option<String> {
+    opt(dir, &["diff", "--shortstat", range])
+}
+
+/// The blob staged at `path` in `dir`'s index.
+pub fn staged(dir: &Path, path: &str) -> Option<String> {
+    opt(dir, &["show", &format!(":{path}")])
+}
+
 /// The committer time of `sha`, seconds since the epoch.
 pub fn commit_time(dir: &Path, sha: &str) -> Res<String> {
     git(dir, &["log", "-1", "--format=%ct", sha])
