@@ -1192,10 +1192,28 @@ pub fn review_refs(dir: &Path) -> Res<String> {
 }
 
 /// One review ref's commits, oldest first, in the shape `review_refs` returns
-/// without the name: `sha NUL unix-time NUL message \x01`. `not` keeps the walk
-/// off the trunk's history: the ref's first event is parented on the commit it
-/// submitted, so a first-parent walk would otherwise run down the branch.
-pub fn review_log(dir: &Path, name: &str, not: &str) -> Res<String> {
+/// without the name: `sha NUL unix-time NUL message \x01`. Each of `not` is
+/// excluded: the trunk, because a chain's first event is parented on the commit
+/// it submitted and a first-parent walk would otherwise run down the branch, and
+/// the task's log ref, because the rounds it holds are over.
+pub fn review_log(dir: &Path, name: &str, not: &[&str]) -> Res<String> {
+    let mut args = vec![
+        "log",
+        "--reverse",
+        "--first-parent",
+        "--format=%H%x00%ct%x00%B%x01",
+        name,
+    ];
+    for n in not {
+        args.push("--not");
+        args.push(n);
+    }
+    git(dir, &args)
+}
+
+/// Every review event in the repository, oldest first, in `review_log`'s shape:
+/// one walk of both namespaces rather than one git call per task.
+pub fn review_events(dir: &Path, trunk: &str) -> Res<String> {
     git(
         dir,
         &[
@@ -1203,11 +1221,17 @@ pub fn review_log(dir: &Path, name: &str, not: &str) -> Res<String> {
             "--reverse",
             "--first-parent",
             "--format=%H%x00%ct%x00%B%x01",
-            name,
+            "--glob=refs/5w/review/",
+            "--glob=refs/5w/log/",
             "--not",
-            not,
+            trunk,
         ],
     )
+}
+
+/// Drop `name`, but only while it still points at `old`.
+pub fn delete_ref(dir: &Path, name: &str, old: &str) -> Res<()> {
+    git(dir, &["update-ref", "-d", name, old]).map(|_| ())
 }
 
 /// A commit's author: name, email and date, a line each.

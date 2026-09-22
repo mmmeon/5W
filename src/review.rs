@@ -8,13 +8,22 @@
 //! an archived row reads exactly as it did when `[~]` was committed.
 //!
 //! The ref is the whole record, so it has to travel: a review whose ref never
-//! reaches the remote is visible only on the machine that wrote it. Every write
-//! here names that in its refusal, and `doctor` reports refs with no row and
-//! rows whose branch is out.
+//! reaches the remote is visible only on the machine that wrote it. 5W never
+//! pushes, so `submit` and `reject` name the push, and `doctor` names a remote
+//! whose refspecs leave the namespace behind.
 //!
 //! A submit's commit carries the submitted tip's tree and takes the tip as a
-//! parent, so pushing the ref pushes the work it is about, and
-//! `git diff <trunk> refs/5w/review/<id>` is the change under review.
+//! parent — the second, where it chains onto an earlier event, and the only one
+//! where it opens the chain — so pushing the ref pushes the work it is about,
+//! and `git diff <trunk> refs/5w/review/<id>` is the change under review.
+//!
+//! **A review ends.** Whatever settles the row — accept, ship's close, a close
+//! without review, or a reopen taking a closed row back — moves the chain to
+//! `refs/5w/log/<id>` and drops the live ref, because from there the row is the
+//! record. Without that the last submit would be overlaid back over a reopened
+//! row, and `refs/5w/review/` would grow with every task the repository ever
+//! had. The log keeps the history `audit` measures, one chain per task: a new
+//! review opens on the log's tip, so the rounds are one line of events.
 
 use crate::git;
 use crate::queue::{State, Task};
@@ -75,6 +84,12 @@ pub struct Event {
 
 pub fn ref_name(id: u64) -> String {
     format!("refs/5w/review/{id}")
+}
+
+/// Where a task's finished reviews live: the same chain, under a name no read of
+/// the live queue scans.
+pub fn log_ref_name(id: u64) -> String {
+    format!("refs/5w/log/{id}")
 }
 
 /// The message an event commits. Read back by `parse`, so the two stay one
@@ -170,7 +185,12 @@ pub fn log(repo: &Repo, id: u64) -> Vec<Event> {
         return Vec::new();
     }
     let trunk = format!("refs/heads/{}", repo.trunk);
-    let Ok(text) = git::review_log(&repo.primary, &name, &trunk) else {
+    let done = log_ref_name(id);
+    let mut not: Vec<&str> = vec![&trunk];
+    if git::rev(&repo.primary, &done).is_some() {
+        not.push(&done);
+    }
+    let Ok(text) = git::review_log(&repo.primary, &name, &not) else {
         return Vec::new();
     };
     // Events chain first parent to first parent, so they are the tail of the
@@ -242,8 +262,11 @@ pub fn record(repo: &Repo, e: &Event, prev: Option<&Event>) -> Res<String> {
     let name = ref_name(e.id);
     let old = prev.map(|p| p.commit.clone()).unwrap_or_default();
     let mut parents: Vec<String> = Vec::new();
-    if let Some(p) = prev {
-        parents.push(p.commit.clone());
+    match prev {
+        Some(p) => parents.push(p.commit.clone()),
+        // A new review opens on what the task's finished ones left, so its log
+        // is one chain and every close of it is a fast-forward.
+        None => parents.extend(git::rev(p, &log_ref_name(e.id))),
     }
     // A submit takes the commit it submits as a parent, so the ref carries the
     // work: one push of the ref and the reviewer has both.
@@ -274,6 +297,49 @@ pub fn record(repo: &Repo, e: &Event, prev: Option<&Event>) -> Res<String> {
         )
     })?;
     Ok(sha)
+}
+
+/// End the review of `id`: its chain becomes the task's log and the live ref is
+/// dropped, so nothing overlays a row the queue has settled. Inside a batch the
+/// move waits for the commit, since a refusal on a later line takes the close
+/// back and the review is still in flight.
+pub fn close(repo: &Repo, id: u64) -> Res<()> {
+    if crate::store::batching() {
+        PENDING.with(|p| p.borrow_mut().push(id));
+        return Ok(());
+    }
+    end(repo, id)
+}
+
+fn end(repo: &Repo, id: u64) -> Res<()> {
+    let p = &repo.primary;
+    let (name, done) = (ref_name(id), log_ref_name(id));
+    let Some(live) = git::rev(p, &name) else {
+        return Ok(());
+    };
+    let old = git::rev(p, &done).unwrap_or_default();
+    git::update_ref(p, &done, &live, &old, &format!("5w: #{id}'s review ended"))?;
+    git::delete_ref(p, &name, &live)
+}
+
+thread_local! {
+    /// Closes a batch has made and not yet committed.
+    static PENDING: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// End every review a committed batch closed. A move that fails leaves a live
+/// ref over a closed row, which `doctor` reports and a second close ends.
+pub fn flush(repo: &Repo) {
+    for id in PENDING.with(|p| std::mem::take(&mut *p.borrow_mut())) {
+        if let Err(e) = end(repo, id) {
+            eprintln!("warning: #{id} is closed, but its review ref did not end ({e})");
+        }
+    }
+}
+
+/// Forget them: the batch committed nothing, so nothing closed.
+pub fn discard() {
+    PENDING.with(|p| p.borrow_mut().clear());
 }
 
 fn reason(e: &Event) -> String {
@@ -313,6 +379,46 @@ pub fn unfetched_remotes(repo: &Repo) -> Vec<String> {
         })
         .map(str::to_string)
         .collect()
+}
+
+/// Every task's review events, finished rounds included, by id and oldest
+/// first: one walk of both namespaces, for `audit`.
+pub fn all_logs(repo: &Repo) -> HashMap<u64, Vec<Event>> {
+    let trunk = format!("refs/heads/{}", repo.trunk);
+    let mut out: HashMap<u64, Vec<Event>> = HashMap::new();
+    let Ok(text) = git::review_events(&repo.primary, &trunk) else {
+        return out;
+    };
+    for rec in text.split('\x01') {
+        let rec = rec.trim_start_matches('\n');
+        let mut f = rec.splitn(3, '\0');
+        let (Some(sha), Some(time), Some(body)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let Ok(time) = time.parse::<i64>() else {
+            continue;
+        };
+        // Commits that are not events are the submitted work the chains hang
+        // from: they say nothing about any task.
+        if let Some(e) = parse(sha, time, body) {
+            out.entry(e.id).or_default().push(e);
+        }
+    }
+    for log in out.values_mut() {
+        log.sort_by_key(|e| e.time);
+    }
+    out
+}
+
+/// A closed row whose review never ended: `doctor`'s line, and what a failed
+/// move leaves behind.
+pub fn live_but_closed(repo: &Repo, closed: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = latest(repo)
+        .into_keys()
+        .filter(|id| closed.contains(id))
+        .collect();
+    out.sort_unstable();
+    out
 }
 
 /// Review refs that name no row in the queue or the archive: `doctor`'s line.

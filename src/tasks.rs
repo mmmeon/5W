@@ -463,6 +463,18 @@ fn warn_not_delegable(repo: &Repo, t: &Task, what: &str) {
     }
 }
 
+/// End `id`'s review once the row that settles it is committed. A move that
+/// fails is said and not fatal: the row is what counts, and `doctor` reports the
+/// ref left over.
+fn end_review(repo: &Repo, id: u64) {
+    if let Err(e) = review::close(repo, id) {
+        eprintln!(
+            "warning: #{id}'s review ref did not end ({e}); `{} doctor`",
+            repo.cfg.cmd_tasks
+        );
+    }
+}
+
 /// The task as the committed queue has it, under the lock.
 fn committed(t: Option<&Task>, id: u64) -> Res<&Task> {
     t.ok_or_else(|| format!("#{id} is not on the trunk's queue"))
@@ -1141,6 +1153,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
             cfg.archive
         ));
     }
+
     let mut notes = Vec::new();
     // A row under review reads `[ ]` in the file: say how many are out, or the
     // queue looks idle while branches wait. `review` names them; a count here
@@ -1148,6 +1161,20 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     let out = tasks.iter().filter(|t| t.state == State::Review).count();
     if out > 0 {
         notes.push(format!("{out} out for review — `{} review`", cfg.cmd_tasks));
+    }
+    // A review the queue has settled: whatever closed the row could not end it.
+    // Harmless — nothing overlays a closed row — and ended by a reopen.
+    let closed: Vec<u64> = tasks
+        .iter()
+        .chain(&archived)
+        .filter(|t| t.state == State::Done)
+        .map(|t| t.id)
+        .collect();
+    for id in review::live_but_closed(repo, &closed) {
+        notes.push(format!(
+            "#{id} is closed, but {} never ended — a reopen ends it",
+            review::ref_name(id)
+        ));
     }
     for remote in review::unfetched_remotes(repo) {
         notes.push(format!(
@@ -1779,6 +1806,8 @@ pub fn accept_one(
             )
         },
     )?;
+    // The row is the record from here: the review it closes is over.
+    end_review(repo, id);
     println!(
         "  #{id} accepted{}",
         sha.map(|s| format!(" at {}", short(&s)))
@@ -1953,6 +1982,7 @@ fn done(repo: &Repo, args: &[String]) -> Res<()> {
             )
         },
     )?;
+    end_review(repo, id);
     println!("  #{id} closed via:{close}");
     Ok(())
 }
@@ -1986,6 +2016,9 @@ fn reopen(repo: &Repo, id: &str) -> Res<()> {
             )
         },
     )?;
+    // A row taken back is open, and stays open: without this the review it was
+    // closed on would be overlaid straight back over it.
+    end_review(repo, id);
     println!("  #{id} reopened");
     Ok(())
 }

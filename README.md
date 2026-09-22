@@ -166,20 +166,31 @@ of it transient.
 So it is not in the file. `5w submit` and `5w reject` write `refs/5w/review/<id>`:
 
 ```
-refs/5w/review/14 ── reject ── submit ── (the trunk)
-                        │         └── the commit submitted, as a second parent
-                        └── Rework: the parser drops the | case
+refs/5w/review/14 ── submit ── reject ── submit ──┬── refs/5w/log/14, the rounds before it
+                        │         │               └── the commit submitted
+                        │         └── Rework: the parser drops the | case
+                        └── the commit submitted, when the chain opens on one
 ```
 
 Each event is a commit whose message is a subject and then a line per field (`Review:`, `Task:`,
 `Branch:`, `At:`, and last `Rework:`, read to the end), chained onto the event before it. A submit
-takes the submitted tip as a second parent and that tip's tree as its own, so one push of the ref
-carries the work under review with it, and `git diff main refs/5w/review/14` is the change.
+takes the submitted tip as a parent — the second where it chains onto an earlier event, the only
+one where it opens the chain — and that tip's tree as its own, so one push of the ref carries the
+work under review with it, and `git diff main refs/5w/review/14` is the change.
+
+**A review ends.** An accept, a close without review, or a reopen taking a closed row back moves
+the chain to `refs/5w/log/14` and drops the live ref: from there the row is the record. Without
+that the last submit would be overlaid straight back over a reopened row, and `refs/5w/review/`
+would grow with every task the repository ever had — only the live namespace is read as state, and
+it holds what is in flight. The log is history: a new review opens on its tip, so a task's rounds
+are one chain, and it is what `audit` measures review by. In a batch the move waits for the commit,
+since a refusal on a later line takes the close back and the review is still in flight.
 
 Every read of the queue puts the refs over the file: `review`, `ready`, `next`, `delegate`, `show`
 and `ship` see the same `[~]`, `branch:`, `submitted:` and `rework:` they always did, and `doctor`
 notes the rows that are out so a queue reading `[ ]` never looks idle while a branch waits. The
-file stays the authority on closure: a `[x]` row is closed whatever its ref holds. **The accept is
+file stays the authority on closure: a `[x]` row is closed whatever a ref left live beside it
+holds, and `doctor` says when one was. **The accept is
 still a commit** — a row's death belongs on the trunk, where the gate, the archive and everyone
 else already read it — and it is where `branch:`, `submitted:`, `via:review` and `reviewed:` land,
 so an archived row reads exactly as it did when the submit had committed. `ship` closes the row it
@@ -192,8 +203,11 @@ submit and reject print the push, and a task's branch should go with it:
 git push origin refs/5w/review/14 faces/header
 ```
 
-`5w doctor` reports a ref naming no row. A queue edited by hand, without the tool, keeps the old
-path: `[~]` in the file still means submitted, and `PROTOCOL.md` carries both.
+5W never pushes, here as anywhere: `submit` and `reject` print the push rather than refusing for
+want of one, and `doctor` names a remote whose refspecs leave `refs/5w/*` behind — in that clone
+every submitted task reads open. It also reports a ref naming no row. A queue edited by hand,
+without the tool, keeps the old path: `[~]` in the file still means submitted, and `PROTOCOL.md`
+carries both.
 
 ## What the gate guarantees
 

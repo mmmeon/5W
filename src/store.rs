@@ -1323,15 +1323,20 @@ pub fn batch(repo: &Repo, edits: impl FnOnce() -> Res<()>) -> Res<()> {
     });
     let result = edits();
     let Some(b) = BATCH.with(|b| b.borrow_mut().take()) else {
+        crate::review::discard();
         bail!("batch ended early")
     };
-    result?;
+    if let Err(e) = result {
+        crate::review::discard();
+        return Err(e);
+    }
     let message = match b.messages.as_slice() {
         [] if (0..2).all(|i| {
             (b.cur[i].working == b.orig[i].working) && (b.cur[i].staged == b.orig[i].staged)
         }) =>
         {
             println!("  nothing to commit: every edit leaves its row as it is");
+            crate::review::flush(repo);
             return Ok(());
         }
         [] => String::new(),
@@ -1367,7 +1372,13 @@ pub fn batch(repo: &Repo, edits: impl FnOnce() -> Res<()>) -> Res<()> {
             )
         }),
     };
-    write(repo, &b.old, b.checkout.as_deref(), q, a, &plan)
+    let written = write(repo, &b.old, b.checkout.as_deref(), q, a, &plan);
+    match &written {
+        // The rows are committed: the reviews they settle are over.
+        Ok(()) => crate::review::flush(repo),
+        Err(_) => crate::review::discard(),
+    }
+    written
 }
 
 /// Apply `op` to the queue (and its archive) and commit the result to the trunk

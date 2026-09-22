@@ -443,16 +443,6 @@ fn outside_why(repo: &Repo, subject: &str, files: &[String]) -> Vec<String> {
     why
 }
 
-/// Every task's review log, by id: what the trunk's queue commits no longer
-/// hold (`review`).
-fn review_logs(repo: &Repo) -> HashMap<u64, Vec<crate::review::Event>> {
-    crate::review::latest(repo)
-        .into_keys()
-        .map(|id| (id, crate::review::log(repo, id)))
-        .filter(|(_, log)| !log.is_empty())
-        .collect()
-}
-
 /// When `id` was last submitted before `before`: what a close at `before`
 /// answered.
 fn submitted_by(
@@ -488,7 +478,7 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
     // Submits and rejections are not queue commits: they are events on
     // `refs/5w/review/<id>`, with their own times (`review`). Latency is
     // measured from the last submit before the close that answered it.
-    let reviews = review_logs(repo);
+    let reviews = crate::review::all_logs(repo);
     let mut submitted_at: HashMap<u64, i64> = HashMap::new();
     let mut blocked_since: HashMap<u64, i64> = HashMap::new();
     let mut with_needs: HashSet<u64> = HashSet::new();

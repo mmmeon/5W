@@ -160,6 +160,62 @@ fn a_rejected_and_resubmitted_task_costs_the_trunk_two_commits() {
     r.lint_history();
 }
 
+/// A review ends where the queue settles the row: accept, ship's close, a close
+/// without review, or a reopen taking a closed row back. Without that the last
+/// submit is overlaid straight back over the reopened row.
+#[test]
+fn closing_a_row_ends_its_review_and_reopening_leaves_it_open() {
+    let r = Repo::new("reviewend");
+    let round = |r: &Repo, id: &str, branch: &str, file: &str| {
+        r.ok(&r.main, &["wt", "new", branch]);
+        r.commit_in(&r.wt(branch), file, "x\n");
+        r.ok(&r.wt(branch), &["submit", id]);
+    };
+    for (n, t) in [(1, "one"), (2, "two"), (3, "three")] {
+        r.ok(&r.main, &["add", t]);
+        round(&r, &n.to_string(), &format!("a/{n}"), &format!("f{n}"));
+    }
+
+    // Accepted, then taken back: open, ready, and delegable again.
+    r.ok(&r.main, &["accept", "1"]);
+    r.ok(&r.main, &["reopen", "1"]);
+    assert!(r.line(1).starts_with("- [ ] #1"), "{}", r.line(1));
+    assert!(r.ok(&r.main, &["show", "1"]).contains("[open]"));
+    assert!(r.ok(&r.main, &["ready"]).contains("#1"));
+    assert_eq!(r.ok(&r.main, &["review", "--ids"]), "2\n3\n");
+    r.ok(&r.main, &["delegate", "1"]);
+    // And it can be submitted again at the same tip, chaining onto what the
+    // finished round left.
+    r.ok(&r.main, &["submit", "1", "a/1"]);
+    assert!(r.ok(&r.main, &["review", "--ids"]).contains('1'));
+
+    // Closed without review, and shipped: neither leaves a live ref either.
+    r.ok(&r.main, &["done", "2", "--self"]);
+    r.ok(&r.main, &["ship", "a/3"]);
+    for id in [2, 3] {
+        r.ok(&r.main, &["reopen", &id.to_string()]);
+        assert!(
+            r.ok(&r.main, &["show", &id.to_string()]).contains("[open]"),
+            "#{id} came back in review"
+        );
+    }
+    let live = r.git(
+        &r.main,
+        &["for-each-ref", "--format=%(refname)", "refs/5w/review/"],
+    );
+    assert_eq!(live, "refs/5w/review/1", "{live}");
+
+    // The history is not lost with the live ref: audit still measures the round.
+    let out = r.ok(&r.main, &["audit"]);
+    assert!(out.contains("review 2 accepted"), "{out}");
+    let logs = r.git(
+        &r.main,
+        &["for-each-ref", "--format=%(refname)", "refs/5w/log/"],
+    );
+    assert_eq!(logs.lines().count(), 3, "{logs}");
+    r.ok(&r.main, &["doctor"]);
+}
+
 /// A review ref is the whole record, so a clone that does not fetch the
 /// namespace reads submitted work as open — and a ref left behind by a row that
 /// never existed is a review nobody can answer.
@@ -560,6 +616,9 @@ fn a_refusal_anywhere_in_a_batch_commits_nothing() {
     );
     assert!(out.contains("nothing committed"), "{out}");
     untouched(&out);
+    // The accept of #1 is taken back with the commit: its review is still in
+    // flight, not ended by a line the batch never committed.
+    assert_eq!(r.ok(&r.main, &["review", "--ids"]), "1\n", "{out}");
     // An edit of a row an earlier line already closed is checked against that line.
     let (ok, out) = r.batch("accept 1\naccept 1\n");
     assert!(

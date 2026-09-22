@@ -60,12 +60,18 @@ submit, a rejection and a re-submit move no branch and cost no queue commit.
   `Task: <id>`, `Branch: <name>`, `At: <sha>` (a submit's tip), and last `Rework: <why>`, read to
   the end of the message. A commit under the namespace that carries no `Review:` line says nothing
   and is ignored.
-- A submit takes the commit it submits as a second parent and that commit's tree as its own, so one
-  push of the ref carries the work under review with it.
+- A submit takes the commit it submits as a parent — the second where it chains onto an earlier
+  event, the only one where it opens the chain — and that commit's tree as its own, so one push of
+  the ref carries the work under review with it.
+- **A review ends.** Whatever settles the row — an accept, a close without review, or a reopen
+  taking a closed row back — moves the chain to `refs/5w/log/<id>` and deletes `refs/5w/review/<id>`,
+  in that order, because from there the row is the record. A new review opens on the log's tip, so a
+  task's rounds are one chain. Only `refs/5w/review/` is read as state; the log is history, and what
+  `5w audit` measures review by.
 - **The ref has to travel.** A review only one clone holds is a review no one else can read: push
   `refs/5w/review/<id>` with the branch.
-- The file, not the ref, says whether a task is closed: a `[x]` row is closed whatever its ref
-  holds, and the accept never writes one. Anything else takes its state, `branch:`, `submitted:`
+- The file, not the ref, says whether a task is closed: a `[x]` row is closed whatever a ref left
+  live beside it holds, and the accept never writes an event. Anything else takes its state, `branch:`, `submitted:`
   and `rework:` from the ref's last event, and from the row itself when there is no ref.
 - A ref naming no row in `TASKS.md` or `DONE.md` is a review nobody can answer; `5w doctor` says so.
 
