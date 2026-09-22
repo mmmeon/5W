@@ -707,12 +707,24 @@ pub fn commit_tree(
     message: &str,
     env: &[(&str, &str)],
 ) -> Res<String> {
-    let mut args = vec![
-        "commit-tree".to_string(),
-        tree.to_string(),
-        "-p".into(),
-        parent.to_string(),
-    ];
+    commit_tree_parents(dir, tree, &[parent], message, env)
+}
+
+/// `commit_tree` for a commit with any number of parents: none for a root, and
+/// more than one where a review ref chains onto the event before it and takes
+/// the commit under review with it.
+pub fn commit_tree_parents(
+    dir: &Path,
+    tree: &str,
+    parents: &[&str],
+    message: &str,
+    env: &[(&str, &str)],
+) -> Res<String> {
+    let mut args = vec!["commit-tree".to_string(), tree.to_string()];
+    for p in parents {
+        args.push("-p".into());
+        args.push((*p).to_string());
+    }
     if opt(dir, &["config", "--bool", "commit.gpgsign"]).as_deref() == Some("true") {
         match opt(dir, &["config", "user.signingkey"]).filter(|k| !k.is_empty()) {
             Some(k) => args.push(format!("-S{k}")),
@@ -1155,9 +1167,47 @@ pub fn tree_of(dir: &Path, rev: &str) -> Res<String> {
 }
 
 /// Move `name` to `new`, but only while it still points at `old`; `reason` goes
-/// in the reflog.
+/// in the reflog. An empty `old` asks for a ref that does not exist yet.
 pub fn update_ref(dir: &Path, name: &str, new: &str, old: &str, reason: &str) -> Res<()> {
     git(dir, &["update-ref", "-m", reason, name, new, old]).map(|_| ())
+}
+
+/// The empty tree's id, asked of git rather than written down: the hash depends
+/// on the repository's object format.
+pub fn empty_tree(dir: &Path) -> Res<String> {
+    git(dir, &["hash-object", "-t", "tree", "-w", "--stdin"])
+}
+
+/// Every review ref with its commit, committer time and message, one record per
+/// ref: `refname NUL sha NUL unix-time NUL message \x01`.
+pub fn review_refs(dir: &Path) -> Res<String> {
+    git(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(committerdate:unix)%00%(contents)%01",
+            "refs/5w/review/",
+        ],
+    )
+}
+
+/// One review ref's commits, oldest first, in the shape `review_refs` returns
+/// without the name: `sha NUL unix-time NUL message \x01`. `not` keeps the walk
+/// off the trunk's history: the ref's first event is parented on the commit it
+/// submitted, so a first-parent walk would otherwise run down the branch.
+pub fn review_log(dir: &Path, name: &str, not: &str) -> Res<String> {
+    git(
+        dir,
+        &[
+            "log",
+            "--reverse",
+            "--first-parent",
+            "--format=%H%x00%ct%x00%B%x01",
+            name,
+            "--not",
+            not,
+        ],
+    )
 }
 
 /// A commit's author: name, email and date, a line each.
@@ -1241,24 +1291,6 @@ pub fn rev_list_shape(dir: &Path, span: &str) -> Res<String> {
 /// One commit's body — its message past the subject.
 pub fn body_of(dir: &Path, commit: &str) -> Option<String> {
     opt(dir, &["log", "-1", "--format=%b", commit])
-}
-
-/// The newest commit on `rev` that touched `path` and whose message matches the
-/// extended regular expression `pattern`.
-pub fn last_matching(dir: &Path, rev: &str, pattern: &str, path: &str) -> Option<String> {
-    opt(
-        dir,
-        &[
-            "log",
-            "-1",
-            "--format=%H",
-            "-E",
-            &format!("--grep={pattern}"),
-            rev,
-            "--",
-            path,
-        ],
-    )
 }
 
 /// The tree git would make of `a` and `b`, conflicts left in it.

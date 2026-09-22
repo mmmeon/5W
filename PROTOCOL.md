@@ -13,6 +13,9 @@ If `5w` is installed, use it instead of editing.
 ```
 
 - Marks: `[ ]` open · `[~]` submitted, waiting on review · `[x]` closed.
+- A row waiting on review usually reads `[ ]`: `5w` records a submit on the row's **review ref**
+  (below) and leaves the file alone, so a round of review costs the trunk no commit. `[~]` stays a
+  legal mark for a queue edited by hand, and means the same thing.
 - Fields follow the title, space-separated, any order: `@area`, `!1`–`!4` complexity, `>lane`,
   `needs:#a,#b`, `branch:<name>`, `rework:"<reason>"`, `via:<how>`, `submitted:<sha>`,
   `reviewed:<sha>`. A field value holds no spaces; `rework` is double-quoted with `\"` for a quote.
@@ -30,9 +33,9 @@ If `5w` is installed, use it instead of editing.
 | Change | Mark | The row must |
 |---|---|---|
 | Add | new `[ ]` | take an id greater than every id in `TASKS.md` and `DONE.md`, fenced ones included; carry no `via:`, `submitted:`, `reviewed:` or `rework:` |
-| Submit (whoever did the work) | `[ ]`→`[~]` | gain `branch:` and `submitted:` = that branch's tip. The branch has no uncommitted work |
-| Accept (the reviewer) | `[~]`→`[x]` | gain `via:review` and `reviewed:` = the commit you reviewed; lose `rework:`; move to `## Done` |
-| Reject (the reviewer) | `[~]`→`[ ]` | gain `rework:"why"`; lose `submitted:` |
+| Submit (whoever did the work) | `[ ]`→`[~]` | gain `branch:` and `submitted:` = that branch's tip. The branch has no uncommitted work. `5w` writes the review ref instead, and the row does not change |
+| Accept (the reviewer) | `[ ]` or `[~]`→`[x]` | gain `via:review`, `branch:`, `submitted:` = what was reviewed, and `reviewed:` = the commit you reviewed; lose `rework:`; move to `## Done` |
+| Reject (the reviewer) | `[~]`→`[ ]` | gain `rework:"why"`; lose `submitted:`. `5w` writes the review ref instead, and the row does not change |
 | Close without review | `[ ]`→`[x]` | gain `via:` = its lane's close word; move to `## Done`. Never for work someone else did |
 | Reopen | `[x]`→`[ ]` | lose `via:`, `reviewed:`, `submitted:`; move back to its open heading |
 | Retitle, re-field | `[ ]`→`[ ]` | change anything but the id and the closure fields, the body included; gain no `rework:` — only a reject adds one |
@@ -47,6 +50,25 @@ Never:
   by hand;
 - accept or ship your own delegated work — submit it and stop.
 
+## Review refs
+
+A task's review lives on `refs/5w/review/<id>`, one commit per event, each one the child of the
+event before it. The trunk keeps a row's birth and its death; what happens in between is here, so a
+submit, a rejection and a re-submit move no branch and cost no queue commit.
+
+- The commit's message is a subject a person reads, then a line per field: `Review: submit|reject`,
+  `Task: <id>`, `Branch: <name>`, `At: <sha>` (a submit's tip), and last `Rework: <why>`, read to
+  the end of the message. A commit under the namespace that carries no `Review:` line says nothing
+  and is ignored.
+- A submit takes the commit it submits as a second parent and that commit's tree as its own, so one
+  push of the ref carries the work under review with it.
+- **The ref has to travel.** A review only one clone holds is a review no one else can read: push
+  `refs/5w/review/<id>` with the branch.
+- The file, not the ref, says whether a task is closed: a `[x]` row is closed whatever its ref
+  holds, and the accept never writes one. Anything else takes its state, `branch:`, `submitted:`
+  and `rework:` from the ref's last event, and from the row itself when there is no ref.
+- A ref naming no row in `TASKS.md` or `DONE.md` is a review nobody can answer; `5w doctor` says so.
+
 ## Commits
 
 - A queue edit is **its own commit**, on the **trunk**, touching only `TASKS.md` and `DONE.md`.
@@ -55,14 +77,14 @@ Never:
   added under one id is renumbered past both sides' highest id; any other change in a merge is a queue
   edit inside it.
   Branches carry no queue changes. Both are plain files, never symlinks — on the trunk or in its checkout.
-- Message: `chore(tasks): <verb> #<id>` — `add`, `submit`, `accept`, `reject`, `close`, `reopen`,
-  `unarchive`;
-  the commit changes no other row.
+- Message: `chore(tasks): <verb> #<id>` — `add`, `accept`, `close`, `reopen`, `unarchive`, and
+  `submit` or `reject` where a queue edited by hand carries them; the commit changes no other row.
 - Several edits may share one commit (`5w batch`), each row edited at most once in it. Its subject
   names every row it changes and no other, `chore(tasks): <verb> #<id>, <verb> #<id>`; its body
   holds each edit's message.
 - A branch lands by fast-forward, and only if what it adds is still exactly what was read: what
-  `reviewed:` holds for an accepted row, what `submitted:` holds for one still `[~]`. Anything
+  `reviewed:` holds for an accepted row, what the review ref (or a `[~]` row) submitted for one
+  still under review. Anything
   added after that needs a fresh submit, or an accept of what is there now. Its row is
   `[x] via:review` by the end of the push that lands it — the accept may be the commit that
   follows the landing on the trunk, and then `reviewed:` names the commit that landed.

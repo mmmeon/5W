@@ -1043,6 +1043,7 @@ fn event_task(repo: &Repo, branch: &str, task: Option<u64>, what: &str) -> Res<O
     }
     let committed = |f: &str| repo.committed_file(f).map(Option::unwrap_or_default);
     let mut all = queue::parse(&committed(&repo.cfg.file)?);
+    crate::review::overlay(repo, &mut all);
     all.extend(queue::parse(&committed(&repo.cfg.archive)?));
     if let Some(id) = task {
         if let Some(o) = all
@@ -1194,19 +1195,17 @@ fn recorded_problem(r: &git::Recorded) -> &'static str {
     }
 }
 
-/// The commit the last rejection of `id` on the trunk sent back, if the history says.
+/// The commit the last rejection of `id` sent back, as its review ref records:
+/// the submit the reject answered.
 fn rejected_at(repo: &Repo, id: u64) -> Option<String> {
-    let p = &repo.primary;
-    let c = git::last_matching(
-        p,
-        &format!("refs/heads/{}", repo.trunk),
-        &format!("reject #{id}([^0-9]|$)"),
-        &repo.cfg.file,
-    )
-    .filter(|c| !c.is_empty())?;
-    let before = git::show_file(p, &format!("{c}^"), &repo.cfg.file)?;
-    queue::parse(&before)
-        .into_iter()
-        .find(|t| t.id == id)?
-        .submitted
+    let log = crate::review::log(repo, id);
+    let last = log
+        .iter()
+        .rposition(|e| e.kind == crate::review::Kind::Reject)?;
+    log[..last]
+        .iter()
+        .rev()
+        .find(|e| e.kind == crate::review::Kind::Submit)?
+        .at
+        .clone()
 }

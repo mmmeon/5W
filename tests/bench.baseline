@@ -13,7 +13,7 @@
 10	show <id>	195	56
 10	show <id> --json	366	102
 10	delegate <id>	480	144
-10	doctor	31	10
+10	doctor	72	24
 10	lint HEAD	0	0
 10	refuse: show <missing>	19	9
 10	refuse: delegate <manual>	91	25
@@ -32,7 +32,7 @@
 100	show <id>	197	56
 100	show <id> --json	367	102
 100	delegate <id>	508	150
-100	doctor	33	10
+100	doctor	75	24
 100	lint HEAD	0	0
 100	refuse: show <missing>	19	9
 100	refuse: delegate <manual>	91	25
@@ -51,7 +51,7 @@
 1000	show <id>	198	55
 1000	show <id> --json	367	101
 1000	delegate <id>	488	143
-1000	doctor	35	11
+1000	doctor	78	25
 1000	lint HEAD	0	0
 1000	refuse: show <missing>	19	9
 1000	refuse: delegate <manual>	92	25

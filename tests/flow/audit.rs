@@ -286,7 +286,8 @@ fn a_forced_ship_of_a_submitted_row_records_no_landing_and_says_so() {
     let out = r.ok(&r.main, &["ship", "f/x", "--force"]);
     assert!(out.contains("no review authorised f/x"), "{out}");
     assert!(!out.contains("landing of #1 recorded"), "{out}");
-    assert!(r.line(1).starts_with("- [~] #1"), "{}", r.line(1));
+    assert!(r.line(1).starts_with("- [ ] #1"), "{}", r.line(1));
+    assert!(r.ok(&r.main, &["review", "--ids"]).contains('1'));
     assert!(r.main.join("code.txt").exists());
     let log = r.git(&r.main, &["log", "--format=%s", "-4"]);
     assert!(

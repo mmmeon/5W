@@ -1441,7 +1441,11 @@ fn judge_row(
                     if n.branch.is_some() && !is_sha(n.reviewed.as_deref()) {
                         say(id, "accepted without reviewed:<sha>".into());
                     }
-                    if o.state == State::Open {
+                    // A row goes `[ ]` → `[x]`: review happens on
+                    // `refs/5w/review/<id>`, and the close is where what it
+                    // reviewed lands in the file. What was never submitted
+                    // closes with no `submitted:` to record.
+                    if n.submitted.is_none() {
                         say(id, "accepted but never submitted".into());
                     }
                 }

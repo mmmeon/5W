@@ -13,24 +13,35 @@ fn full_loop_add_submit_accept_ship() {
     let wt = r.wt("core/thing");
     r.commit_in(&wt, "thing.txt", "done\n");
 
-    // From inside the worktree, no branch argument, no quoting.
+    // From inside the worktree, no branch argument, no quoting. The submit is a
+    // review ref, not a queue commit: the row still reads `[ ]`, and every read
+    // of the queue sees it as submitted anyway.
+    let tip = r.git(&r.main, &["rev-parse", "main"]);
     r.ok(&wt, &["submit", "1"]);
-    assert!(r.line(1).starts_with("- [~] #1"));
-    assert!(r.line(1).contains("branch:core/thing"));
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), tip);
+    assert!(r.line(1).starts_with("- [ ] #1"), "{}", r.line(1));
+    assert!(!r.line(1).contains("branch:"), "{}", r.line(1));
     assert!(r.ok(&r.main, &["review"]).contains("#1"));
+    assert!(r.ok(&r.main, &["show", "1"]).contains("core/thing"));
 
+    // The accept closes the row, and that commit is where the review lands in
+    // the file: what the ref carried while the row read `[ ]`.
     r.ok(&r.main, &["accept", "1"]);
     let l = r.line(1);
     assert!(
-        l.starts_with("- [x] #1") && l.contains("via:review") && l.contains("reviewed:"),
+        l.starts_with("- [x] #1")
+            && l.contains("via:review")
+            && l.contains("reviewed:")
+            && l.contains("submitted:")
+            && l.contains("branch:core/thing"),
         "{l}"
     );
 
-    // Each state change is one commit touching only TASKS.md.
+    // Each queue commit touches only TASKS.md.
     for sha in r
-        .git(&r.main, &["log", "--format=%H", "-4"])
+        .git(&r.main, &["log", "--format=%H", "-2"])
         .lines()
-        .take(3)
+        .take(2)
     {
         assert_eq!(
             r.git(&r.main, &["show", "--name-only", "--format=", sha]),
@@ -38,8 +49,7 @@ fn full_loop_add_submit_accept_ship() {
         );
     }
 
-    // The submit and the accept moved main, but only by queue commits: ship
-    // replays the branch over them unasked, and lands what was reviewed.
+    // Only the accept moved main, so ship fast-forwards what was reviewed.
     let out = r.ok(&r.main, &["ship", "core/thing"]);
     assert!(out.contains("ahead only by queue commits"), "{out}");
     assert!(out.contains("rebased since; same change"), "{out}");
@@ -48,6 +58,168 @@ fn full_loop_add_submit_accept_ship() {
     assert_eq!(r.git(&r.main, &["branch", "--list", "core/thing"]), "");
     assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
     r.lint_history();
+}
+
+/// The cost of a task on the trunk: the row, and the landing that closes it.
+/// Everything review does in between is on `refs/5w/review/<id>`.
+#[test]
+fn a_rejected_and_resubmitted_task_costs_the_trunk_two_commits() {
+    let r = Repo::new("twocommits");
+    let count = || {
+        r.git(&r.main, &["rev-list", "--count", "main"])
+            .parse::<u32>()
+            .unwrap()
+    };
+    let before = count();
+    r.ok(&r.main, &["add", "write the thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    r.commit_in(&wt, "thing.txt", "half\n");
+
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["reject", "1", "only half of it"]);
+    // The reason reached the worker, and the trunk never heard about either.
+    assert!(
+        r.ok(&r.main, &["delegate", "1"])
+            .contains("only half of it"),
+        "{}",
+        r.ok(&r.main, &["delegate", "1"])
+    );
+    assert_eq!(count(), before + 1);
+    assert_eq!(r.line(1), "- [ ] #1 write the thing");
+
+    r.commit_in(&wt, "thing.txt", "all of it\n");
+    r.ok(&wt, &["submit", "1"]);
+    let tip = r.git(&r.main, &["rev-parse", "core/thing"]);
+    assert_eq!(count(), before + 1);
+    // The ref carries the work: its tree is what was submitted.
+    assert_eq!(
+        r.git(&r.main, &["rev-parse", "refs/5w/review/1^{tree}"]),
+        r.git(&r.main, &["rev-parse", &format!("{tip}^{{tree}}")])
+    );
+    // Three events on one ref, chained, and no rework left on the last.
+    let log = r.git(
+        &r.main,
+        &[
+            "log",
+            "--first-parent",
+            "--format=%s",
+            "refs/5w/review/1",
+            "--not",
+            "main",
+        ],
+    );
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        [
+            "chore(tasks): submit #1 for review",
+            "chore(tasks): reject #1",
+            "chore(tasks): submit #1 for review",
+            "edit thing.txt",
+        ],
+        "{log}"
+    );
+    assert!(!r.ok(&r.main, &["show", "1"]).contains("only half of it"));
+
+    // The ship lands the code and closes the row in one commit on top of it.
+    r.ok(&r.main, &["ship", "core/thing"]);
+    // The branch's two commits, and one queue commit on top of them.
+    assert_eq!(count(), before + 4);
+    let start = r.git(&r.main, &["rev-list", "--max-parents=0", "main"]);
+    let queue_commits = r.git(
+        &r.main,
+        &[
+            "log",
+            "--format=%s",
+            &format!("{start}..main"),
+            "--",
+            "TASKS.md",
+        ],
+    );
+    assert_eq!(
+        queue_commits.lines().rev().skip(1).collect::<Vec<_>>(),
+        [
+            "chore(tasks): add #1 — write the thing",
+            "chore(tasks): accept #1",
+        ],
+        "the row, then the close: {queue_commits}"
+    );
+    let l = r.line(1);
+    assert!(
+        l.starts_with("- [x] #1")
+            && l.contains("via:review")
+            && l.contains("branch:core/thing")
+            && l.contains(&format!("submitted:{tip}")),
+        "{l}"
+    );
+
+    // Audit measures the round from the refs, not from queue commits.
+    let out = r.ok(&r.main, &["audit"]);
+    assert!(out.contains("review 1 accepted"), "{out}");
+    assert!(out.contains("rework 1 rejections on 1 tasks"), "{out}");
+    r.lint_history();
+}
+
+/// A review ref is the whole record, so a clone that does not fetch the
+/// namespace reads submitted work as open — and a ref left behind by a row that
+/// never existed is a review nobody can answer.
+#[test]
+fn doctor_names_an_unfetched_remote_and_a_ref_with_no_row() {
+    let r = Repo::new("doctorrefs");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    r.commit_in(&wt, "f", "1\n");
+    r.ok(&wt, &["submit", "1"]);
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(out.contains("1 out for review"), "{out}");
+
+    // A clone takes refs/heads alone: #1 reads open there until it is told.
+    let clone = clone_of(&r);
+    assert!(
+        r.ok(&clone, &["ready"]).contains("#1"),
+        "not open in a clone"
+    );
+    let out = r.ok(&clone, &["doctor"]);
+    assert!(
+        out.contains("origin is not fetched for review refs")
+            && out.contains("+refs/5w/*:refs/5w/*"),
+        "{out}"
+    );
+    r.git(
+        &clone,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/5w/*:refs/5w/*",
+        ],
+    );
+    r.git(&clone, &["fetch", "-q", "origin"]);
+    // Now it reads the review — and says the branch under review is not here.
+    let out = r.fails(&clone, &["doctor"]);
+    assert!(!out.contains("not fetched for review refs"), "{out}");
+    assert!(out.contains("#1 is submitted on a/x"), "{out}");
+    assert!(r.ok(&clone, &["review", "--ids"]).contains('1'), "{out}");
+
+    // A ref for a row nobody added is a problem, not a note. It has to say so
+    // itself: a ref whose name and `Task:` disagree is not read at all.
+    let tree = r.git(&r.main, &["rev-parse", "main^{tree}"]);
+    let event = r.git(
+        &r.main,
+        &[
+            "commit-tree",
+            &tree,
+            "-m",
+            "chore(tasks): submit #9 for review\n\nReview: submit\nTask: 9\nBranch: a/x",
+        ],
+    );
+    r.git(&r.main, &["update-ref", "refs/5w/review/9", &event]);
+    let out = r.fails(&r.main, &["doctor"]);
+    assert!(
+        out.contains("refs/5w/review/9") && out.contains("neither TASKS.md nor DONE.md"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -60,14 +232,15 @@ fn submit_and_accept_record_full_shas_and_short_ones_still_read() {
     r.commit_in(&wt, "x.txt", "x\n");
     let tip = r.git(&r.main, &["rev-parse", "a/x"]);
 
-    // A prefix could come to name another object; the row holds the whole name,
-    // and text output shows 12 of it.
+    // A prefix could come to name another object; the review ref holds the whole
+    // name, and text output shows 12 of it.
     let out = r.ok(&wt, &["submit", "1"]);
     assert!(out.contains(&format!("a/x at {}\n", &tip[..12])), "{out}");
     assert!(
-        r.line(1).ends_with(&format!(" submitted:{tip}")),
+        r.git(&r.main, &["log", "-1", "--format=%B", "refs/5w/review/1"])
+            .contains(&format!("At: {tip}")),
         "{}",
-        r.line(1)
+        r.git(&r.main, &["log", "-1", "--format=%B", "refs/5w/review/1"])
     );
     let shown = r.ok(&r.main, &["show", "1"]);
     assert!(
@@ -89,19 +262,22 @@ fn submit_and_accept_record_full_shas_and_short_ones_still_read() {
     );
     r.lint_history();
 
-    // Rows holding 12-hex prefixes, as earlier versions wrote them, still
-    // review, show, accept, audit and ship.
+    // A `[~]` row holding a 12-hex prefix — a queue submitted by hand, without
+    // the tool, as PROTOCOL.md still allows — reviews, shows, accepts, audits
+    // and ships.
     r.ok(&r.main, &["wt", "new", "b/y"]);
     let wt = r.wt("b/y");
     r.commit_in(&wt, "y.txt", "y\n");
-    r.ok(&wt, &["submit", "2"]);
     let tip2 = r.git(&r.main, &["rev-parse", "b/y"]);
-    let t = r
-        .tasks()
-        .replace(&tip, &tip[..12])
-        .replace(&tip2, &tip2[..12]);
+    let t = r.tasks().replace(
+        "- [ ] #2 two",
+        &format!("- [~] #2 two branch:b/y submitted:{}", &tip2[..12]),
+    );
     std::fs::write(r.main.join("TASKS.md"), t).unwrap();
-    r.git(&r.main, &["commit", "-qam", "chore(tasks): shorten"]);
+    r.git(
+        &r.main,
+        &["commit", "-qam", "chore(tasks): submit #2 for review"],
+    );
     assert!(r.line(2).ends_with(&format!(" submitted:{}", &tip2[..12])));
     let json = r.ok(&r.main, &["review", "--json", "--full"]);
     assert!(
@@ -258,9 +434,15 @@ fn accept_takes_several_ids_in_one_commit_and_a_refusal_commits_nothing() {
         out.contains("never submitted") && out.contains("nothing accepted"),
         "{out}"
     );
-    assert!(r.line(1).starts_with("- [~] #1"), "{}", r.line(1));
-    assert!(r.line(2).starts_with("- [~] #2"), "{}", r.line(2));
-    assert!(r.line(4).starts_with("- [~] #4"), "{}", r.line(4));
+    // Submitted rows read `[ ]`: the review is on their refs, not in the file.
+    for n in [1, 2, 4] {
+        assert!(
+            r.line(n).starts_with(&format!("- [ ] #{n}")),
+            "{}",
+            r.line(n)
+        );
+    }
+    assert!(r.ok(&r.main, &["review", "--ids"]).contains("1\n2\n4"));
     assert_eq!(count(), before);
 
     // The rest are one commit, its subject naming every row it changes.
@@ -297,28 +479,33 @@ fn batch_commits_every_edit_in_one_commit_that_lint_and_audit_read() {
         r.ok(&wt, &["submit", &n.to_string()]);
     }
     let before = r.git(&r.main, &["rev-parse", "main"]);
-    let (ok, out) = r.batch(
-        "accept 1\n\naccept '#2'\nreject 3 'the \"why\" goes' here\nadd \"from a batch, with a comma\" area:core\n",
-    );
+    // A rejection is not in it: it writes #3's review ref and commits nothing.
+    r.ok(&r.main, &["reject", "3", "the \"why\" goes", "here"]);
+    let (ok, out) =
+        r.batch("accept 1\n\naccept '#2'\nadd \"from a batch, with a comma\" area:core\n");
     assert!(ok, "{out}");
     // One commit on top of the trunk, naming every edit; the body keeps each message.
     assert_eq!(r.git(&r.main, &["rev-parse", "main~1"]), before);
     assert_eq!(
         r.git(&r.main, &["log", "-1", "--format=%s", "main"]),
-        "chore(tasks): accept #1, accept #2, reject #3, add #4"
+        "chore(tasks): accept #1, accept #2, add #4"
     );
     let body = r.git(&r.main, &["log", "-1", "--format=%b", "main"]);
     assert!(
         body.contains("chore(tasks): accept #1\n")
-            && body.contains("chore(tasks): reject #3\n")
             && body.contains("chore(tasks): add #4 — from a batch, with a comma"),
         "{body}"
     );
     assert!(r.line(1).starts_with("- [x] #1") && r.line(1).contains("reviewed:"));
     assert!(r.line(2).starts_with("- [x] #2"));
+    // The rejection is on #3's ref: the row is untouched, and every read of it
+    // still opens with the reason.
+    assert_eq!(r.line(3), "- [ ] #3 task 3");
     assert!(
-        r.line(3).starts_with("- [ ] #3")
-            && r.line(3).contains("rework:\"the \\\"why\\\" goes here\"")
+        r.ok(&r.main, &["delegate", "3"])
+            .contains("the \"why\" goes here"),
+        "{}",
+        r.ok(&r.main, &["delegate", "3"])
     );
     assert!(
         r.line(4)
@@ -391,7 +578,24 @@ fn a_refusal_anywhere_in_a_batch_commits_nothing() {
         assert_eq!(r.tasks(), tasks, "{out}");
         assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "", "{out}");
     };
-    let (ok, out) = r.batch("submit 3 a/three\naccept 3\n");
+    // Neither submit nor reject is a batch edit: they write review refs, and a
+    // batch that refused later could not take them back.
+    for (input, want) in [
+        (
+            "submit 3 a/three\naccept 3\n",
+            "batch line 1: submit writes a review ref",
+        ),
+        (
+            "accept 1\nreject 3 nope\n",
+            "batch line 2: reject writes a review ref",
+        ),
+    ] {
+        let (ok, out) = r.batch(input);
+        assert!(!ok && out.contains(want), "{out}");
+        untouched(&out);
+    }
+    // A row still takes one edit per batch: a commit is linted row by row.
+    let (ok, out) = r.batch("set 3 area x\nset 3 level 2\n");
     assert!(
         !ok && out.contains("batch line 2: #3 is already edited in this batch"),
         "{out}"
@@ -437,7 +641,7 @@ fn review_json_is_one_object_per_submitted_task() {
             && j.contains(&format!("\"tip\":\"{}\"", tip.trim()))
             && j.contains("\"moved\":1,")
             && j.contains("\"diff\":\"1 file changed, 1 insertion(+)\"")
-            && j.contains("\"behind\":1}")
+            && j.contains("\"behind\":0}")
             && j.contains("\"unmet\":[],\"rework\":null,\"tip\"")
             && !j.contains("\"lane\"")
             && !j.contains("\"body\""),
@@ -447,7 +651,7 @@ fn review_json_is_one_object_per_submitted_task() {
     assert!(
         full.contains("\"lane\":")
             && full.contains("\"body\":[]")
-            && full.contains("\"behind\":1}"),
+            && full.contains("\"behind\":0}"),
         "{full}"
     );
     assert_eq!(r.ok(&r.main, &["review", "--ids"]), "1\n");
@@ -556,7 +760,7 @@ fn duplicate_ids_stop_every_command() {
     let out = r.refuses(&r.main, &["ready"]);
     assert_eq!(
         out,
-        "5w: duplicate ids — fix before anything else: #1 lines 17 and 18 of TASKS.md; \
+        "5w: duplicate ids — fix before anything else: #1 lines 18 and 19 of TASKS.md; \
          #1 in both TASKS.md and DONE.md\n"
     );
     assert!(r.fails(&r.main, &["doctor"]).contains("appears twice"));

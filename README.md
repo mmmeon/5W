@@ -64,8 +64,9 @@ is present) and per branch (`git-town-branch.<b>.parent` / `.branchtype`).
 | `via:`                   | how it closed — `review`, or the lane's close word (`self`, `decided`)                        |
 | `submitted:` `reviewed:` | the commits submit and accept saw, as full shas (text output shows 12 digits, `--json` all); `accept` and `ship` check them |
 
-`[ ]` open · `[~]` submitted · `[x]` closed. Lines inside ```fences are never tasks. Ids are
-permanent. Fields are order-free, and the *last* token of a kind is the field — an earlier`>manual` in the prose stays prose.
+`[ ]` open · `[~]` submitted · `[x]` closed. A row out for review usually reads `[ ]`: submit and
+reject write the task's **review ref**, not the file (*Review on a ref*). Lines inside ```fences are
+never tasks. Ids are permanent. Fields are order-free, and the *last* token of a kind is the field — an earlier`>manual` in the prose stays prose.
 
 ### Lanes
 
@@ -99,6 +100,11 @@ cd "$(5w wt path faces/header)"
 5w accept 14                    # records the reviewed commit, to ship later
 ```
 
+**Submit and reject cost the trunk nothing.** They write `refs/5w/review/14`, a commit per event
+chained onto the one before it, and leave the row `[ ]` — `5w review`, `ready` and `delegate` read
+the ref, so the queue reads the same as it always did (*Review on a ref*). The trunk keeps a row's
+birth and its death, and nothing else.
+
 **Ship closes what it lands.** A branch whose row is still `[~]` is checked against what was
 submitted, landed, and *then* closed by a commit on top of it: the reviewer is whoever runs ship,
 and `reviewed:` names the commit that landed, which is on the trunk for anyone to read. `accept`
@@ -111,9 +117,9 @@ as one, `chore(tasks): accept #14, accept #15, accept #16`, which `lint` and `au
 edits. **All or nothing**, as `5w batch` is: a refusal anywhere names the id it stopped at and
 commits nothing, so a round read as a whole is never half-landed (`--at` names one commit, so it
 takes one id; a row named twice is refused, since a commit edits a row once). `reject` keeps its
-single id — its reason is free text, and a second number before it would be swallowed by it — so a
-round of rejections, each with its own reason, is `5w batch`'s job below, as is a round's new rows,
-since `add` takes one text. `5w ship --accepted --sync` then ships every branch an
+single id — its reason is free text, and a second number before it would be swallowed by it — and
+needs no batching: it writes a ref, not a commit. `5w batch` below is for a round's new rows, since
+`add` takes one text. `5w ship --accepted --sync` then ships every branch an
 accepted task names that still exists, parents before their children (from the recorded stack),
 each exactly as `ship <branch>` would, and stops at the first refusal with the branch it stopped at
 and what already landed. The run reaches a server in one push, judged by the trunk's config before
@@ -129,14 +135,13 @@ reads write commands from stdin, one per line as they would follow `5w`, and com
 5w batch <<'EOF'
 accept 14
 accept 15
-reject 16 'the parser drops the | case'
 add "follow-up: cover the | case" area:faces
 EOF
 ```
 
 Each line runs with every check it has alone, under one lock held for the whole batch, against the
 queue as the trunk and the lines before it leave it; the first refusal names its line and nothing is
-committed or written. `add`, `set`, `submit`, `accept`, `reject`, `done` and `open` are taken, and
+committed or written. `add`, `set`, `accept`, `done`, `open` and `reopen` are taken, and
 each row once per batch — a commit is linted row by row, and submit-then-accept in one commit would
 read as accepted, never submitted. The subject names every edit (`chore(tasks): accept #14, accept
 #15, reject #16, add #17`), the body holds each edit's own message, and `lint` and `audit` read it
@@ -148,6 +153,47 @@ and says so.
 Ids need no quoting: `14` and `'#14'` are the same. Filters and fields have shell-safe spellings —
 `lane:owner` for `'>owner'`, `level:3` for `'!3'`, `area:x` for `@x` — because an unquoted `>agent`
 is a redirect that silently creates a file called `agent`.
+
+## Review on a ref
+
+A task costs the trunk three queue commits: the row before the work exists, `[~]` while review is
+pending, and the closure. The middle one is the only one that cannot be batched — a round's rows
+are added together and a round's accepts commit as one, but a submit is one task's alone, and a
+rejection and the re-submit that answers it are two more. Across this repository's first 750
+commits, submits and rejections were 267 of 548 `chore(tasks)` commits: half the queue's noise, all
+of it transient.
+
+So it is not in the file. `5w submit` and `5w reject` write `refs/5w/review/<id>`:
+
+```
+refs/5w/review/14 ── reject ── submit ── (the trunk)
+                        │         └── the commit submitted, as a second parent
+                        └── Rework: the parser drops the | case
+```
+
+Each event is a commit whose message is a subject and then a line per field (`Review:`, `Task:`,
+`Branch:`, `At:`, and last `Rework:`, read to the end), chained onto the event before it. A submit
+takes the submitted tip as a second parent and that tip's tree as its own, so one push of the ref
+carries the work under review with it, and `git diff main refs/5w/review/14` is the change.
+
+Every read of the queue puts the refs over the file: `review`, `ready`, `next`, `delegate`, `show`
+and `ship` see the same `[~]`, `branch:`, `submitted:` and `rework:` they always did, and `doctor`
+notes the rows that are out so a queue reading `[ ]` never looks idle while a branch waits. The
+file stays the authority on closure: a `[x]` row is closed whatever its ref holds. **The accept is
+still a commit** — a row's death belongs on the trunk, where the gate, the archive and everyone
+else already read it — and it is where `branch:`, `submitted:`, `via:review` and `reviewed:` land,
+so an archived row reads exactly as it did when the submit had committed. `ship` closes the row it
+lands, so the common path is two commits per task: the row, then the landing that closes it.
+
+**The ref has to travel.** A review only one clone holds is a review no one else can read, so
+submit and reject print the push, and a task's branch should go with it:
+
+```bash
+git push origin refs/5w/review/14 faces/header
+```
+
+`5w doctor` reports a ref naming no row. A queue edited by hand, without the tool, keeps the old
+path: `[~]` in the file still means submitted, and `PROTOCOL.md` carries both.
 
 ## What the gate guarantees
 
@@ -315,9 +361,9 @@ an unshipped parent (ship the bottom first; children are reparented after); behi
 anything but queue commits (use `--sync`); a dirty branch worktree; tracked changes in the trunk's
 checkout (uncommitted queue rows excepted). Untracked strays do not block it.
 
-**Behind by queue commits alone, ship syncs itself.** A branch's own submit moves the trunk, so it
-is behind before anyone reviews it — and a branch carries no queue changes, so replaying it over a
-submit, an accept or an archive can conflict with nothing. Ship says the trunk is ahead only by
+**Behind by queue commits alone, ship syncs itself.** A branch carries no queue changes, so
+replaying it over an accept, an archive or another task's row can conflict with nothing (its own
+submit no longer moves the trunk at all). Ship says the trunk is ahead only by
 queue commits, rebases, and verifies the change again afterwards as `--sync` does. Behind by code,
 it still refuses and names `--sync`: that replay is one to ask for.
 
@@ -349,6 +395,11 @@ after the rebase as before, so cutting away a parent can never land less, or mor
 [PROTOCOL.md](PROTOCOL.md) is the spec the binary implements, written as instructions: the row format,
 each edit and what it must carry, and the commit rules. `5w init` copies it into the repo, so a
 contributor or agent without `5w` edits `TASKS.md` by hand and gets the same result.
+
+Review is the one place the two paths differ in where they write, not in what they mean: the tool
+keeps a submit and a rejection on the task's review ref (*Review on a ref*), and by hand they are
+`[~]` and `rework:` in the file, as they always were. 5W reads both — a row's ref when it has one,
+the row itself otherwise — and `lint` still judges the hand path's transitions.
 
 Hand edits are checked, not trusted:
 
@@ -572,8 +623,17 @@ A job maps its forge's events onto two generic transitions:
 
 The task is the one unclosed row naming the branch; `--task <id>` names one when no row does, and is
 refused when that row names another branch. Each event is the ordinary `submit` or `accept`, with
-every check, committed to `refs/heads/<trunk>` — so the job fetches the trunk as a local branch
-first (`git fetch origin +main:main`) and **pushes it back itself**: 5w never pushes.
+every check. A submit writes `refs/5w/review/<id>`; an accept commits to `refs/heads/<trunk>`. So
+the job fetches the trunk as a local branch first (`git fetch origin +main:main`), fetches the
+review refs with it, and **pushes back itself** what the event wrote: 5w never pushes.
+
+```bash
+git config --add remote.origin.fetch '+refs/5w/*:refs/5w/*'   # once, in the job's clone
+git push origin refs/5w/review/14                             # after a submit or a reject
+```
+
+`5w doctor` names a remote whose refspecs leave the review refs behind — in that clone every
+submitted task reads open.
 
 - **What is accepted** is `--at`, the approved commit, and only when it is `--head`, the change
   request's tip now, and contains the submitted commit. A push after the approval needs its own. The
@@ -584,8 +644,9 @@ first (`git fetch origin +main:main`) and **pushes it back itself**: 5w never pu
   rejected does not resubmit it; a new commit does. A branch no task names is a note, not a failure
   — the change request's check fails it under `require_task`.
 - **Races.** Events in one clone are serialised by the queue lock and a compare-and-swap; jobs in
-  separate clones race at the push, and the second is refused as non-fast-forward. Fetch the trunk
-  again, dropping the local queue commit, and re-run the events; the wrappers retry three times.
+  separate clones race at the push, and the second is refused as non-fast-forward — a review ref
+  as much as the trunk, since each event chains onto the one it read. Fetch again, dropping the
+  local commit or ref, and re-run the events; the wrappers retry three times.
 - **Signing.** A queue commit is signed when the runner's git config asks for it (`commit.gpgsign`,
   `user.signingkey`). A runner usually has no key, so event commits are unsigned; where the trunk
   requires signed commits, give the job a key or leave events to people.
@@ -792,9 +853,11 @@ FIVEW_TOKENIZER='uvx -q --with tiktoken python -c "import sys, tiktoken; print(l
 ```
 
 `audit` reports how a repository has used 5W, from what 5W already records: nothing new is logged,
-no transcripts are read, and nothing is written. The queue's history is the record. Every state
-change is a commit on the trunk, so replaying `TASKS.md` and `DONE.md` commit by commit gives each
-task's transitions and their dates. One `git log -p` over the two files, along the trunk's
+no transcripts are read, and nothing is written. The queue's history is the record — the trunk's
+for a row's birth and its death, each task's review ref for the submits and rejections in between
+(*Review on a ref*), so a clone that does not fetch `refs/5w/*` reports no review times. Replaying
+`TASKS.md` and `DONE.md` commit by commit gives the rest of each task's transitions and their
+dates. One `git log -p` over the two files, along the trunk's
 first-parent line, rebuilds both files at every commit; rows are compared by id, so an archive is a
 move, and a hand edit counts the same as one `5w` made. Git runs a handful of times, not once per
 commit: on a queue of 815 tasks with 1,705 queue commits, 348 of them by hand, `audit` takes 1.5 s,
@@ -808,8 +871,8 @@ lists; `--full` lists more, `--json` everything.
 | Section | Shows | Why |
 |---|---|---|
 | `tasks` | tasks by state, closure (`via:`), lane, level and area | where the work is, and whether lanes and levels are used as configured |
-| `review` | submit→accept time per accepted attempt: median, p90, the slowest | how long finished work waits on a reviewer, the bottleneck once the queue grows |
-| `rework` | rejections, how many tasks were sent back once, twice, three or more times, and the reasons | a reason that repeats points at a brief, a convention or a level that is wrong |
+| `review` | submit→accept time per accepted attempt: median, p90, the slowest — the submit from the task's review ref, the accept from the trunk | how long finished work waits on a reviewer, the bottleneck once the queue grows |
+| `rework` | rejections (from the review refs), how many tasks were sent back once, twice, three or more times, and the reasons | a reason that repeats points at a brief, a convention or a level that is wrong |
 | `reopened` | closed tasks opened again, and how often | work that was closed too early |
 | `blocked` | time open tasks waited on `needs:`, the longest waits and what held them | dependencies that stall delegable work |
 | `outside` | queue commits 5W does not make — a message it never writes, a subject naming other rows than it changes, or other files in the same commit — with lint's findings on them | hand edits, each judged against PROTOCOL.md. 5W's own commits pass lint by construction and are not linted again |
@@ -823,8 +886,8 @@ locally and until it expires. Matching landed commits to `reviewed:` shas instea
 ship that rebased. A section built on either would be wrong in both directions, so there is none;
 `require_task = true` is the enforcement.
 
-Durations are between commit times (the committer date): a task submitted a day after the work was
-finished is measured from the submit. Blocked time still running is measured to now.
+Durations are between commit times (the committer date) — a review event's on its ref, an accept's
+on the trunk: a task submitted a day after the work was finished is measured from the submit. Blocked time still running is measured to now.
 
 ## Worktrees
 

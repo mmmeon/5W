@@ -1,0 +1,326 @@
+//! review — a task's review state, on a ref instead of in a queue commit.
+//!
+//! The trunk records a row's birth and its death; what happens in between —
+//! submitted, sent back, submitted again — lives on `refs/5w/review/<id>`, a
+//! commit per event chained onto the one before it. The queue file keeps its
+//! `[ ]` mark the whole time, so a round of review costs the trunk nothing, and
+//! `submitted:`/`reviewed:`/`via:` still land in the file when the row closes:
+//! an archived row reads exactly as it did when `[~]` was committed.
+//!
+//! The ref is the whole record, so it has to travel: a review whose ref never
+//! reaches the remote is visible only on the machine that wrote it. Every write
+//! here names that in its refusal, and `doctor` reports refs with no row and
+//! rows whose branch is out.
+//!
+//! A submit's commit carries the submitted tip's tree and takes the tip as a
+//! parent, so pushing the ref pushes the work it is about, and
+//! `git diff <trunk> refs/5w/review/<id>` is the change under review.
+
+use crate::git;
+use crate::queue::{State, Task};
+use crate::store::Repo;
+use crate::util::Res;
+use std::collections::HashMap;
+
+/// What a review event is. A review in flight is a `Submit`; a `Reject` sends it
+/// back. The verdict that ends it is the accept, and that is a queue commit on
+/// the trunk — the row's death belongs in the file, so the ref never records it
+/// and the two can never disagree about whether a task is closed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Submit,
+    Reject,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Submit => "submit",
+            Kind::Reject => "reject",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Kind> {
+        match s {
+            "submit" => Some(Kind::Submit),
+            "reject" => Some(Kind::Reject),
+            _ => None,
+        }
+    }
+
+    /// The state a row is in once this event is the last one.
+    pub fn state(self) -> State {
+        match self {
+            Kind::Submit => State::Review,
+            Kind::Reject => State::Open,
+        }
+    }
+}
+
+/// One event on a task's review ref.
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub kind: Kind,
+    pub id: u64,
+    pub branch: Option<String>,
+    /// The commit submitted, or the commit reviewed.
+    pub at: Option<String>,
+    /// Why it was sent back.
+    pub rework: Option<String>,
+    /// Committer time, seconds since the epoch.
+    pub time: i64,
+    /// The event commit itself: what the next write is a child of.
+    pub commit: String,
+}
+
+pub fn ref_name(id: u64) -> String {
+    format!("refs/5w/review/{id}")
+}
+
+/// The message an event commits. Read back by `parse`, so the two stay one
+/// format: a subject a person reads, then a field per line.
+fn message(repo: &Repo, e: &Event) -> String {
+    let mut m = match e.kind {
+        Kind::Submit => format!("{}: submit #{} for review", repo.cfg.commit_prefix, e.id),
+        Kind::Reject => format!("{}: reject #{}", repo.cfg.commit_prefix, e.id),
+    };
+    m += &format!("\n\nReview: {}\nTask: {}", e.kind.name(), e.id);
+    if let Some(b) = &e.branch {
+        m += &format!("\nBranch: {b}");
+    }
+    if let Some(a) = &e.at {
+        m += &format!("\nAt: {a}");
+    }
+    // Last, and read to the end: a reason may run to several lines.
+    if let Some(r) = &e.rework {
+        m += &format!("\nRework: {r}");
+    }
+    m
+}
+
+/// An event from a commit's message; `None` for a commit that is not one, so a
+/// ref someone else wrote under the namespace is ignored rather than trusted.
+fn parse(commit: &str, time: i64, text: &str) -> Option<Event> {
+    let mut kind = None;
+    let (mut id, mut branch, mut at, mut rework) = (None, None, None, None);
+    let mut lines = text.lines();
+    while let Some(l) = lines.next() {
+        match l.split_once(": ") {
+            Some(("Review", v)) => kind = Kind::parse(v.trim()),
+            Some(("Task", v)) => id = v.trim().parse::<u64>().ok(),
+            Some(("Branch", v)) => branch = Some(v.trim().to_string()),
+            Some(("At", v)) => at = Some(v.trim().to_string()),
+            Some(("Rework", v)) => {
+                let rest: Vec<&str> = std::iter::once(v).chain(lines).collect();
+                rework = Some(rest.join("\n").trim().to_string());
+                break;
+            }
+            _ => {}
+        }
+    }
+    Some(Event {
+        kind: kind?,
+        id: id?,
+        branch,
+        at,
+        rework,
+        time,
+        commit: commit.to_string(),
+    })
+}
+
+/// The last event on every review ref, by task id. One git call: the overlay
+/// every read of the live queue puts over the file.
+pub fn latest(repo: &Repo) -> HashMap<u64, Event> {
+    let mut out = HashMap::new();
+    let Ok(text) = git::review_refs(&repo.primary) else {
+        return out;
+    };
+    for rec in text.split('\x01') {
+        let rec = rec.trim_start_matches('\n');
+        let mut f = rec.splitn(4, '\0');
+        let (Some(name), Some(sha), Some(time), Some(body)) =
+            (f.next(), f.next(), f.next(), f.next())
+        else {
+            continue;
+        };
+        let Some(tail) = name.strip_prefix("refs/5w/review/") else {
+            continue;
+        };
+        let Ok(time) = time.parse::<i64>() else {
+            continue;
+        };
+        let Some(e) = parse(sha, time, body) else {
+            continue;
+        };
+        // The ref's name and the commit's own record of the id must agree, or
+        // the ref says nothing about either task.
+        if tail.parse::<u64>() == Ok(e.id) {
+            out.insert(e.id, e);
+        }
+    }
+    out
+}
+
+/// Every event on one task's ref, oldest first: the task's review history, and
+/// what `audit` measures instead of the trunk's queue commits.
+pub fn log(repo: &Repo, id: u64) -> Vec<Event> {
+    let name = ref_name(id);
+    if git::rev(&repo.primary, &name).is_none() {
+        return Vec::new();
+    }
+    let trunk = format!("refs/heads/{}", repo.trunk);
+    let Ok(text) = git::review_log(&repo.primary, &name, &trunk) else {
+        return Vec::new();
+    };
+    // Events chain first parent to first parent, so they are the tail of the
+    // walk; the first record that is not one is the submitted commit the chain
+    // started from, and nothing older is the log's.
+    let mut out = Vec::new();
+    for rec in text.split('\x01').rev() {
+        let rec = rec.trim_start_matches('\n');
+        let mut f = rec.splitn(3, '\0');
+        let (Some(sha), Some(time), Some(body)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let Ok(time) = time.parse::<i64>() else {
+            continue;
+        };
+        match parse(sha, time, body).filter(|e| e.id == id) {
+            Some(e) => out.push(e),
+            None if out.is_empty() => continue,
+            None => break,
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// The last event on one task's ref.
+pub fn last(repo: &Repo, id: u64) -> Option<Event> {
+    log(repo, id).pop()
+}
+
+/// The state the refs put over what the file says. A closed row is closed —
+/// the file is the death certificate — and anything else takes its state,
+/// `submitted:`, `branch:` and `rework:` from its last review event.
+pub fn overlay(repo: &Repo, tasks: &mut [Task]) {
+    if tasks.iter().all(|t| t.state == State::Done) {
+        return;
+    }
+    apply(&latest(repo), tasks);
+}
+
+/// `overlay` against events already read: for a caller holding several parses
+/// of the same queue, one git call for all of them.
+pub fn apply(events: &HashMap<u64, Event>, tasks: &mut [Task]) {
+    for t in tasks.iter_mut().filter(|t| t.state != State::Done) {
+        let Some(e) = events.get(&t.id) else { continue };
+        t.state = e.kind.state();
+        match e.kind {
+            Kind::Submit => {
+                t.submitted = e.at.clone();
+                t.rework = None;
+            }
+            Kind::Reject => {
+                t.submitted = None;
+                t.rework = e.rework.clone();
+            }
+        }
+        if let Some(b) = &e.branch {
+            t.branch = Some(b.clone());
+        }
+    }
+}
+
+/// Write `e` onto `refs/5w/review/<id>`, chained onto the event before it.
+/// `prev` is what the ref held when the caller read it: a ref that has moved
+/// since is a second review in flight, and the write is refused rather than
+/// lost.
+pub fn record(repo: &Repo, e: &Event, prev: Option<&Event>) -> Res<String> {
+    let p = &repo.primary;
+    let name = ref_name(e.id);
+    let old = prev.map(|p| p.commit.clone()).unwrap_or_default();
+    let mut parents: Vec<String> = Vec::new();
+    if let Some(p) = prev {
+        parents.push(p.commit.clone());
+    }
+    // A submit takes the commit it submits as a parent, so the ref carries the
+    // work: one push of the ref and the reviewer has both.
+    let tree = match (&e.at, e.kind) {
+        (Some(at), Kind::Submit) => {
+            if !parents.iter().any(|x| x == at) {
+                parents.push(at.clone());
+            }
+            git::tree_of(p, at)?
+        }
+        _ => match prev {
+            Some(prev) => git::tree_of(p, &prev.commit)?,
+            None => git::empty_tree(p)?,
+        },
+    };
+    if parents.is_empty() {
+        // Nothing to chain onto and nothing submitted: an empty root commit.
+        let sha = git::commit_tree_parents(p, &tree, &[], &message(repo, e), &[])?;
+        git::update_ref(p, &name, &sha, &old, &reason(e))?;
+        return Ok(sha);
+    }
+    let refs: Vec<&str> = parents.iter().map(|s| s.as_str()).collect();
+    let sha = git::commit_tree_parents(p, &tree, &refs, &message(repo, e), &[])?;
+    git::update_ref(p, &name, &sha, &old, &reason(e)).map_err(|err| {
+        format!(
+            "#{}: {name} moved while it was being written ({err}) — read it again",
+            e.id
+        )
+    })?;
+    Ok(sha)
+}
+
+fn reason(e: &Event) -> String {
+    format!("5w {} #{}", e.kind.name(), e.id)
+}
+
+/// What to say once an event is on its ref: the ref is the record, and a record
+/// only this clone holds is no record at all.
+pub fn push_hint(repo: &Repo, id: u64) -> Option<String> {
+    let remote = git::remotes(&repo.primary)
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .map(str::to_string)?;
+    Some(format!(
+        "  push the review so it is not this clone's alone: git push {remote} {}",
+        ref_name(id)
+    ))
+}
+
+/// Remotes whose fetch refspecs leave the review refs behind: a clone that does
+/// not fetch them sees every task as open. `doctor` says so, with the fix.
+pub fn unfetched_remotes(repo: &Repo) -> Vec<String> {
+    let p = &repo.primary;
+    let Some(remotes) = git::remotes(p) else {
+        return Vec::new();
+    };
+    remotes
+        .lines()
+        .filter(|r| !r.is_empty())
+        .filter(|r| {
+            let fetch = git::config_all(p, &format!("remote.{r}.fetch")).unwrap_or_default();
+            !fetch.lines().any(|l| {
+                let src = l.trim_start_matches('+').split(':').next().unwrap_or("");
+                src == "refs/*" || src.starts_with("refs/5w/")
+            })
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Review refs that name no row in the queue or the archive: `doctor`'s line.
+pub fn orphans(repo: &Repo, known: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = latest(repo)
+        .into_keys()
+        .filter(|id| !known.contains(id))
+        .collect();
+    out.sort_unstable();
+    out
+}

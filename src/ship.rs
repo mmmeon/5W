@@ -288,10 +288,14 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // Archived rows count: an accepted task moved out by `archive` still
     // authorises its branch, and still records what was reviewed.
     let archived = repo.committed_archive()?;
-    let all: Vec<_> = queue::parse(&committed)
+    let mut all: Vec<_> = queue::parse(&committed)
         .into_iter()
         .chain(queue::parse(&archived))
         .collect();
+    // What is submitted, and on which branch, is the review refs' to say: the
+    // trunk's row stays `[ ]` until this ship closes it (`review`).
+    crate::review::overlay(repo, &mut all);
+    let all = all;
     let rows: Vec<_> = all
         .iter()
         .filter(|t| t.branch.as_deref() == Some(branch.as_str()))

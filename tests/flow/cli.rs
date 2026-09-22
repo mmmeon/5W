@@ -74,11 +74,8 @@ fn a_flag_a_command_does_not_take_is_refused() {
     r.commit_in(&wt, "f", "1\n");
     r.ok(&wt, &["submit", "1"]);
     r.ok(&r.main, &["reject", "1", "--x reason", "--and-more"]);
-    assert!(
-        r.line(1).contains("rework:\"--x reason --and-more\""),
-        "{}",
-        r.line(1)
-    );
+    let shown = r.ok(&r.main, &["show", "1"]);
+    assert!(shown.contains("--x reason --and-more"), "{shown}");
     r.ok(&r.main, &["accept", "1", "--force", "--at", "a/x"]);
     r.ok(&r.main, &["archive"]);
     r.ok(&r.main, &["levels"]);
@@ -264,11 +261,8 @@ fn no_color_is_global_but_never_eats_text() {
         &r.main,
         &["reject", "--no-color", "1", "fails", "--no-color"],
     );
-    assert!(
-        r.line(1).contains("rework:\"fails --no-color\""),
-        "{}",
-        r.line(1)
-    );
+    let shown = r.ok(&r.main, &["show", "--no-color", "1"]);
+    assert!(shown.contains("fails --no-color"), "{shown}");
 }
 
 #[test]

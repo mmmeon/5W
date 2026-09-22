@@ -15,10 +15,9 @@ fn ship_closes_a_submitted_task_after_the_fast_forward() {
     r.ok(&wt, &["submit", "1"]);
     let before = r.git(&r.main, &["rev-parse", "main"]);
 
-    // No accept, and no --sync: the only thing the trunk gained is the submit
-    // itself, so ship replays over it and closes the row on what landed.
+    // No accept, and no --sync: the submit moved nothing, so ship fast-forwards
+    // what was submitted and closes the row on what landed.
     let out = r.ok(&r.main, &["ship", "core/thing"]);
-    assert!(out.contains("ahead only by queue commits"), "{out}");
     assert!(out.contains("#1 accepted"), "{out}");
     assert!(r.main.join("thing.txt").exists());
     assert!(!wt.exists());
@@ -71,7 +70,8 @@ fn ship_of_a_branch_that_grew_after_submit_refuses_before_the_fast_forward() {
     let err = refusal(&r.cli(&r.main, &args), &args);
     assert!(err.contains("#1") && err.contains("accept 1 --at"), "{err}");
     assert_eq!(r.git(&r.main, &["rev-parse", "main"]), before);
-    assert!(r.line(1).starts_with("- [~] #1"), "{}", r.line(1));
+    assert!(r.line(1).starts_with("- [ ] #1"), "{}", r.line(1));
+    assert!(r.ok(&r.main, &["review", "--ids"]).contains('1'));
     assert!(!r.main.join("thing.txt").exists());
 }
 
@@ -141,7 +141,12 @@ fn a_recorded_prefix_that_is_ambiguous_or_too_short_authorises_nothing() {
         r.git(&r.main, &["commit", "-qam", "chore(tasks): rewrite #1"]);
     };
     r.git(&wt, &["reset", "-q", "--hard", &a]);
-    r.ok(&wt, &["submit", "1"]);
+    // Submitted by hand, as PROTOCOL.md allows: the row itself holds the sha,
+    // so it is the row a prefix can be truncated in.
+    rewrite(
+        "- [ ] #1 one",
+        &format!("- [~] #1 one branch:a/x submitted:{a}"),
+    );
     r.git(&wt, &["reset", "-q", "--hard", &b]);
 
     // accept: a prefix both commits share names neither, nor does one under 7 digits.

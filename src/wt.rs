@@ -398,6 +398,13 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
             named.extend(t.branch);
         }
     }
+    // A submitted branch is named by its review ref, not by the row: a review in
+    // flight is no less a reason to keep the branch (`review`).
+    named.extend(
+        crate::review::latest(repo)
+            .into_values()
+            .filter_map(|e| e.branch),
+    );
     let busy = busy_branches(repo)?;
     let root = fs::canonicalize(repo.wt_root()).unwrap_or(repo.wt_root());
     let wts = git::worktrees(p)?;

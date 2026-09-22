@@ -271,9 +271,13 @@ fn a_crlf_queue_still_gates_its_branches() {
             .contains("never submitted")
     );
     r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["accept", "1"]);
     let t = r.tasks();
     assert!(
-        t.contains("branch:f/a submitted:") && t.contains("\r\n") && !t.contains("\r "),
+        t.contains("branch:f/a")
+            && t.contains("submitted:")
+            && t.contains("\r\n")
+            && !t.contains("\r "),
         "{t:?}"
     );
     assert!(
@@ -286,10 +290,16 @@ fn a_crlf_queue_still_gates_its_branches() {
 fn state_checks_read_the_committed_queue() {
     let r = Repo::new("handedit");
     r.ok(&r.main, &["add", "x"]);
-    // A hand edit claims it was submitted; the trunk says otherwise.
+    // A hand edit claims it was submitted; neither the trunk's row nor the
+    // task's review ref says so.
     let t = r.tasks().replace("- [ ] #1 x", "- [~] #1 x");
     std::fs::write(r.main.join("TASKS.md"), t).unwrap();
-    r.fails(&r.main, &["accept", "1"]);
+    assert!(
+        r.fails(&r.main, &["accept", "1"])
+            .contains("is not submitted"),
+        "{}",
+        r.fails(&r.main, &["accept", "1"])
+    );
 }
 
 #[test]

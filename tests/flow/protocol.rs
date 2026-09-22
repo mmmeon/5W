@@ -157,12 +157,13 @@ fn lint_flags_rework_gained_outside_a_reject() {
     assert!(out.contains("gained rework:"), "{out}");
     r.git(&r.main, &["reset", "-q", "--hard"]);
 
-    // A real reject passes, and so does fixing its reason afterwards.
+    // A reject by hand passes — `5w reject` writes the task's review ref and
+    // leaves the row alone — and so does fixing its reason afterwards.
     r.ok(&r.main, &["wt", "new", "a/x"]);
     let wt = r.wt("a/x");
     r.commit_in(&wt, "f", "1\n");
-    r.ok(&wt, &["submit", "1"]);
-    r.ok(&r.main, &["reject", "1", "bad"]);
+    submit_by_hand(&r, 1, "a/x");
+    reject_by_hand(&r, 1, "bad");
     r.ok(&r.main, &["lint", "HEAD"]);
     hand_edit(&r, "rework:\"bad\"", "rework:\"worse\"");
     r.ok(&r.main, &["lint"]);
@@ -453,7 +454,7 @@ fn lint_passes_a_resolved_conflict_on_a_row_both_clones_edited() {
 fn lint_refuses_a_merge_that_undoes_or_breaks_the_trunk_edit_of_a_row_both_sides_changed() {
     let theirs_whole: Resolve = |_, theirs| theirs.to_string();
     let close = &["done", "5", "--self"][..];
-    let cases: [(&[&str], &[&str], Resolve); 5] = [
+    let cases: [(&[&str], &[&str], Resolve); 4] = [
         // The side's row whole reverts the close.
         (close, &["set", "5", "level", "1"], theirs_whole),
         // The side's open state with the trunk's via.
@@ -466,12 +467,6 @@ fn lint_refuses_a_merge_that_undoes_or_breaks_the_trunk_edit_of_a_row_both_sides
         }),
         // The side's row undoes the accept.
         (&["accept", "4"], &["set", "4", "level", "1"], theirs_whole),
-        // The side's row strips the reject's rework:.
-        (
-            &["reject", "4", "bad"],
-            &["set", "4", "level", "1"],
-            theirs_whole,
-        ),
     ];
     for (i, (trunk, side, resolve)) in cases.into_iter().enumerate() {
         let r = Repo::new(&format!("lint-merge-undo-{i}"));
@@ -484,6 +479,26 @@ fn lint_refuses_a_merge_that_undoes_or_breaks_the_trunk_edit_of_a_row_both_sides
             let out = r.fails(&r.main, args);
             assert!(out.contains(&id), "case {i}: {out}");
         }
+    }
+}
+
+/// The same rule for a rejection, which `5w reject` now writes to the task's
+/// review ref: a queue rejected by hand still carries `rework:`, and a merge
+/// must not strip it.
+#[test]
+fn lint_refuses_a_merge_that_strips_a_hand_rejects_rework() {
+    let r = Repo::new("lint-merge-rework");
+    let clone = apart_with(
+        &r,
+        |r| reject_by_hand(r, 4, "bad"),
+        &["set", "4", "level", "1"],
+    );
+    let base = r.git(&r.main, &["rev-parse", "main~1"]);
+    let theirs = std::fs::read_to_string(clone.join("TASKS.md")).unwrap();
+    merge_clone_as(&r, &theirs);
+    for args in [&["lint", "HEAD"][..], &["lint", &format!("{base}..main")]] {
+        let out = r.fails(&r.main, args);
+        assert!(out.contains("#4"), "{out}");
     }
 }
 
@@ -2165,7 +2180,9 @@ fn a_hook_in_a_linked_worktree_leaves_every_index_alone() {
     let wt = r.wt("a/x");
     std::fs::write(
         r.main.join(".git/hooks/post-commit"),
-        "#!/bin/sh\n[ \"$(git symbolic-ref --short HEAD)\" = a/x ] && exec 5w submit 1\nexit 0\n",
+        // The submit writes a review ref; the accept is the queue commit, and it
+        // is the commit that must leave both indexes alone.
+        "#!/bin/sh\n[ \"$(git symbolic-ref --short HEAD)\" = a/x ] && { 5w submit 1 && exec 5w accept 1; }\nexit 0\n",
     )
     .unwrap();
     std::fs::set_permissions(
@@ -2174,7 +2191,7 @@ fn a_hook_in_a_linked_worktree_leaves_every_index_alone() {
     )
     .unwrap();
     r.commit_in(&wt, "f", "1\n");
-    assert!(r.line(1).starts_with("- [~] #1"), "{}", r.tasks());
+    assert!(r.line(1).starts_with("- [x] #1"), "{}", r.tasks());
     assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
     assert_eq!(r.git(&wt, &["status", "--porcelain"]), "");
 }

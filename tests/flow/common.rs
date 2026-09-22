@@ -560,6 +560,34 @@ pub fn hand_edit(r: &Repo, from: &str, to: &str) {
     r.git(&r.main, &["add", "TASKS.md"]);
 }
 
+/// Submit a row the way `PROTOCOL.md` has it without the tool: `[~]`, `branch:`
+/// and `submitted:` in the file, committed on the trunk. `5w submit` writes a
+/// review ref and leaves the row alone, so this is how a test gets a `[~]` row
+/// — which is what a merge of two queues has to carry.
+pub fn submit_by_hand(r: &Repo, id: u64, branch: &str) {
+    let tip = r.git(&r.main, &["rev-parse", branch]);
+    let open = format!("- [ ] #{id} ");
+    let t = r.tasks();
+    let from = t
+        .lines()
+        .find(|l| l.starts_with(&open))
+        .unwrap_or_else(|| panic!("no open row #{id} in:\n{t}"))
+        .to_string();
+    let to = format!(
+        "- [~] #{id} {} branch:{branch} submitted:{tip}",
+        &from[open.len()..]
+    );
+    std::fs::write(r.main.join("TASKS.md"), t.replace(&from, &to)).unwrap();
+    r.git(
+        &r.main,
+        &[
+            "commit",
+            "-qam",
+            &format!("chore(tasks): submit #{id} for review"),
+        ],
+    );
+}
+
 /// A queue as the trunk holds it: #1 closed, #2 in review on `feat`, #3 open.
 pub fn merge_base_queue(r: &Repo) -> PathBuf {
     r.ok(&r.main, &["add", "first"]);
@@ -569,7 +597,7 @@ pub fn merge_base_queue(r: &Repo) -> PathBuf {
     r.ok(&r.main, &["wt", "new", "feat"]);
     let wt = r.wt("feat");
     r.commit_in(&wt, "f", "1\n");
-    r.ok(&wt, &["submit", "2"]);
+    submit_by_hand(r, 2, "feat");
     wt
 }
 
@@ -588,6 +616,42 @@ pub fn clone_of(r: &Repo) -> PathBuf {
     clone
 }
 
+/// `apart`, with the trunk's edit made by hand rather than by a command: for a
+/// row `5w` no longer writes into the file, such as a rejection.
+pub fn apart_with(r: &Repo, trunk: impl FnOnce(&Repo), side: &[&str]) -> PathBuf {
+    for t in ["first", "second", "third", "fourth", "fifth"] {
+        r.ok(&r.main, &["add", t]);
+    }
+    r.ok(&r.main, &["wt", "new", "feat"]);
+    let wt = r.wt("feat");
+    r.commit_in(&wt, "f", "1\n");
+    submit_by_hand(r, 4, "feat");
+    let clone = clone_of(r);
+    r.ok(&clone, side);
+    trunk(r);
+    clone
+}
+
+/// Send #4 back the way `PROTOCOL.md` has it without the tool: `[~]`→`[ ]` with
+/// `rework:`, committed on the trunk.
+pub fn reject_by_hand(r: &Repo, id: u64, why: &str) {
+    let t = r.tasks();
+    let from = t
+        .lines()
+        .find(|l| l.starts_with(&format!("- [~] #{id} ")))
+        .unwrap_or_else(|| panic!("no submitted row #{id} in:\n{t}"))
+        .to_string();
+    let mut to = from.replace("- [~] ", "- [ ] ");
+    let at = to.find(" submitted:").unwrap_or(to.len());
+    to.truncate(at);
+    to += &format!(" rework:{why:?}");
+    std::fs::write(r.main.join("TASKS.md"), t.replace(&from, &to)).unwrap();
+    r.git(
+        &r.main,
+        &["commit", "-qam", &format!("chore(tasks): reject #{id}")],
+    );
+}
+
 /// Five rows, #4 submitted on `feat`, then a clone; `trunk` and `side` edit
 /// the queue apart. Returns the clone.
 pub fn apart(r: &Repo, trunk: &[&str], side: &[&str]) -> PathBuf {
@@ -597,7 +661,7 @@ pub fn apart(r: &Repo, trunk: &[&str], side: &[&str]) -> PathBuf {
     r.ok(&r.main, &["wt", "new", "feat"]);
     let wt = r.wt("feat");
     r.commit_in(&wt, "f", "1\n");
-    r.ok(&wt, &["submit", "4"]);
+    submit_by_hand(r, 4, "feat");
     let clone = clone_of(r);
     r.ok(&clone, side);
     r.ok(&r.main, trunk);
@@ -997,6 +1061,18 @@ pub fn ci_clone(r: &Repo, forge: &Path, name: &str) -> PathBuf {
             dir.to_str().unwrap(),
         ],
     );
+    // A clone fetches refs/heads alone; a job that reviews needs the review refs
+    // too, as `5w doctor` says.
+    r.git(
+        &dir,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/5w/*:refs/5w/*",
+        ],
+    );
+    r.git(&dir, &["fetch", "-q", "origin"]);
     r.git(&dir, &["checkout", "-q", "--detach", "origin/a/x"]);
     dir
 }

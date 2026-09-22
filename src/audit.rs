@@ -443,6 +443,31 @@ fn outside_why(repo: &Repo, subject: &str, files: &[String]) -> Vec<String> {
     why
 }
 
+/// Every task's review log, by id: what the trunk's queue commits no longer
+/// hold (`review`).
+fn review_logs(repo: &Repo) -> HashMap<u64, Vec<crate::review::Event>> {
+    crate::review::latest(repo)
+        .into_keys()
+        .map(|id| (id, crate::review::log(repo, id)))
+        .filter(|(_, log)| !log.is_empty())
+        .collect()
+}
+
+/// When `id` was last submitted before `before`: what a close at `before`
+/// answered.
+fn submitted_by(
+    reviews: &HashMap<u64, Vec<crate::review::Event>>,
+    id: u64,
+    before: i64,
+) -> Option<i64> {
+    reviews
+        .get(&id)?
+        .iter()
+        .filter(|e| e.kind == crate::review::Kind::Submit && e.time <= before)
+        .map(|e| e.time)
+        .next_back()
+}
+
 fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u64, Task>)> {
     let names = [repo.cfg.file.as_str(), repo.cfg.archive.as_str()];
     let log = git::queue_log(&repo.primary, trunk_ref, &names, true)?;
@@ -460,6 +485,10 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
     let default_lane = repo.cfg.default_lane.clone();
     let mut found = Found::default();
     let mut live: HashMap<u64, Task> = HashMap::new();
+    // Submits and rejections are not queue commits: they are events on
+    // `refs/5w/review/<id>`, with their own times (`review`). Latency is
+    // measured from the last submit before the close that answered it.
+    let reviews = review_logs(repo);
     let mut submitted_at: HashMap<u64, i64> = HashMap::new();
     let mut blocked_since: HashMap<u64, i64> = HashMap::new();
     let mut with_needs: HashSet<u64> = HashSet::new();
@@ -553,9 +582,12 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
                             .rejects
                             .push((id, c.time, n.rework.clone().unwrap_or_default()))
                     }
-                    (Some(State::Review), State::Done) => {
+                    (Some(State::Open | State::Review), State::Done) => {
                         if n.via.as_deref() == Some("review")
-                            && let Some(s) = submitted_at.get(&id)
+                            && let Some(s) = submitted_at
+                                .get(&id)
+                                .copied()
+                                .or_else(|| submitted_by(&reviews, id, c.time))
                         {
                             found.accepts.push((id, c.time - s));
                         }
@@ -620,6 +652,31 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
             .unwrap_or_default();
         found.blocked.push((id, (t - s).max(0), needs, true));
     }
+    // What the refs recorded while the file said nothing: every rejection in the
+    // window, and the rows a review has out right now.
+    for (id, log) in &reviews {
+        for e in log {
+            // A window named by commits still has a start time: a review event
+            // is not a trunk commit, so time is what places it.
+            if e.kind == crate::review::Kind::Reject && window_start.is_none_or(|w| e.time >= w) {
+                found
+                    .rejects
+                    .push((*id, e.time, e.rework.clone().unwrap_or_default()));
+                found.touched.insert(*id);
+            }
+        }
+    }
+    found.rejects.sort_by_key(|(_, t, _)| *t);
+    let latest: HashMap<u64, crate::review::Event> = reviews
+        .iter()
+        .filter_map(|(id, log)| log.last().map(|e| (*id, e.clone())))
+        .collect();
+    let mut rows: Vec<Task> = live.values().cloned().collect();
+    crate::review::apply(&latest, &mut rows);
+    for t in rows {
+        live.insert(t.id, t);
+    }
+
     // The replay must end where the trunk is; say so when it does not.
     for (f, name) in fs.iter().zip(names) {
         let real = repo.committed_file(name)?.unwrap_or_default();

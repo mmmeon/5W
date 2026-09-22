@@ -1,6 +1,7 @@
 use crate::bail;
 use crate::git;
 use crate::queue::{self, Kind, State, Task};
+use crate::review;
 use crate::store::{self, Repo};
 use crate::util::{Res, Sty, parse_id, short, truncate};
 use std::collections::HashSet;
@@ -175,7 +176,10 @@ struct Q<'a> {
 
 impl<'a> Q<'a> {
     fn load(repo: &'a Repo) -> Res<Q<'a>> {
-        let tasks = queue::parse(&repo.load()?);
+        let mut tasks = queue::parse(&repo.load()?);
+        // The file holds a row's birth and its death; its review ref holds what
+        // happened in between (`review`).
+        review::overlay(repo, &mut tasks);
         let archived = queue::parse(&repo.load_archive()?);
         let mut both = tasks.clone();
         both.extend(archived.iter().cloned());
@@ -1019,7 +1023,9 @@ pub struct Doctor {
 pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     let text = repo.load()?;
     let archive = repo.load_archive()?;
-    let tasks = queue::parse(&text);
+    let mut tasks = queue::parse(&text);
+    review::overlay(repo, &mut tasks);
+    let tasks = tasks;
     let archived = queue::parse(&archive);
     let mut problems = Vec::new();
     let mut say = |s: String| problems.push(s);
@@ -1124,7 +1130,30 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     if queue::unclosed_fence(&text) {
         say("a ``` fence is never closed — every task after it is invisible".into());
     }
+    // The review refs are the other half of the queue: one naming no row at all
+    // is a review nobody can answer.
+    let known: Vec<u64> = ids.iter().copied().collect();
+    for id in review::orphans(repo, &known) {
+        say(format!(
+            "{} names #{id}, which is in neither {} nor {}",
+            review::ref_name(id),
+            cfg.file,
+            cfg.archive
+        ));
+    }
     let mut notes = Vec::new();
+    // A row under review reads `[ ]` in the file: say how many are out, or the
+    // queue looks idle while branches wait. `review` names them; a count here
+    // costs the same whether three are out or three hundred.
+    let out = tasks.iter().filter(|t| t.state == State::Review).count();
+    if out > 0 {
+        notes.push(format!("{out} out for review — `{} review`", cfg.cmd_tasks));
+    }
+    for remote in review::unfetched_remotes(repo) {
+        notes.push(format!(
+            "{remote} is not fetched for review refs, so submitted work reads open here — `git config --add remote.{remote}.fetch \"+refs/5w/*:refs/5w/*\"`"
+        ));
+    }
     if let Some(store::Missed::Stale) = marker {
         notes.push(format!(
             "a missed-commit marker for {} is left over — any 5w write or `5w lint --staged` clears it",
@@ -1412,7 +1441,9 @@ fn submit(repo: &Repo, args: &[String]) -> Res<()> {
     submit_at(repo, t, &branch, &tip)
 }
 
-/// Submit `t` as `branch` at `tip`: the commit `submit` and `ci --event submit` share.
+/// Submit `t` as `branch` at `tip`: the event `submit` and `ci --event submit`
+/// share. It writes `refs/5w/review/<id>`, not a queue commit — the trunk keeps
+/// the row `[ ]` until it closes (`review::overlay`).
 pub fn submit_at(repo: &Repo, t: &Task, branch: &str, tip: &str) -> Res<()> {
     let id = t.id;
     if let Some(fix) = repo.origin_only_fix() {
@@ -1424,36 +1455,39 @@ pub fn submit_at(repo: &Repo, t: &Task, branch: &str, tip: &str) -> Res<()> {
         eprintln!("warning: {branch} has nothing {} lacks", repo.trunk);
     }
     warn_not_delegable(repo, t, "submit it");
+    // The row's own branch: field still binds, as it did when submit committed.
+    if let Some(b) = &t.branch
+        && *b != branch
+    {
+        bail!("#{id} names branch {b}, not {branch}");
+    }
+    let prev = review::last(repo, id);
+    if let Some(p) = &prev
+        && p.kind == review::Kind::Submit
+        && p.at.as_deref() == Some(tip)
+    {
+        bail!("#{id} is already submitted at {}", short(tip));
+    }
     // The full sha: a prefix is ambiguous once another object shares it, and could
     // name a different commit than the one submitted.
     let sha = tip.to_string();
-    let msg = format!("{}: submit #{id} for review", repo.cfg.commit_prefix);
-    let tasks_cmd = repo.cfg.cmd_tasks.clone();
-    store::transact(
+    review::record(
         repo,
-        |_| msg.clone(),
-        &[id],
-        |c| {
-            open_only(c, id, &tasks_cmd)?;
-            match &committed(c, id)?.branch {
-                Some(b) if *b != branch => bail!("#{id} now names branch {b}, not {branch}"),
-                _ => Ok(()),
-            }
+        &review::Event {
+            kind: review::Kind::Submit,
+            id,
+            branch: Some(branch.clone()),
+            at: Some(sha.clone()),
+            rework: None,
+            time: 0,
+            commit: String::new(),
         },
-        |f, _| {
-            f.queue.update(
-                id,
-                |l| {
-                    let l = queue::set_mark(l, State::Review);
-                    let l = queue::set_field(&l, Kind::Branch, Some(&branch));
-                    queue::set_field(&l, Kind::Submitted, Some(&sha))
-                },
-                None,
-                None,
-            )
-        },
+        prev.as_ref(),
     )?;
     println!("  #{id} submitted — {branch} at {}", short(&sha));
+    if let Some(h) = review::push_hint(repo, id) {
+        println!("{h}");
+    }
     Ok(())
 }
 
@@ -1684,18 +1718,46 @@ pub fn accept_one(
         None => format!("{}: accept #{id}", repo.cfg.commit_prefix),
     };
     let done = repo.cfg.done_section.clone();
-    let seen = (t.state, t.submitted.clone(), t.branch.clone());
+    // The row on the trunk, and the review ref beside it: the file says whether
+    // the task is still open, the ref says whether it is under review, and an
+    // accept has to find both as it read them.
+    let prev = review::last(repo, id);
+    // The row as the file has it, without the refs over it: the guard compares
+    // like with like, and the ref's own tip says whether the review moved on.
+    let filed = |t: &Task| (t.state, t.branch.clone(), t.via.clone());
+    let seen = queue::parse(&repo.committed()?.unwrap_or_default())
+        .iter()
+        .find(|f| f.id == id)
+        .map(filed);
+    let at = prev.as_ref().map(|p| p.commit.clone());
+    let sub = t.submitted.clone();
+    let branch = t.branch.clone();
     store::transact(
         repo,
         |_| msg.clone(),
         &[id],
         |c| {
             let c = committed(c, id)?;
-            if (c.state, c.submitted.clone(), c.branch.clone()) != seen {
+            if seen.is_some()
+                && (Some(filed(c)), review::last(repo, id).map(|p| p.commit))
+                    != (seen.clone(), at.clone())
+            {
                 bail!("#{id} differs on the trunk from what you read — look again");
             }
-            if c.state != State::Review && !force {
-                bail!("#{id} is not submitted on the trunk");
+            if c.state == State::Done {
+                bail!("#{id} is already closed");
+            }
+            // Submitted is what the trunk's row or the task's review ref says —
+            // never a working copy someone marked `[~]` by hand.
+            let submitted = c.state == State::Review
+                || review::last(repo, id).is_some_and(|e| e.kind == review::Kind::Submit);
+            if !submitted && !force {
+                bail!(
+                    "#{id} is not submitted: neither {} on {} nor {} says so",
+                    repo.cfg.file,
+                    repo.trunk,
+                    review::ref_name(id)
+                );
             }
             Ok(())
         },
@@ -1706,6 +1768,10 @@ pub fn accept_one(
                     let l = queue::set_mark(l, State::Done);
                     let l = queue::set_field(&l, Kind::Rework, None);
                     let l = queue::set_field(&l, Kind::Via, Some("review"));
+                    // The close is where the review lands in the file: the ref
+                    // carried `submitted:` while the row was `[ ]`.
+                    let l = queue::set_field(&l, Kind::Submitted, sub.as_deref());
+                    let l = queue::set_field(&l, Kind::Branch, branch.as_deref());
                     queue::set_field(&l, Kind::Reviewed, sha.as_deref())
                 },
                 Some(&done),
@@ -1786,31 +1852,26 @@ fn reject(repo: &Repo, args: &[String]) -> Res<()> {
         ),
         State::Review => {}
     }
-    let msg = format!("{}: reject #{id}", repo.cfg.commit_prefix);
-    store::transact(
+    // A verdict is a review event, not a queue commit: the row never left `[ ]`.
+    let prev = review::last(repo, id);
+    let branch = prev.as_ref().and_then(|p| p.branch.clone());
+    review::record(
         repo,
-        |_| msg.clone(),
-        &[id],
-        |c| {
-            if committed(c, id)?.state != State::Review {
-                bail!("#{id} is not submitted on the trunk");
-            }
-            Ok(())
+        &review::Event {
+            kind: review::Kind::Reject,
+            id,
+            branch,
+            at: None,
+            rework: Some(reason.trim().to_string()),
+            time: 0,
+            commit: String::new(),
         },
-        |f, _| {
-            f.queue.update(
-                id,
-                |l| {
-                    let l = queue::set_mark(l, State::Open);
-                    let l = queue::set_field(&l, Kind::Submitted, None);
-                    queue::set_field(&l, Kind::Rework, Some(reason.trim()))
-                },
-                None,
-                None,
-            )
-        },
+        prev.as_ref(),
     )?;
     println!("  #{id} sent back");
+    if let Some(h) = review::push_hint(repo, id) {
+        println!("{h}");
+    }
     Ok(())
 }
 
@@ -2093,10 +2154,11 @@ fn split(repo: &Repo, args: &[String]) -> Res<()> {
     Ok(())
 }
 
-/// The write commands `batch` takes: the ones that edit named rows.
-const BATCH_COMMANDS: &[&str] = &[
-    "add", "set", "submit", "accept", "reject", "done", "open", "reopen",
-];
+/// The write commands `batch` takes: the ones that edit named rows. `submit`
+/// and `reject` are not among them — they write `refs/5w/review/<id>` and
+/// commit nothing, so a batch would have nothing to hold and could not take
+/// them back when a later line refuses.
+const BATCH_COMMANDS: &[&str] = &["add", "set", "accept", "done", "open", "reopen"];
 
 /// Several queue edits in one commit — one signature for a round of review.
 /// Each stdin line is a write command as it would follow `5w`; each runs with
@@ -2118,6 +2180,11 @@ fn batch(repo: &Repo, args: &[String]) -> Res<()> {
         let words = split_words(l).map_err(|e| format!("batch line {at}: {e}"))?;
         let Some(cmd) = words.first() else { continue };
         if !BATCH_COMMANDS.contains(&cmd.as_str()) {
+            if cmd == "submit" || cmd == "reject" {
+                bail!(
+                    "batch line {at}: {cmd} writes a review ref, not a queue commit — run it on its own, there is no commit to batch"
+                );
+            }
             bail!(
                 "batch line {at}: {cmd} is not a batch edit (takes {})",
                 BATCH_COMMANDS.join(" ")

@@ -3312,17 +3312,26 @@ fn ci_events_submit_and_accept_a_change_request() {
     let b = ci_clone(&r, &forge, "ci-b");
 
     let head = tip(&ci, "origin/a/x");
+    let before = tip(&ci, "main");
     let out = r.ok(&ci, &submit);
     assert!(out.contains("#1 submitted — a/x at"), "{out}");
-    assert!(row(&ci).starts_with("- [~] #1") && row(&ci).ends_with(&format!(" submitted:{head}")));
-    // A re-run is a no-op, not an error, and commits nothing.
-    let before = tip(&ci, "main");
-    assert!(r.ok(&ci, &submit).contains("#1 already submitted at"));
+    // The submit is the review ref: the trunk and its row are untouched, and
+    // the job pushes the ref as it would push the trunk.
     assert_eq!(tip(&ci, "main"), before);
-    r.git(&ci, &["push", "-q", "origin", "main"]);
+    assert!(row(&ci).starts_with("- [ ] #1"), "{}", row(&ci));
+    assert!(
+        r.git(&ci, &["log", "-1", "--format=%B", "refs/5w/review/1"])
+            .contains(&format!("At: {head}"))
+    );
+    assert!(out.contains("git push origin refs/5w/review/1"), "{out}");
+    // A re-run is a no-op, not an error, and moves nothing.
+    let ref_before = tip(&ci, "refs/5w/review/1");
+    assert!(r.ok(&ci, &submit).contains("#1 already submitted at"));
+    assert_eq!(tip(&ci, "refs/5w/review/1"), ref_before);
+    r.git(&ci, &["push", "-q", "origin", "refs/5w/review/1"]);
 
-    // A second job raced it: its push is refused; it re-fetches and re-runs, a no-op.
-    // (A second later: in the same second both jobs would write the identical commit.)
+    // A second job raced it: its push is refused, since its own event chains
+    // onto nothing; it re-fetches and re-runs, a no-op.
     let mut c = Command::new(bin5w());
     c.args(submit).current_dir(&b);
     env(&mut c, &r.root);
@@ -3333,20 +3342,20 @@ fn ci_events_submit_and_accept_a_change_request() {
             .success()
     );
     let o = Command::new("git")
-        .args(["push", "-q", "origin", "main"])
+        .args(["push", "-q", "origin", "refs/5w/review/1"])
         .current_dir(&b)
         .output()
         .unwrap();
     assert!(!o.status.success(), "the racing push must not fast-forward");
-    r.git(&b, &["fetch", "-q", "origin", "+main:main"]);
+    r.git(&b, &["fetch", "-q", "origin"]);
     assert!(r.ok(&b, &submit).contains("already submitted"));
-    assert_eq!(tip(&b, "main"), before);
 
     // Rejected; the job re-run at the rejected head does not resubmit it.
     r.ok(&ci, &["reject", "1", "no"]);
     let out = r.ok(&ci, &submit);
     assert!(out.contains("#1 was rejected at"), "{out}");
     assert!(row(&ci).starts_with("- [ ] #1"));
+    assert!(r.ok(&ci, &["show", "1"]).contains("no"));
     // A new commit on the change request submits it again.
     r.commit_in(&wt, "f", "2\n");
     r.git(&r.main, &["push", "-q", fp, "a/x"]);
