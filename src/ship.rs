@@ -469,8 +469,20 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     let tip = git::rev(p, &format!("refs/heads/{branch}")).ok_or("cannot resolve branch")?;
     let trunk_sha = git::rev(p, &format!("refs/heads/{trunk}")).ok_or("cannot resolve trunk")?;
 
+    // The record a close carries under the gate, built before anything moves:
+    // after the fast-forward a refusal would leave the code landed.
+    let gating = repo.cfg.gate_trunk || record;
+    // Folding the close into the landing (#36, #136): only a squash can, since
+    // a fast-forward lands a commit that already exists and cannot be given a
+    // queue edit. Not under the gate either — there the record is by definition
+    // the commit after the landing, carrying `Landed: <base>..<its parent>`,
+    // and a commit cannot name itself. So the gate keeps two, which is what it
+    // asks for; ungated, a task costs the trunk one commit (`lint::is_landing`).
+    let folding = squash && closing.is_some() && !gating;
+
     // --- squash: build the commit, move nothing yet --------------------------------------
     let mut land = tip.clone();
+    let mut folded = false;
     if squash {
         let count: usize = git::count(p, &format!("{trunk_sha}..{tip}"))?
             .parse()
@@ -495,7 +507,23 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
                 who.next().unwrap_or(""),
                 who.next().unwrap_or(""),
             );
-            let tree = git::tree_of(p, &tip)?;
+            let mut tree = git::tree_of(p, &tip)?;
+            // The close goes in this tree, not in a commit after it: one commit
+            // that lands the change and closes the row it belongs to.
+            if folding && let Some(id) = closing {
+                // No trailer: folding is only for an ungated ship, and the
+                // trailer is the gate's record.
+                let edit = crate::tasks::accept_one(repo, id, Some(&tip), false, None, true)?;
+                if let Some((q, a)) = edit {
+                    tree = git::tree_with(
+                        p,
+                        &repo.common,
+                        &tree,
+                        &[(&repo.cfg.file, &q), (&repo.cfg.archive, &a)],
+                    )?;
+                    folded = true;
+                }
+            }
             land = git::commit_tree(
                 p,
                 &tree,
@@ -510,9 +538,6 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         }
     }
 
-    // The record a close carries under the gate, built before anything moves:
-    // after the fast-forward a refusal would leave the code landed.
-    let gating = repo.cfg.gate_trunk || record;
     let trailer = match closing.is_some() && gating {
         true => Some(format!(
             "Landed: {trunk_sha}..{land}\nChange: {}",
@@ -550,12 +575,21 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         println!("ship: squashed into {}", short(&land));
     }
     let mut landed = land.clone();
-    if let Some(id) = closing {
+    if let (true, Some(id)) = (folded, closing) {
+        // The close is in the landing: nothing to commit after it. The review
+        // ref ends here rather than inside the accept, because until the
+        // fast-forward above it was still in flight.
+        crate::tasks::end_review_after_landing(repo, id);
+        println!(
+            "  #{id} accepted at {} — closed in the landing",
+            short(&tip)
+        );
+    } else if let Some(id) = closing {
         // The close goes on top of the code, so the trunk never moved under the
         // branch and what it records as reviewed is on the trunk. Under the gate
         // this very commit is the landing record: one commit, not two.
-        match crate::tasks::accept_one(repo, id, Some(&tip), false, trailer.as_deref()) {
-            Ok(()) => {
+        match crate::tasks::accept_one(repo, id, Some(&tip), false, trailer.as_deref(), false) {
+            Ok(_) => {
                 landed = git::rev(p, &format!("refs/heads/{trunk}")).unwrap_or(landed);
                 if gating && !git::is_ancestor(p, &tip, &land) {
                     println!(

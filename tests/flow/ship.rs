@@ -602,3 +602,102 @@ fn ship_accepted_stops_after_a_branch_renames_what_the_gate_reads() {
     assert!(ok, "{out}\n{err}");
     assert!(!r.main.join("code").exists());
 }
+
+/// #36's option (a), taken in #136: a squashed ship puts the close in the
+/// landing commit's own tree, so a task costs the trunk one commit — the row's
+/// birth — and the landing is its death. `lint` allows that one mixed shape and
+/// nothing else.
+#[test]
+fn a_squashed_ship_closes_the_row_in_its_landing_and_costs_the_trunk_one_commit() {
+    let r = Repo::new("foldclose");
+    let trunk_commits = |r: &Repo| -> usize {
+        r.git(&r.main, &["log", "--format=%s", "main"])
+            .lines()
+            .filter(|s| s.starts_with("chore(tasks)"))
+            .count()
+    };
+    let before = trunk_commits(&r);
+    r.ok(&r.main, &["add", "a change", "--body", "in the add commit"]);
+    r.ok(&r.main, &["wt", "new", "feat/x"]);
+    let wt = r.wt("feat/x");
+    r.commit_in(&wt, "f", "a\n");
+    r.ok(&wt, &["submit", "1", "feat/x"]);
+    r.ok(&r.main, &["reject", "1", "again"]);
+    r.commit_in(&wt, "f", "a\nb\n");
+    r.ok(&wt, &["submit", "1", "feat/x"]);
+    let out = r.ok(&r.main, &["ship", "--squash", "feat/x"]);
+    assert!(out.contains("closed in the landing"), "{out}");
+
+    // One chore commit for the whole task: the add. The landing carries the
+    // close, and no `chore(tasks): accept` follows it.
+    assert_eq!(
+        trunk_commits(&r) - before,
+        1,
+        "{}",
+        r.git(&r.main, &["log", "--format=%s", "main"])
+    );
+    let head = r.git(&r.main, &["log", "-1", "--format=%s", "main"]);
+    assert!(!head.starts_with("chore(tasks)"), "{head}");
+
+    // The row reads exactly as a separate accept would have left it.
+    let show = r.ok(&r.main, &["show", "1"]);
+    assert!(
+        show.contains("[done]") && show.contains("via:review"),
+        "{show}"
+    );
+    assert!(show.contains("reviewed at"), "{show}");
+    // And the landing commit is the one that changed the file.
+    let touched = r.git(&r.main, &["show", "--name-only", "--format=", "main"]);
+    assert!(
+        touched.contains("TASKS.md") && touched.contains('f'),
+        "{touched}"
+    );
+    // lint accepts it, and the review ref ended with the row.
+    r.ok(&r.main, &["lint", "main~1..main"]);
+    r.ok(&r.main, &["doctor"]);
+    assert_eq!(
+        r.git(
+            &r.main,
+            &["for-each-ref", "--format=%(refname)", "refs/5w/review/"]
+        ),
+        ""
+    );
+}
+
+/// The landing is the *only* mixed commit allowed: code beside a queue edit
+/// that is not one row closing `via:review` is still its own commit (#36's
+/// guarantee — a queue commit cannot quietly carry a peer's row).
+#[test]
+fn lint_still_refuses_code_beside_any_queue_edit_that_is_not_a_landing() {
+    let r = Repo::new("foldguard");
+    for t in ["one", "two"] {
+        r.ok(&r.main, &["add", t]);
+    }
+    let edit = |r: &Repo, f: &dyn Fn(&str) -> String| {
+        let p = r.main.join("TASKS.md");
+        let s = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(&p, f(&s)).unwrap();
+        std::fs::write(r.main.join("code.rs"), "fn main() {}\n").unwrap();
+        r.git(&r.main, &["add", "-A"]);
+    };
+    // A plain re-field beside code.
+    edit(&r, &|s| s.replace("- [ ] #1", "- [ ] #1 @moved"));
+    let out = r.fails(&r.main, &["lint", "--staged"]);
+    assert!(out.contains("a queue edit is its own commit"), "{out}");
+    r.git(&r.main, &["reset", "-q", "--hard"]);
+
+    // Two rows closing at once beside code: a landing closes the one it lands.
+    let sha = "a".repeat(40);
+    edit(&r, &|s| {
+        s.replace(
+            "- [ ] #1",
+            &format!("- [x] #1 branch:b/1 via:review reviewed:{sha}"),
+        )
+        .replace(
+            "- [ ] #2",
+            &format!("- [x] #2 branch:b/2 via:review reviewed:{sha}"),
+        )
+    });
+    let out = r.fails(&r.main, &["lint", "--staged"]);
+    assert!(out.contains("a queue edit is its own commit"), "{out}");
+}

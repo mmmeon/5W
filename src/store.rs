@@ -1457,6 +1457,24 @@ pub fn transact(
     write(repo, &old, checkout.as_deref(), &q, &a, &plan)
 }
 
+/// What an edit would leave the committed queue and archive holding, computed
+/// under the lock and not written. `ship --squash` bakes these into the landing
+/// commit's tree instead of committing them after it, so the landing and the
+/// close it carries are one commit (#36, #136). The lock is released on return:
+/// what makes that safe is that the landing updates the trunk with a
+/// compare-and-swap against the sha read here, so a trunk that moved meanwhile
+/// loses the race and nothing is written.
+pub fn preview(
+    repo: &Repo,
+    ids: &[u64],
+    guard: impl Fn(Option<&queue::Task>) -> Res<()>,
+    op: impl Fn(&mut Files, &Ctx) -> Res<()>,
+) -> Res<(String, String)> {
+    let (_lock, _old, _checkout, q, a) = begin(repo)?;
+    let plan = plan(repo, &q, &a, |_| String::new(), ids, guard, op)?;
+    Ok((plan.new_q, plan.new_a))
+}
+
 /// The rows an edit changes or moves to another section between two copies of
 /// the queue and its archive, as lint reads a batch: a line rewritten to say
 /// the same is no change.

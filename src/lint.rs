@@ -138,14 +138,15 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
                 merge(repo, &parents, &new, &staged_entry, "staged", &mut problems);
                 return report(problems);
             }
+            let head = git::rev(&repo.cwd, "HEAD");
             shape(
                 repo,
                 &files,
                 git::current_branch(&repo.cwd).as_deref(),
                 "staged",
+                is_landing(&at_rev(repo, head.as_deref()), &new),
                 &mut problems,
             );
-            let head = git::rev(&repo.cwd, "HEAD");
             links(
                 repo,
                 |name| head.as_deref().and_then(|h| tree_entry(repo, h, name)),
@@ -248,14 +249,15 @@ pub fn commits_on(
         if !touches_queue(&repo.cfg, &files) {
             continue;
         }
+        let parent = git::rev(&repo.cwd, &format!("{c}^"));
         shape(
             repo,
             &files,
             on_trunk(c).then_some(repo.trunk.as_str()),
             short,
+            is_landing(&at_rev(repo, parent.as_deref()), &at_rev(repo, Some(c))),
             problems,
         );
-        let parent = git::rev(&repo.cwd, &format!("{c}^"));
         links(
             repo,
             |name| parent.as_deref().and_then(|p| tree_entry(repo, p, name)),
@@ -1022,8 +1024,44 @@ fn touches_queue(cfg: &Config, files: &[&str]) -> bool {
     files.iter().any(|f| *f == cfg.file || *f == cfg.archive)
 }
 
-/// A queue edit is its own commit, on the trunk.
-fn shape(repo: &Repo, files: &[&str], branch: Option<&str>, at: &str, out: &mut Vec<String>) {
+/// The one commit that may carry code and a queue edit together: a `ship
+/// --squash` landing closing the row it lands. Exactly one row changes, from
+/// open or submitted to `[x] via:review` with `reviewed:` a sha, and no other
+/// row is added, dropped or touched — the close of the very change in the
+/// commit. Anything else mixing the two is still refused, because the guarantee
+/// being kept is that a queue commit cannot quietly carry an edit to a peer's
+/// row (#36, #136).
+fn is_landing(old: &Snap, new: &Snap) -> bool {
+    let ((oq, oa), (nq, na)) = (old.tasks(), new.tasks());
+    let (before, after) = ([oq, oa].concat(), [nq, na].concat());
+    let (before, after) = (queue::by_id(&before), queue::by_id(&after));
+    // No row appears or disappears: a landing closes one, it adds none.
+    if before.len() != after.len() || before.keys().any(|id| !after.contains_key(id)) {
+        return false;
+    }
+    let mut touched = queue::changed_ids(&before, &after);
+    touched.extend(queue::moved_ids(&before, &after));
+    let [id] = touched.into_iter().collect::<Vec<_>>()[..] else {
+        // No row changed, or more than one: judged as any queue commit is.
+        return false;
+    };
+    let (o, n) = (before[&id], after[&id]);
+    o.state != State::Done
+        && n.state == State::Done
+        && n.via.as_deref() == Some("review")
+        && is_sha(n.reviewed.as_deref())
+}
+
+/// A queue edit is its own commit, on the trunk — except the one landing shape
+/// `is_landing` allows.
+fn shape(
+    repo: &Repo,
+    files: &[&str],
+    branch: Option<&str>,
+    at: &str,
+    landing: bool,
+    out: &mut Vec<String>,
+) {
     let cfg = &repo.cfg;
     let others: Vec<&&str> = files
         .iter()
@@ -1034,7 +1072,7 @@ fn shape(repo: &Repo, files: &[&str], branch: Option<&str>, at: &str, out: &mut 
                 && **f != "PROTOCOL.md"
         })
         .collect();
-    if !others.is_empty() {
+    if !others.is_empty() && !landing {
         out.push(format!(
             "{at}: a queue edit is its own commit — also touches {}",
             others

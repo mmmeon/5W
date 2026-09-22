@@ -1180,7 +1180,7 @@ fn accept_event(
                     );
                 }
             }
-            crate::tasks::accept_one(repo, id, Some(&reviewed), false, None)?
+            crate::tasks::accept_one(repo, id, Some(&reviewed), false, None, false).map(|_| ())?
         }
     }
     Ok(())

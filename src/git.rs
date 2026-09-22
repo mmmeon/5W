@@ -1465,6 +1465,30 @@ pub fn write_tree(dir: &Path, env: &[(&str, &str)]) -> Res<String> {
     indexed(dir, &["write-tree"], env)
 }
 
+/// `base`'s tree with each named path replaced by a blob of the text given —
+/// a tree built without touching any checkout, which `ship --squash` uses to
+/// put a queue edit in the landing commit it is about to write. `common` is
+/// where the private index goes; it is removed whatever happens.
+pub fn tree_with(dir: &Path, common: &Path, base: &str, files: &[(&str, &str)]) -> Res<String> {
+    let index = common.join(format!("5w-tree-index{}", std::process::id()));
+    let idx = index.to_string_lossy().into_owned();
+    let env = [("GIT_INDEX_FILE", idx.as_str())];
+    let out = (|| -> Res<String> {
+        read_tree(dir, base, &env)?;
+        for (name, text) in files {
+            let o = write_blob(dir, text)?;
+            if !o.ok {
+                return Err(format!("git hash-object: {}", o.stderr.trim()));
+            }
+            let blob = o.stdout.trim();
+            update_index_add(dir, &format!("100644,{blob},{name}"), &env)?;
+        }
+        write_tree(dir, &env)
+    })();
+    let _ = std::fs::remove_file(&index);
+    out
+}
+
 /// The version-control system's own version line, for a bug report; a fixed
 /// string when it cannot be asked. The only operation that needs no repository.
 pub fn version() -> String {

@@ -470,6 +470,12 @@ fn warn_not_delegable(repo: &Repo, t: &Task, what: &str) {
     }
 }
 
+/// `ship` folding the close into its landing settles the row there, so the
+/// review ends there too (`accept_one`'s `fold` leaves it alone).
+pub fn end_review_after_landing(repo: &Repo, id: u64) {
+    end_review(repo, id);
+}
+
 /// End `id`'s review once the row that settles it is committed. A move that
 /// fails is said and not fatal: the row is what counts, and `doctor` reports the
 /// ref left over.
@@ -1741,25 +1747,32 @@ fn accept(repo: &Repo, args: &[String]) -> Res<()> {
     if ids.len() > 1 && !store::batching() {
         return store::batch(repo, || {
             for &id in &ids {
-                accept_one(repo, id, at.as_deref(), force, None)
+                accept_one(repo, id, at.as_deref(), force, None, false)
+                    .map(|_| ())
                     .map_err(|e| format!("{e}; nothing accepted"))?;
             }
             Ok(())
         });
     }
     for &id in &ids {
-        accept_one(repo, id, at.as_deref(), force, None)?;
+        accept_one(repo, id, at.as_deref(), force, None, false)?;
     }
     Ok(())
 }
 
+/// Accept #`id`. With `fold`, the queue edit is computed and returned instead
+/// of committed: `ship --squash` puts it in the landing commit's tree, so the
+/// landing and the close are one commit (#136). Everything judged before the
+/// write — the reviewed commit, the guards, the review ref — is judged the same
+/// either way.
 pub fn accept_one(
     repo: &Repo,
     id: u64,
     at: Option<&str>,
     force: bool,
     trailer: Option<&str>,
-) -> Res<()> {
+    fold: bool,
+) -> Res<Option<(String, String)>> {
     let tasks = &repo.cfg.cmd_tasks;
     let q = Q::load(repo)?;
     let t = q.get(id)?;
@@ -1842,53 +1855,56 @@ pub fn accept_one(
     let at = prev.as_ref().map(|p| p.commit.clone());
     let sub = t.submitted.clone();
     let branch = t.branch.clone();
-    store::transact(
-        repo,
-        |_| msg.clone(),
-        &[id],
-        |c| {
-            let c = committed(c, id)?;
-            if seen.is_some()
-                && (Some(filed(c)), review::last(repo, id).map(|p| p.commit))
-                    != (seen.clone(), at.clone())
-            {
-                bail!("#{id} differs on the trunk from what you read — look again");
-            }
-            if c.state == State::Done {
-                bail!("#{id} is already closed");
-            }
-            // Submitted is what the trunk's row or the task's review ref says —
-            // never a working copy someone marked `[~]` by hand.
-            let submitted = c.state == State::Review
-                || review::last(repo, id).is_some_and(|e| e.kind == review::Kind::Submit);
-            if !submitted && !force {
-                bail!(
-                    "#{id} is not submitted: neither {} on {} nor {} says so",
-                    repo.cfg.file,
-                    repo.trunk,
-                    review::ref_name(id)
-                );
-            }
-            Ok(())
-        },
-        |f, _| {
-            f.queue.update(
-                id,
-                |l| {
-                    let l = queue::set_mark(l, State::Done);
-                    let l = queue::set_field(&l, Kind::Rework, None);
-                    let l = queue::set_field(&l, Kind::Via, Some("review"));
-                    // The close is where the review lands in the file: the ref
-                    // carried `submitted:` while the row was `[ ]`.
-                    let l = queue::set_field(&l, Kind::Submitted, sub.as_deref());
-                    let l = queue::set_field(&l, Kind::Branch, branch.as_deref());
-                    queue::set_field(&l, Kind::Reviewed, sha.as_deref())
-                },
-                Some(&done),
-                None,
-            )
-        },
-    )?;
+    let guard = |c: Option<&Task>| -> Res<()> {
+        let c = committed(c, id)?;
+        if seen.is_some()
+            && (Some(filed(c)), review::last(repo, id).map(|p| p.commit))
+                != (seen.clone(), at.clone())
+        {
+            bail!("#{id} differs on the trunk from what you read — look again");
+        }
+        if c.state == State::Done {
+            bail!("#{id} is already closed");
+        }
+        // Submitted is what the trunk's row or the task's review ref says —
+        // never a working copy someone marked `[~]` by hand.
+        let submitted = c.state == State::Review
+            || review::last(repo, id).is_some_and(|e| e.kind == review::Kind::Submit);
+        if !submitted && !force {
+            bail!(
+                "#{id} is not submitted: neither {} on {} nor {} says so",
+                repo.cfg.file,
+                repo.trunk,
+                review::ref_name(id)
+            );
+        }
+        Ok(())
+    };
+    let op = |f: &mut store::Files, _: &store::Ctx| -> Res<()> {
+        f.queue.update(
+            id,
+            |l| {
+                let l = queue::set_mark(l, State::Done);
+                let l = queue::set_field(&l, Kind::Rework, None);
+                let l = queue::set_field(&l, Kind::Via, Some("review"));
+                // The close is where the review lands in the file: the ref
+                // carried `submitted:` while the row was `[ ]`.
+                let l = queue::set_field(&l, Kind::Submitted, sub.as_deref());
+                let l = queue::set_field(&l, Kind::Branch, branch.as_deref());
+                queue::set_field(&l, Kind::Reviewed, sha.as_deref())
+            },
+            Some(&done),
+            None,
+        )
+    };
+    // Folding: the caller is `ship --squash`, which puts this edit in the
+    // landing commit's own tree rather than in a commit after it (#136). The
+    // row is not closed here, so the review ref is not ended here either — the
+    // caller does both once the landing is on the trunk.
+    if fold {
+        return store::preview(repo, &[id], guard, op).map(Some);
+    }
+    store::transact(repo, |_| msg.clone(), &[id], guard, op)?;
     // The row is the record from here: the review it closes is over.
     end_review(repo, id);
     println!(
@@ -1896,7 +1912,7 @@ pub fn accept_one(
         sha.map(|s| format!(" at {}", short(&s)))
             .unwrap_or_default()
     );
-    Ok(())
+    Ok(None)
 }
 
 /// `5w set <id> body <text|->`: the body, rewritten whole. `-` reads stdin, as

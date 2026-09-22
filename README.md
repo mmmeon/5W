@@ -340,7 +340,10 @@ Change: <the change id ship compared>
 Where ship closes the row it landed, that close **is** the record — one commit, not two: the same
 body under the subject `chore(tasks): accept #11`, differing from what landed in the queue files
 alone. The server holds it to every check below, and reads the row it names from its own tree, so
-the accept it carries is the accept the record stands on.
+the accept it carries is the accept the record stands on. This is why `--squash` does **not** fold
+the close into the landing under the gate: a record names its own parent in `Landed:`, and a commit
+cannot name itself. Gated, the close stays the commit after the landing, which is the commit the
+server is asking for.
 
 and `5w ci --ref refs/heads/<trunk>` — the pre-receive hook, a push job — reports every commit the
 push brings to the trunk that no record in the push covers. The record is where to look, not
@@ -418,6 +421,14 @@ touched, so a fast-forward git refuses leaves everything exactly as it was.
 **`--squash` cannot revert the trunk.** The squash commit is built from the branch's own tree and
 parented on the trunk _sha_ the branch was just verified against — never on the trunk by name, which
 is how a `reset --soft main` after main moved once deleted a row from the queue.
+
+**`--squash` closes the row in its own landing.** The squash is a commit `ship` builds, so the
+accept's queue edit goes in its tree rather than in a commit after it: a task costs the trunk one
+commit, the `chore(tasks): add` that started it, and the landing is its close (#36, #136). A plain
+fast-forward cannot do this — it lands a commit that already exists, and a branch carries no queue
+changes — so an unsquashed ship keeps the two, and so does a gated one (above). `5w lint` allows
+exactly this shape and no other mixture of queue and code: one row, open or submitted to
+`[x] via:review` with `reviewed:`, no other row touched.
 
 **`--sync` replays only the branch's own commits.** A child of a parent that landed by `--squash`,
 or was rebased as it shipped, still holds the parent's old commits, which are not on the trunk;
