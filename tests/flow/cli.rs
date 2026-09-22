@@ -336,3 +336,44 @@ fn symlinked_as_tasks_wt_ship() {
     assert!(c.output().unwrap().status.success());
     assert!(r.git(&r.main, &["branch", "--list", "x/y"]).contains("x/y"));
 }
+
+/// The usage block is read by agents, so it has to say what the commands do.
+/// `accept` takes several ids in one commit (#126) and `submit`/`reject` write
+/// `refs/5w/review/<id>` and commit nothing (#133) — help that says otherwise
+/// teaches the habit the queue's commit count is trying to lose.
+#[test]
+fn the_usage_block_matches_what_the_write_commands_actually_commit() {
+    let r = Repo::new("usagetruth");
+    let help = r.ok(&r.main, &["help"]);
+    assert!(
+        !help.contains("one commit each"),
+        "help still promises a commit per id: {help}"
+    );
+
+    // Several accepts: one commit, as the line now says.
+    for t in ["one", "two"] {
+        r.ok(&r.main, &["add", t]);
+    }
+    let before = r.git(&r.main, &["rev-list", "--count", "HEAD"]);
+    r.ok(&r.main, &["accept", "1", "2", "--force"]);
+    let after = r.git(&r.main, &["rev-list", "--count", "HEAD"]);
+    let made: i32 = after.parse::<i32>().unwrap() - before.parse::<i32>().unwrap();
+    assert_eq!(made, 1, "accept 1 2 made {made} commits");
+    assert_eq!(
+        r.git(&r.main, &["log", "-1", "--format=%s"]),
+        "chore(tasks): accept #1, accept #2"
+    );
+
+    // A submit commits nothing to the trunk, so the line must not claim it does.
+    r.ok(&r.main, &["add", "three"]);
+    r.ok(&r.main, &["wt", "new", "a/3"]);
+    r.commit_in(&r.wt("a/3"), "f3", "x\n");
+    let before = r.git(&r.main, &["rev-list", "--count", "HEAD"]);
+    r.ok(&r.main, &["submit", "3", "a/3"]);
+    r.ok(&r.main, &["reject", "3", "not yet"]);
+    assert_eq!(
+        r.git(&r.main, &["rev-list", "--count", "HEAD"]),
+        before,
+        "submit or reject committed to the trunk"
+    );
+}

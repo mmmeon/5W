@@ -23,12 +23,12 @@ read
   doctor                  check the file
   audit [--since <rev|date>] [--json]   how this repository has used 5W, from its history
 
-write (each commits itself to the trunk, and only itself)
+write (a queue edit commits itself to the trunk, and only itself)
   add <text> [fields] [--body <text>|-]   over-long text is split into title + body
   set <id> <area|level|lane|needs|branch|body> <value|->
-  submit <id> [branch]    worker: hand it back
-  accept <id>... [--at <rev>] [--force]   several ids: one commit each, stops at a refusal
-  reject <id> <reason>
+  submit <id> [branch]    worker: hand it back (writes the review ref, not a commit)
+  accept <id>... [--at <rev>] [--force]   several ids: one commit, stopping at a refusal
+  reject <id> <reason>    send it back (writes the review ref, not a commit)
   done <id> --<close>     close without review; flag per lane (--self, --decided)
   open <id>
   archive                 move closed tasks to the archive file
