@@ -17,6 +17,7 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
 - [ ] #8 Run the aarch64 release binary on real arm64 hardware @release !1 >manual
 - [ ] #132 Cut over to a release-only signing subkey: generate it, pin it, and stop the commit key signing releases @release !3 >restricted
   Owner decision, 2026-09-19, closing #50: yes, separate the keys. Today one [S] subkey, 3491A839212CC7DB (expires 2028-01-01), signs every commit, every tag and SHA256SUMS, so any text an agent gets signed as a commit message is a valid signature by the release key; #9's strict SHA256SUMS parsing mitigates that, a separate key removes the class. The work: generate a second [S] subkey on the owner's key, used for releases alone; update SIGNING_KEY.asc; point ci/sign-release.sh and ci/tag-release.sh at it while commit.gpgsign and user.signingkey keep the commit subkey; teach ci/install-5w.sh and self-update to accept only the release subkey; say in the README's Release binaries which key signs what. Nothing is owed to releases already out: v0.1.2 and v0.1.3 are signed by the commit key and simply stop verifying under the new pin, which needs no note and no fallback path (2026-09-19: this repository is 5W's only user and backwards compatibility carries no weight). Needs the YubiKey for generation and a release to prove the path end to end, so it pairs with the next version bump. Found reviewing #9; decided at #50.
+- [ ] #134 Found in review of #133: 5w init and update-files should add the review refspec, not just have doctor name it @queue !2
 
 ## Done
 
