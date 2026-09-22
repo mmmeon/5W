@@ -421,6 +421,26 @@ pub fn live_but_closed(repo: &Repo, closed: &[u64]) -> Vec<u64> {
     out
 }
 
+/// The fetch refspec a clone needs to see reviews at all.
+pub const FETCH_REFSPEC: &str = "+refs/5w/*:refs/5w/*";
+
+/// Give every remote that lacks it the refspec, and name the ones changed.
+/// `init` and `update-files` call this: `doctor` naming the fix is not the same
+/// as making it, and adding it by hand is the raw git a 5w command should
+/// absorb. Idempotent — a remote that already fetches the namespace is left
+/// alone, so a second run adds nothing and a remote added later is caught by the
+/// next one, or by `doctor`.
+pub fn fetch_reviews(repo: &Repo) -> Vec<String> {
+    let p = &repo.primary;
+    let mut done = Vec::new();
+    for r in unfetched_remotes(repo) {
+        if git::config_add(p, &format!("remote.{r}.fetch"), FETCH_REFSPEC).is_ok() {
+            done.push(r);
+        }
+    }
+    done
+}
+
 /// Review refs that name no row in the queue or the archive: `doctor`'s line.
 pub fn orphans(repo: &Repo, known: &[u64]) -> Vec<u64> {
     let mut out: Vec<u64> = latest(repo)

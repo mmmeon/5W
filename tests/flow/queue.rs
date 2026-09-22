@@ -216,6 +216,73 @@ fn closing_a_row_ends_its_review_and_reopening_leaves_it_open() {
     r.ok(&r.main, &["doctor"]);
 }
 
+/// `doctor` naming the refspec is not the same as setting it: `init` and
+/// `update-files` give every remote that lacks it the review refspec, so a
+/// fresh clone reads submitted work without anyone running raw git.
+#[test]
+fn init_and_update_files_give_a_remote_the_review_refspec() {
+    let r = Repo::new("refspecset");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    r.commit_in(&wt, "f", "1\n");
+    r.ok(&wt, &["submit", "1"]);
+
+    // A clone takes refs/heads alone, so #1 reads open and doctor says why.
+    let clone = clone_of(&r);
+    assert!(r.ok(&clone, &["ready"]).contains("#1"));
+    let spec = |at: &Path| r.git(at, &["config", "--get-all", "remote.origin.fetch"]);
+    assert!(!spec(&clone).contains("refs/5w"), "{}", spec(&clone));
+
+    // `init` on a repository that already adopted 5W still sets it: the files
+    // exist, so this is the path that returns early.
+    let out = r.ok(&clone, &["init"]);
+    assert!(
+        out.contains("remote.origin.fetch +refs/5w/*:refs/5w/*"),
+        "{out}"
+    );
+    assert!(
+        spec(&clone).contains("+refs/5w/*:refs/5w/*"),
+        "{}",
+        spec(&clone)
+    );
+    r.git(&clone, &["fetch", "-q", "origin"]);
+    assert!(r.ok(&clone, &["review", "--ids"]).contains('1'));
+    // The branch itself is not in this clone, which is doctor's problem, not
+    // the refspec's: the note about fetching is gone.
+    let out = r.fails(&clone, &["doctor"]);
+    assert!(!out.contains("not fetched for review refs"), "{out}");
+    assert!(out.contains("#1 is submitted on a/x"), "{out}");
+
+    // Idempotent: a second run adds no duplicate and says nothing.
+    let out = r.ok(&clone, &["init"]);
+    assert!(!out.contains("remote.origin.fetch"), "{out}");
+    assert_eq!(
+        spec(&clone)
+            .lines()
+            .filter(|l| l.contains("refs/5w"))
+            .count(),
+        1,
+        "{}",
+        spec(&clone)
+    );
+
+    // And `update-files` is where a clone that predates this catches up: take
+    // the refspec away again and let it put it back.
+    r.git(
+        &clone,
+        &["config", "--unset", "remote.origin.fetch", "refs/5w"],
+    );
+    assert!(!spec(&clone).contains("refs/5w"), "{}", spec(&clone));
+    let out = r.ok(&clone, &["update-files"]);
+    assert!(
+        out.contains("remote.origin.fetch (+refs/5w/*:refs/5w/*)"),
+        "{out}"
+    );
+    assert!(spec(&clone).contains("+refs/5w/*:refs/5w/*"));
+    assert!(r.ok(&clone, &["update-files"]).contains("up to date"));
+}
+
 /// A review ref is the whole record, so a clone that does not fetch the
 /// namespace reads submitted work as open — and a ref left behind by a row that
 /// never existed is a review nobody can answer.

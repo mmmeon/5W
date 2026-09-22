@@ -204,9 +204,10 @@ git push origin refs/5w/review/14 faces/header
 ```
 
 5W never pushes, here as anywhere: `submit` and `reject` print the push rather than refusing for
-want of one, and `doctor` names a remote whose refspecs leave `refs/5w/*` behind — in that clone
-every submitted task reads open. It also reports a ref naming no row. A queue edited by hand,
-without the tool, keeps the old path: `[~]` in the file still means submitted, and `PROTOCOL.md`
+want of one. Fetching is set up for you — `init` and `update-files` give every remote that lacks it
+`+refs/5w/*:refs/5w/*`, once each and idempotently — and `doctor` names one added since, because in
+a clone that leaves `refs/5w/*` behind every submitted task reads open. It also reports a ref
+naming no row. A queue edited by hand, without the tool, keeps the old path: `[~]` in the file still means submitted, and `PROTOCOL.md`
 carries both.
 
 ## What the gate guarantees
@@ -642,12 +643,13 @@ the job fetches the trunk as a local branch first (`git fetch origin +main:main`
 review refs with it, and **pushes back itself** what the event wrote: 5w never pushes.
 
 ```bash
-git config --add remote.origin.fetch '+refs/5w/*:refs/5w/*'   # once, in the job's clone
-git push origin refs/5w/review/14                             # after a submit or a reject
+5w init                            # sets +refs/5w/*:refs/5w/* on every remote that lacks it
+git push origin refs/5w/review/14  # after a submit or a reject
 ```
 
-`5w doctor` names a remote whose refspecs leave the review refs behind — in that clone every
-submitted task reads open.
+`5w init` and `5w update-files` set that refspec, so a fresh clone needs no raw git for it;
+`5w doctor` names a remote added since whose refspecs leave the review refs behind — in that clone
+every submitted task reads open.
 
 - **What is accepted** is `--at`, the approved commit, and only when it is `--head`, the change
   request's tip now, and contains the submitted commit. A push after the approval needs its own. The
@@ -1029,7 +1031,9 @@ A project using 5W drifts in three places, and each is covered:
 - **Files 5W installed.** PROTOCOL.md and the hooks carry the version that wrote them.
   `5w doctor` notes a stale or hand-edited copy and a pin older than the running binary;
   `5w update-files` rewrites them in the worktree you stand in (hooks in place), and `--pin` raises
-  `requires` — left uncommitted, to review like any change.
+  `requires` — left uncommitted, to review like any change. It also sets `+refs/5w/*:refs/5w/*` on
+  any remote missing it, as `init` does: local like the hooks, needing no commit, and without it
+  this clone reads every submitted task as open.
   **It replaces PROTOCOL.md only when that file says it came from an older 5w.** A stamp equal to
   this binary's is another build of the same version — a repository's own against a released one —
   and no stamp is a hand edit; either could hold the newer text, so it refuses, names what the

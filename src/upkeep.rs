@@ -242,6 +242,14 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
         }
     }
 
+    // Local like the hooks, and needed for the same reason: without it this
+    // clone reads every submitted task as open (`review`).
+    for r in crate::review::fetch_reviews(repo) {
+        changed.push(format!(
+            "remote.{r}.fetch ({})",
+            crate::review::FETCH_REFSPEC
+        ));
+    }
     for kind in ["pre-commit", "pre-receive"] {
         let path = hook_path(repo, kind)?;
         if let Ok(t) = fs::read_to_string(&path)

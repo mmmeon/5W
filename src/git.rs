@@ -836,6 +836,11 @@ pub fn config_set(dir: &Path, key: &str, value: &str) -> Res<()> {
     git(dir, &["config", key, value]).map(|_| ())
 }
 
+/// Add another value to a multi-valued config key, keeping the ones there.
+pub fn config_add(dir: &Path, key: &str, value: &str) -> Res<()> {
+    git(dir, &["config", "--add", key, value]).map(|_| ())
+}
+
 /// Drop a whole config section, if it is there.
 pub fn config_remove_section(dir: &Path, section: &str) {
     let _ = raw(dir, &["config", "--remove-section", section], &[], None);

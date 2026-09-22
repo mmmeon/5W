@@ -208,6 +208,16 @@ fn init(repo: &Repo) -> Res<()> {
         git::config_set(&repo.primary, "5w.trunk", &trunk)?;
         println!("init: git config 5w.trunk {trunk}");
     }
+    // A clone that does not fetch `refs/5w/*` reads every submitted task as
+    // open, because a review lives on a ref and nothing else (`review`). Set it
+    // before the early return below: a repository that adopted 5W before this
+    // still needs it, and `init` is idempotent.
+    for r in review::fetch_reviews(repo) {
+        println!(
+            "init: git config --add remote.{r}.fetch {}",
+            review::FETCH_REFSPEC
+        );
+    }
     let checkout = git::worktree_of(&repo.primary, &trunk)?;
     let p = checkout.as_ref().unwrap_or(&repo.primary);
     let mut created = Vec::new();
