@@ -6,7 +6,7 @@ than the change that was reviewed. One static binary, no dependencies, no daemon
 
 Built for a supervisor handing work to agents (or people) in parallel: the queue says what is ready
 and for whom, `delegate` prints the brief, workers `submit`, the supervisor `accept`s or `reject`s
-with a reason that travels into the next brief, and `ship` fast-forwards the trunk.
+with a reason that travels into the next brief, and `ship` lands it on the trunk as one commit.
 
 Extracted from the `bin/tasks`, `bin/wt` and `bin/ship` scripts of a research repo, where it ran
 several hundred tasks across forty-branch sessions. Every rule here was bought by a failure there;
@@ -109,7 +109,7 @@ cd "$(5w wt path faces/header)"
 5w submit 14                    # worker: hands it back; records the tip
 
 5w review                       # supervisor: diffstat, drift since submit, the checklist
-5w ship faces/header            # verify, fast-forward, close the row, clean up — or:
+5w ship faces/header            # verify, land one commit that closes the row, clean up — or:
 5w reject 14 the parser drops the | case    # back to open, reason attached
 5w accept 14                    # records the reviewed commit, to ship later
 ```
@@ -139,7 +139,7 @@ each exactly as `ship <branch>` would, and stops at the first refusal with the b
 and what already landed. The run reaches a server in one push, judged by the trunk's config before
 it: after a branch that changes `.5w.toml` the rest ship under the new config, recording landings
 if either gates the trunk, but a change to the trunk, queue file, archive or commit prefix stops
-the run there — push the trunk, then run it again. It takes `--sync`, `--squash` and
+the run there — push the trunk, then run it again. It takes `--sync`, `--ff` and
 `--discard-ignored` for every branch; not `-m` or `--force`, which belong to one branch.
 
 Where every commit is signed with a hardware key, a commit per edit is a touch per edit. `5w batch`
@@ -340,7 +340,7 @@ Change: <the change id ship compared>
 Where ship closes the row it landed, that close **is** the record — one commit, not two: the same
 body under the subject `chore(tasks): accept #11`, differing from what landed in the queue files
 alone. The server holds it to every check below, and reads the row it names from its own tree, so
-the accept it carries is the accept the record stands on. This is why `--squash` does **not** fold
+the accept it carries is the accept the record stands on. This is why a squash does **not** fold
 the close into the landing under the gate: a record names its own parent in `Landed:`, and a commit
 cannot name itself. Gated, the close stays the commit after the landing, which is the commit the
 server is asking for.
@@ -357,7 +357,7 @@ adds exactly what that commit added over the range's start — or, for a stacked
 landed parent's reviewed commit, by the rule above (the parent's branch may still be on the
 server). So a record naming another task, a wider or narrower range, or a change no accepted row
 records covers nothing; a hand-written one (`git commit --allow-empty`), for a landing made without ship,
-passes on the same terms. `--sync` and `--squash` change nothing here: the range is what landed,
+passes on the same terms. How it landed changes nothing here: the range is what landed,
 compared with the review as ship compared it, and several ships pushed at once are several records.
 Rebasing the trunk over a record (`git pull --rebase`) breaks it, since its range names the old
 commits; merge instead, or ship again.
@@ -374,7 +374,7 @@ commits; merge instead, or ship again.
   record counts for the judged commits it covers even when itself not judged (a push that turns
   the gate on, then off, lands the gate-off commit under a record made after it).
 - **The reviewed commit must be on the server.** Shipped as reviewed, it is what landed. After
-  `--sync` or `--squash` it is not on the trunk: keep its branch pushed, or push it with the trunk
+  `--sync` or a squash it is not on the trunk: keep its branch pushed, or push it with the trunk
   (`git push origin main <sha>:refs/5w/reviewed/11`) — ship names it.
 - **Only a `via:review` row lands under the gate.** `--force`, or a task closed without review,
   records no landing, and the push is refused. A row `--force` leaves submitted authorises nothing
@@ -415,18 +415,25 @@ extraction's output or a local database dies silently otherwise. Symlinks `wt` m
 named in `worktrees.disposable` (default `node_modules`, `target`, `.next`) are exempt;
 `--discard-ignored` accepts the loss.
 
-**The trunk moves first.** The fast-forward happens before the worktree is removed or the branch
-touched, so a fast-forward git refuses leaves everything exactly as it was.
+**The trunk moves first.** The fast-forward to what lands happens before the worktree is removed or
+the branch touched, so a fast-forward git refuses leaves everything exactly as it was.
 
-**`--squash` cannot revert the trunk.** The squash commit is built from the branch's own tree and
+**Ship squashes unless told `--ff`.** By default what lands is one commit: the branch's tree, its
+message composed from the branch's commits (or `-m`), and — ungated — the row's close in it, so the
+cheap shape is the one typing nothing gets (#138). A one-commit branch is rebuilt the same way when
+there is a close to fold; with nothing to fold it lands as it is. `--ff` (or `--no-squash`) lands
+the branch's own commits by fast-forward and closes the row in a commit after them — for a branch
+whose commits are meant to be read one by one on the trunk.
+
+**A squash cannot revert the trunk.** The squash commit is built from the branch's own tree and
 parented on the trunk _sha_ the branch was just verified against — never on the trunk by name, which
 is how a `reset --soft main` after main moved once deleted a row from the queue.
 
-**`--squash` closes the row in its own landing.** The squash is a commit `ship` builds, so the
+**A squash closes the row in its own landing.** The squash is a commit `ship` builds, so the
 accept's queue edit goes in its tree rather than in a commit after it: a task costs the trunk one
 commit, the `chore(tasks): add` that started it, and the landing is its close (#36, #136). A plain
 fast-forward cannot do this — it lands a commit that already exists, and a branch carries no queue
-changes — so an unsquashed ship keeps the two, and so does a gated one (above). `5w lint` allows
+changes — so `ship --ff` keeps the two, and so does a gated one (above). `5w lint` allows
 exactly this shape and no other mixture of queue and code: one row, open or submitted to
 `[x] via:review` with `reviewed:`, no other row touched, and nothing but the queue files different
 from the tree `reviewed:` names — so a close cannot ride in beside code that is not its branch's.
@@ -440,14 +447,18 @@ already there — and a push without it is refused naming the ref. Where `ship` 
 lint could check (a branch that landed under another task's change), it closes after the landing
 as before.
 
-**`--sync` replays only the branch's own commits.** A child of a parent that landed by `--squash`,
-or was rebased as it shipped, still holds the parent's old commits, which are not on the trunk;
-replaying them onto the trunk that has their change conflicts with itself. So when an accepted
-parent has landed (by the rule above: its branch gone, the trunk holding its version of every path
-it changed), `--sync` runs `git rebase --onto <trunk> <parent's reviewed commit>`. The reviewed
-commit is the parent's last known tip that the queue itself records, and the one the gate compares
-the child against; with no such parent the rebase is a plain `git rebase <trunk>`. The gate runs
-after the rebase as before, so cutting away a parent can never land less, or more, than was reviewed.
+**`--sync` replays only the branch's own commits.** A child of a parent that landed squashed — the
+default — or was rebased as it shipped, still holds the parent's old commits, which are not on the
+trunk; replaying them onto the trunk that has their change conflicts with itself. So when an
+accepted parent has landed (by the rule above: its branch gone, the trunk holding its version of
+every path it changed), `--sync` runs `git rebase --onto <trunk> <parent's reviewed commit>`. The
+reviewed commit is the parent's last known tip that the queue itself records, and the one the gate
+compares the child against; with no such parent the rebase is a plain `git rebase <trunk>`. The gate
+runs after the rebase as before, so cutting away a parent can never land less, or more, than was
+reviewed. The child's close still folds into its landing: `lint` measures the child's submitted
+commits from that same cut — the reviewed commit of a parent the queue records as landed, below
+the submitted tip, its paths held by the trunk — so what it trims is only code the trunk already
+has, and a row still cannot close beside code it never submitted.
 
 `--force` overrides the review gate only, never a safety check.
 
@@ -944,7 +955,7 @@ lists; `--full` lists more, `--json` everything.
 | `failures` | the last failure 5W recorded (`.git/5w/last-failure.md`) and the saved reports, sent or not | refusals and crashes agents met. Only the last failure is kept, so this is a pointer, not a rate |
 | `briefs` | the `delegate` brief of every open delegable task, in bytes and estimated tokens, largest first | a worker's context starts with its brief; the estimator is the benchmark's |
 
-**Cut: branches shipped without a task.** Ship fast-forwards the trunk and deletes the branch, so a
+**Cut: branches shipped without a task.** Ship lands the branch and deletes it, so a
 shipped branch's name survives nowhere 5W records — not in the commits, and in the reflog only
 locally and until it expires. Matching landed commits to `reviewed:` shas instead fails on every
 ship that rebased. A section built on either would be wrong in both directions, so there is none;
@@ -1055,7 +1066,7 @@ text). Differences in behaviour to know about:
 - `set` refuses closed tasks; `open` them first.
 - `ship` refuses when the worktree holds gitignored files it would delete (`--discard-ignored`).
 - A fenced example's id counts toward the next id, so no two lines ever share a number.
-- `ship` needs no cwd, needs no git-town, and can `--sync` and `--squash` itself.
+- `ship` needs no cwd, needs no git-town, can `--sync` itself, and squashes unless `--ff`.
 - `reject` requires the task to be submitted, takes the reason as the remaining arguments and accepts
   any character in it.
 - The branch scans that read rework notes, submissions and ids off every branch are gone: they

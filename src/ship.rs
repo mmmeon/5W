@@ -1,4 +1,4 @@
-//! ship — land a reviewed branch on the trunk by fast-forward.
+//! ship — land a reviewed branch on the trunk: one squashed commit, or `--ff`.
 //!
 //! Every refusal happens before anything irreversible, and names the command
 //! that fixes it. Beyond the shell version:
@@ -12,9 +12,10 @@
 //!   commit it reviewed; ship compares the patch-id of what the branch adds now
 //!   against what it added then. A clean rebase passes; a commit added after the
 //!   review does not.
-//! - **`--sync` rebases and `--squash` squashes**, the squash built with
-//!   `commit-tree` on the branch's own tree, parented on the trunk sha it was just
-//!   verified against — so it can never silently revert what the trunk gained.
+//! - **It squashes unless `--ff`**, and `--sync` rebases first. The squash is
+//!   built with `commit-tree` on the branch's own tree, parented on the trunk sha
+//!   it was just verified against — so it can never silently revert what the
+//!   trunk gained — and ungated it carries the row's close (#136).
 //! - **No git-town needed, and no cwd rule.** The fast-forward happens in
 //!   whichever worktree holds the trunk, or on the ref when none does.
 
@@ -27,11 +28,13 @@ use crate::wt;
 use std::collections::HashSet;
 
 pub const USAGE: &str = "\
-usage: 5w ship [<branch> | --accepted] [--sync] [--squash] [-m <message>] [--discard-ignored] [--force]
+usage: 5w ship [<branch> | --accepted] [--sync] [--ff] [-m <message>] [--discard-ignored] [--force]
 
   --accepted every accepted task's branch, bottom of each stack first; stops at the first refusal
   --sync     rebase the branch's own commits onto the trunk first, in its worktree
-  --squash   land one commit (message from -m, or composed from the branch's commits)
+  --ff       land the branch's own commits by fast-forward, the close after them
+             (default: one squashed commit that carries the close; --no-squash is --ff)
+  -m         the squash's message (default: composed from the branch's commits)
   --discard-ignored   delete gitignored files in the branch's worktree with it
   --force    override the review gate only — never the safety checks
 
@@ -60,11 +63,13 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         message: None,
         record: false,
     };
+    let (mut squash_flag, mut ff_flag) = (false, false);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--sync" => o.sync = true,
-            "--squash" => o.squash = true,
+            "--squash" => squash_flag = true,
+            "--ff" | "--no-squash" => ff_flag = true,
             "--force" => o.force = true,
             "--discard-ignored" => o.discard_ignored = true,
             "--accepted" => accepted = true,
@@ -86,8 +91,14 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         }
         i += 1;
     }
+    // A squash unless asked otherwise: it is the one shape that folds the close
+    // into the landing (#136, #138).
+    if squash_flag && ff_flag {
+        bail!("--ff and --squash contradict each other; squash is the default, so drop one");
+    }
+    o.squash = !ff_flag;
     if o.message.is_some() && !o.squash {
-        bail!("-m only applies with --squash");
+        bail!("-m names a squash's message; drop --ff, or drop -m");
     }
     if accepted {
         if branch.is_some() {
@@ -96,7 +107,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
             );
         }
         if o.message.is_some() {
-            bail!("-m would give every branch one message; drop it (--squash composes each)");
+            bail!("-m would give every branch one message; drop it (a squash composes each)");
         }
         if o.force {
             bail!("--accepted ships only accepted work; --force one branch by name");
@@ -487,7 +498,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             rows.iter()
                 .find(|t| t.id == id)
                 .and_then(|t| t.submitted.as_deref())
-                .and_then(|s| crate::lint::same_change(repo, Some(&trunk_sha), &tip, s))
+                .and_then(|s| crate::lint::same_change(repo, Some(&trunk_sha), &tip, s, &all))
                 == Some(true)
         });
 
@@ -498,7 +509,10 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         let count: usize = git::count(p, &format!("{trunk_sha}..{tip}"))?
             .parse()
             .unwrap_or(0);
-        if count > 1 {
+        // One commit is squashed too when the close can fold into it: rebuilt on
+        // the same parent with the queue edit in its tree. Otherwise a single
+        // commit lands as it is.
+        if count > 1 || (count == 1 && folding) {
             // Parent the squash on the exact trunk commit the branch was verified
             // against, by sha. Squashing onto `main` by name after main moved is
             // how a squash silently reverts what main gained.
@@ -919,7 +933,7 @@ pub fn landed_under(
 /// each accepted row whose branch is gone, whose reviewed commit is below
 /// `commit` but not on the trunk, and whose every changed path the trunk holds
 /// at that commit's version.
-fn landed_parents(
+pub(crate) fn landed_parents(
     repo: &Repo,
     all: &[queue::Task],
     commit: &str,
@@ -968,7 +982,7 @@ fn landed_parents(
 
 /// Where `--sync` rebases `branch` from: the reviewed commit of the nearest
 /// accepted parent that has landed (`landed_parents`), so only the branch's own
-/// commits are replayed — a parent landed by `--squash`, or rebased as it
+/// commits are replayed — a parent landed squashed, or rebased as it
 /// shipped, is not on the trunk as the commits the branch holds, and replaying
 /// those conflicts with itself. None: rebase as plain `git rebase <trunk>` does.
 ///

@@ -52,7 +52,7 @@ feedback about 5W itself
 
 branches
   wt <new|add|ls|path|rm|prune|link|install|setup|discard-copy>
-  ship [branch] [--sync] [--squash [-m msg]] [--discard-ignored] [--force]
+  ship [branch] [--sync] [--ff | -m msg] [--discard-ignored] [--force]
   init
 
 filters  @area !level >lane — or area:x level:n lane:x (no quoting)

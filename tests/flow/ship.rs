@@ -2,9 +2,9 @@
 
 use crate::common::*;
 
-/// The common path once nobody accepts first: the trunk never moves under the
-/// branch, so ship fast-forwards the submitted commit itself and commits the
-/// accept on top of what landed.
+/// `--ff` once nobody accepts first: the trunk never moves under the branch, so
+/// ship fast-forwards the submitted commit itself and commits the accept on top
+/// of what landed.
 #[test]
 fn ship_closes_a_submitted_task_after_the_fast_forward() {
     let r = Repo::new("shipcloses");
@@ -15,9 +15,9 @@ fn ship_closes_a_submitted_task_after_the_fast_forward() {
     r.ok(&wt, &["submit", "1"]);
     let before = r.git(&r.main, &["rev-parse", "main"]);
 
-    // No accept, and no --sync: the submit moved nothing, so ship fast-forwards
-    // what was submitted and closes the row on what landed.
-    let out = r.ok(&r.main, &["ship", "core/thing"]);
+    // No accept, and no --sync: the submit moved nothing, so ship --ff
+    // fast-forwards what was submitted and closes the row on what landed.
+    let out = r.ok(&r.main, &["ship", "--ff", "core/thing"]);
     assert!(out.contains("#1 accepted"), "{out}");
     assert!(r.main.join("thing.txt").exists());
     assert!(!wt.exists());
@@ -662,6 +662,110 @@ fn a_squashed_ship_closes_the_row_in_its_landing_and_costs_the_trunk_one_commit(
         ),
         ""
     );
+}
+
+/// #138: squash is the default, so the one-commit shape is what typing nothing
+/// gets — for a one-commit branch too, whose landing is rebuilt with the close
+/// in it. `--ff` keeps the branch's own commits, and the close after them.
+#[test]
+fn ship_with_no_flags_lands_one_commit_that_closes_the_row() {
+    let r = Repo::new("squashdefault");
+    r.ok(&r.main, &["add", "one commit"]);
+    r.ok(&r.main, &["add", "two commits"]);
+    r.ok(&r.main, &["add", "kept as is"]);
+    for (id, b, n) in [(1, "f/one", 1), (2, "f/two", 2), (3, "f/ff", 2)] {
+        r.ok(&r.main, &["wt", "new", b]);
+        let wt = r.wt(b);
+        for i in 0..n {
+            r.commit_in(&wt, &format!("{id}-{i}"), "x\n");
+        }
+        r.ok(&wt, &["submit", &id.to_string(), b]);
+    }
+    let count = || r.git(&r.main, &["rev-list", "--count", "main"]);
+
+    for b in ["f/one", "f/two"] {
+        let before: usize = count().trim().parse().unwrap();
+        // A sibling is behind once the first lands: --sync, as ever.
+        let out = r.ok(&r.main, &["ship", b, "--sync"]);
+        assert!(out.contains("closed in the landing"), "{out}");
+        let after: usize = count().trim().parse().unwrap();
+        assert_eq!(after - before, 1, "{b}: {out}");
+        let touched = r.git(&r.main, &["show", "--name-only", "--format=", "main"]);
+        assert!(touched.contains("TASKS.md"), "{b}: {touched}");
+        r.ok(&r.main, &["lint", "main~1..main"]);
+    }
+    let one = r.git(&r.main, &["log", "-1", "--format=%s", "main~1"]);
+    assert!(!one.starts_with("chore(tasks)"), "{one}");
+
+    // --ff: the branch's two commits (rebased by --sync), then the close.
+    let before: usize = count().trim().parse().unwrap();
+    r.ok(&r.main, &["ship", "--ff", "f/ff", "--sync"]);
+    let after: usize = count().trim().parse().unwrap();
+    assert_eq!(after - before, 3);
+    let landed = r.git(&r.main, &["log", "-3", "--format=%s", "main"]);
+    let landed: Vec<&str> = landed.lines().collect();
+    assert_eq!(landed[1..], ["edit 3-1", "edit 3-0"], "{landed:?}");
+    let close = r.git(&r.main, &["log", "-1", "--format=%s", "main"]);
+    assert!(close.starts_with("chore(tasks): accept #3"), "{close}");
+    for id in ["1", "2", "3"] {
+        let show = r.ok(&r.main, &["show", id]);
+        assert!(
+            show.contains("[done]") && show.contains("via:review"),
+            "{show}"
+        );
+    }
+    assert!(
+        r.fails(&r.main, &["ship", "--ff", "--squash", "f/x"])
+            .contains("--ff"),
+        "both spellings at once is refused"
+    );
+    assert!(
+        r.fails(&r.main, &["ship", "--ff", "-m", "x", "f/x"])
+            .contains("-m")
+    );
+}
+
+/// A stack under the default: the parent lands squashed with its close folded
+/// in, so the child still holds the parent's old commits. `--sync` cuts them
+/// away at the reviewed commit the fold recorded, and the child lands as one
+/// commit of its own.
+#[test]
+fn a_stack_ships_under_the_squash_default() {
+    let r = Repo::new("squashdefaultstack");
+    r.ok(&r.main, &["add", "bottom"]);
+    r.ok(&r.main, &["add", "top"]);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let a = r.wt("s/a");
+    r.commit_in(&a, "a", "one\n");
+    r.commit_in(&a, "a", "two\n");
+    r.ok(&a, &["submit", "1"]);
+    r.ok(&a, &["wt", "new", "s/b"]);
+    let b = r.wt("s/b");
+    r.commit_in(&b, "b", "b\n");
+    r.ok(&b, &["submit", "2"]);
+
+    r.ok(&r.main, &["ship", "s/a"]);
+    let out = r.refuses(&r.main, &["ship", "s/b"]);
+    assert!(out.contains("--sync"), "{out}");
+    let out = r.ok(&r.main, &["ship", "s/b", "--sync"]);
+    assert!(out.contains("closed in the landing"), "{out}");
+    assert_eq!(std::fs::read_to_string(r.main.join("a")).unwrap(), "two\n");
+    assert!(r.main.join("b").exists());
+    // init, adopt, add, add, then one landing each.
+    let log = r.git(&r.main, &["log", "--format=%s", "main"]);
+    assert_eq!(log.lines().count(), 6, "{log}");
+    assert_eq!(
+        log.lines().take(2).collect::<Vec<_>>(),
+        ["edit b", "edit a"]
+    );
+    for id in ["1", "2"] {
+        let show = r.ok(&r.main, &["show", id]);
+        assert!(
+            show.contains("[done]") && show.contains("via:review"),
+            "{show}"
+        );
+    }
+    r.ok(&r.main, &["lint", "main~2..main"]);
 }
 
 /// The landing is the *only* mixed commit allowed: code beside a queue edit

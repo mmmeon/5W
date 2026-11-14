@@ -1053,8 +1053,8 @@ enum Landing {
     Unread(String),
 }
 
-/// The one commit that may carry code and a queue edit together: a `ship
-/// --squash` landing closing the row it lands. Exactly one row changes, from
+/// The one commit that may carry code and a queue edit together: a squashed
+/// `ship` landing closing the row it lands. Exactly one row changes, from
 /// open or submitted to `[x] via:review` — mark, `rework:`, `via:`,
 /// `submitted:`, `branch:` and `reviewed:` only, as accept writes them; its
 /// title, body, `from:` and `answer:` stay — and no other row is added,
@@ -1077,8 +1077,8 @@ fn is_landing(
     differs: impl Fn(&str) -> Option<String>,
 ) -> Landing {
     let ((oq, oa), (nq, na)) = (old.tasks(), new.tasks());
-    let (before, after) = ([oq, oa].concat(), [nq, na].concat());
-    let (before, after) = (queue::by_id(&before), queue::by_id(&after));
+    let (before_rows, after_rows) = ([oq, oa].concat(), [nq, na].concat());
+    let (before, after) = (queue::by_id(&before_rows), queue::by_id(&after_rows));
     // No row appears or disappears: a landing closes one, it adds none.
     if before.len() != after.len() || before.keys().any(|id| !after.contains_key(id)) {
         return Landing::No;
@@ -1132,7 +1132,7 @@ fn is_landing(
     if !record.iter().any(|r| same(r, submitted)) {
         return Landing::No;
     }
-    match same_change(repo, parent, reviewed, submitted) {
+    match same_change(repo, parent, reviewed, submitted, &before_rows) {
         Some(true) => {}
         Some(false) => return Landing::No,
         None => return unread(format!("reviewed:{}", &reviewed[..reviewed.len().min(12)])),
@@ -1154,11 +1154,22 @@ fn is_landing(
 /// Whether `reviewed` is `submitted`, or the same change rebased: what `ship`
 /// lands for a submitted row, and so what a close folded into its landing may
 /// record (#136). `None` when either commit is not here.
+///
+/// The submitted side is measured from `parent` — or, for a stacked child
+/// whose parent landed squashed, from that parent's `reviewed:` in `tasks`:
+/// the very cut `ship --sync` replays the child from (`ship::landed_parents`).
+/// The child's submitted tip still holds the parent's old commits, which the
+/// trunk has only as the squash; measured from `parent` they count as the
+/// child's own and no rebase of the child matches. Only a cut the queue
+/// records as landed, below `submitted` and held by the trunk at `parent`,
+/// counts, so what it trims is code already on the trunk, never code the row
+/// did not submit.
 pub fn same_change(
     repo: &Repo,
     parent: Option<&str>,
     reviewed: &str,
     submitted: &str,
+    tasks: &[Task],
 ) -> Option<bool> {
     let p = &repo.primary;
     let git::Recorded::Commit(r) = git::recorded(p, reviewed) else {
@@ -1171,7 +1182,15 @@ pub fn same_change(
         return Some(true);
     }
     let base = parent?;
-    Some(git::change_id(p, base, &r).ok()? == git::change_id(p, base, &s).ok()?)
+    let ours = git::change_id(p, base, &r).ok()?;
+    if git::change_id(p, base, &s).ok()? == ours {
+        return Some(true);
+    }
+    let cuts = crate::ship::landed_parents(repo, tasks, &s, base, false).ok()?;
+    Some(
+        cuts.iter()
+            .any(|(_, cut)| git::change_id(p, cut, &s).is_ok_and(|theirs| theirs == ours)),
+    )
 }
 
 /// A queue edit is its own commit, on the trunk — except the one landing shape

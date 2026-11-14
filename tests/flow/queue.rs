@@ -121,8 +121,9 @@ fn a_rejected_and_resubmitted_task_costs_the_trunk_two_commits() {
     );
     assert!(!r.ok(&r.main, &["show", "1"]).contains("only half of it"));
 
-    // The ship lands the code and closes the row in one commit on top of it.
-    r.ok(&r.main, &["ship", "core/thing"]);
+    // A fast-forward ship lands the code and closes the row in one commit on
+    // top of it (the default squash folds even that in: ship.rs).
+    r.ok(&r.main, &["ship", "--ff", "core/thing"]);
     // The branch's two commits, and one queue commit on top of them.
     assert_eq!(count(), before + 4);
     let start = r.git(&r.main, &["rev-list", "--max-parents=0", "main"]);
