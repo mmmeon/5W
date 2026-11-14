@@ -479,7 +479,6 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
     // `refs/5w/review/<id>`, with their own times (`review`). Latency is
     // measured from the last submit before the close that answered it.
     let reviews = crate::review::all_logs(repo);
-    let mut submitted_at: HashMap<u64, i64> = HashMap::new();
     let mut blocked_since: HashMap<u64, i64> = HashMap::new();
     let mut with_needs: HashSet<u64> = HashSet::new();
     let mut fs = [File::default(), File::default()];
@@ -559,25 +558,11 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
         for n in after {
             let id = n.id;
             let prev = live.get(&id).map(|t| t.state);
-            let resubmit = prev == Some(State::Review)
-                && n.state == State::Review
-                && live[&id].submitted != n.submitted;
-            if n.state == State::Review && (prev != Some(State::Review) || resubmit) {
-                submitted_at.insert(id, c.time);
-            }
             if inside {
                 match (prev, n.state) {
-                    (Some(State::Review), State::Open) => {
-                        found
-                            .rejects
-                            .push((id, c.time, n.rework.clone().unwrap_or_default()))
-                    }
                     (Some(State::Open | State::Review), State::Done) => {
                         if n.via.as_deref() == Some("review")
-                            && let Some(s) = submitted_at
-                                .get(&id)
-                                .copied()
-                                .or_else(|| submitted_by(&reviews, id, c.time))
+                            && let Some(s) = submitted_by(&reviews, id, c.time)
                         {
                             found.accepts.push((id, c.time - s));
                         }
@@ -585,7 +570,7 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
                     (Some(State::Done), State::Open | State::Review) => found.reopens.push(id),
                     _ => {}
                 }
-                if resubmit || prev != Some(n.state) {
+                if prev != Some(n.state) {
                     found.touched.insert(id);
                 }
             }

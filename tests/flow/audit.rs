@@ -135,6 +135,62 @@ fn audit_reads_the_queue_history_and_writes_nothing() {
     );
 }
 
+/// Across the #133 cutover: a submit and a rejection written as queue commits
+/// on the trunk (as 5w did before review state moved to refs/5w/review/<id>),
+/// then the ref era. Audit reads review events from the refs alone, so the
+/// legacy rejection is not added to the ref's, and latency runs from the
+/// ref's last submit, not the trunk's stale one.
+#[test]
+fn audit_across_the_review_ref_cutover_counts_only_the_refs_events() {
+    let r = Repo::new("audit-cutover");
+    let at = |h: u32| format!("2026-01-01T{h:02}:00:00Z");
+    r.ok_at(&at(0), &["add", "parse the header"]);
+    r.ok(&r.main, &["wt", "new", "core/header"]);
+    let wt = r.wt("core/header");
+    r.commit_in(&wt, "header.rs", "one\n");
+    let tip = r.git(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let by_hand = |from: &str, to: &str, msg: &str, when: &str| {
+        let t = r.tasks().replace(from, to);
+        std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+        r.git(&r.main, &["add", "TASKS.md"]);
+        let mut c = Command::new("git");
+        c.args(["commit", "-q", "--no-verify", "-m", msg])
+            .current_dir(&r.main);
+        env(&mut c, &r.root);
+        c.env("GIT_COMMITTER_DATE", when)
+            .env("GIT_AUTHOR_DATE", when);
+        assert!(c.output().unwrap().status.success());
+    };
+    let line = r.line(1);
+    let submitted = format!(
+        "{} branch:core/header submitted:{tip}",
+        line.replace("[ ]", "[~]")
+    );
+    by_hand(
+        &line,
+        &submitted,
+        "chore(tasks): submit #1 for review",
+        &at(1),
+    );
+    let rejected = format!("{line} branch:core/header rework:\"legacy reason\"");
+    by_hand(&submitted, &rejected, "chore(tasks): reject #1", &at(2));
+
+    r.commit_in(&wt, "header.rs", "two\n");
+    r.ok_at(&at(3), &["submit", "1", "core/header"]);
+    r.ok_at(&at(4), &["reject", "1", "ref reason"]);
+    r.commit_in(&wt, "header.rs", "three\n");
+    r.ok_at(&at(6), &["submit", "1"]);
+    r.ok_at(&at(8), &["accept", "1"]);
+
+    let out = r.ok(&r.main, &["audit"]);
+    let has = |s: &str| assert!(out.contains(s), "want {s:?} in:\n{out}");
+    has("review 1 accepted · submit→accept median 2h00m · p90 2h00m · max 2h00m #1");
+    has("rework 1 rejections on 1 tasks · once 1");
+    has("  #1 2026-01-01 ref reason");
+    assert!(!out.contains("legacy reason"), "{out}");
+}
+
 #[test]
 fn audit_on_a_repository_with_no_history_is_an_empty_report() {
     let r = Repo::new("audit-empty");

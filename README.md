@@ -872,7 +872,9 @@ FIVEW_TOKENIZER='uvx -q --with tiktoken python -c "import sys, tiktoken; print(l
 `audit` reports how a repository has used 5W, from what 5W already records: nothing new is logged,
 no transcripts are read, and nothing is written. The queue's history is the record — the trunk's
 for a row's birth and its death, each task's review ref for the submits and rejections in between
-(*Review on a ref*), so a clone that does not fetch `refs/5w/*` reports no review times. Replaying
+(*Review on a ref*), so a clone that does not fetch `refs/5w/*` reports no review times. The refs
+are the only source: a submit or rejection written as a queue commit, as 5w did before review moved
+to refs, is not counted, so older history reports no review time for those rows. Replaying
 `TASKS.md` and `DONE.md` commit by commit gives the rest of each task's transitions and their
 dates. One `git log -p` over the two files, along the trunk's
 first-parent line, rebuilds both files at every commit; rows are compared by id, so an archive is a
