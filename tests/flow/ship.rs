@@ -701,3 +701,35 @@ fn lint_still_refuses_code_beside_any_queue_edit_that_is_not_a_landing() {
     let out = r.fails(&r.main, &["lint", "--staged"]);
     assert!(out.contains("a queue edit is its own commit"), "{out}");
 }
+
+/// The shape alone is not a landing: the commit must *be* the change its row
+/// closes. A submitted row closed `via:review` at its branch's real tip, beside
+/// code that is not that branch's, is refused — on the staged index (the
+/// pre-commit hook) and as a commit (`lint <range>`, the pre-receive hook).
+#[test]
+fn lint_refuses_a_close_beside_code_that_is_not_the_reviewed_change() {
+    let r = Repo::new("foldforeign");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "feat/x"]);
+    let wt = r.wt("feat/x");
+    r.commit_in(&wt, "f", "a\n");
+    r.ok(&wt, &["submit", "1", "feat/x"]);
+    let tip = r.git(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let p = r.main.join("TASKS.md");
+    let s = std::fs::read_to_string(&p).unwrap();
+    assert!(s.contains("- [ ] #1"), "{s}");
+    let closed = s.replace(
+        "- [ ] #1",
+        &format!("- [x] #1 branch:feat/x via:review submitted:{tip} reviewed:{tip}"),
+    );
+    std::fs::write(&p, closed).unwrap();
+    std::fs::write(r.main.join("code.rs"), "fn main() {}\n").unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    let out = r.fails(&r.main, &["lint", "--staged"]);
+    assert!(out.contains("a queue edit is its own commit"), "{out}");
+
+    r.git(&r.main, &["commit", "-q", "--no-verify", "-m", "sneak"]);
+    let out = r.fails(&r.main, &["lint", "main~1..main"]);
+    assert!(out.contains("a queue edit is its own commit"), "{out}");
+}

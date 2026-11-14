@@ -1141,6 +1141,17 @@ pub fn diff_names(dir: &Path, from: &str, to: &str) -> Res<String> {
     git(dir, &pinned_diff(&["--name-only", "-z", from, to]))
 }
 
+/// The names the index differs in from `rev`, NUL-separated, under the same
+/// pinned settings as `diff_names`; `env` names the index a hook was given.
+pub fn staged_names_from(dir: &Path, rev: &str, env: &[(&str, &str)]) -> Res<Out> {
+    raw(
+        dir,
+        &pinned_diff(&["--cached", "--name-only", "-z", rev]),
+        env,
+        None,
+    )
+}
+
 /// Replay `branch`'s commits above `upstream` onto `onto`, in `dir`'s worktree.
 pub fn rebase_onto(dir: &Path, onto: &str, upstream: &str) -> Res<Out> {
     raw(dir, &["rebase", "--onto", onto, upstream], &[], None)

@@ -144,7 +144,12 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
                 &files,
                 git::current_branch(&repo.cwd).as_deref(),
                 "staged",
-                is_landing(&at_rev(repo, head.as_deref()), &new),
+                is_landing(repo, &at_rev(repo, head.as_deref()), &new, |reviewed| {
+                    git::staged_names_from(&repo.cwd, reviewed, &env)
+                        .ok()
+                        .filter(|o| o.ok)
+                        .map(|o| o.stdout)
+                }),
                 &mut problems,
             );
             links(
@@ -255,7 +260,12 @@ pub fn commits_on(
             &files,
             on_trunk(c).then_some(repo.trunk.as_str()),
             short,
-            is_landing(&at_rev(repo, parent.as_deref()), &at_rev(repo, Some(c))),
+            is_landing(
+                repo,
+                &at_rev(repo, parent.as_deref()),
+                &at_rev(repo, Some(c)),
+                |reviewed| git::diff_names(&repo.cwd, reviewed, c).ok(),
+            ),
             problems,
         );
         links(
@@ -1027,11 +1037,19 @@ fn touches_queue(cfg: &Config, files: &[&str]) -> bool {
 /// The one commit that may carry code and a queue edit together: a `ship
 /// --squash` landing closing the row it lands. Exactly one row changes, from
 /// open or submitted to `[x] via:review` with `reviewed:` a sha, and no other
-/// row is added, dropped or touched — the close of the very change in the
-/// commit. Anything else mixing the two is still refused, because the guarantee
-/// being kept is that a queue commit cannot quietly carry an edit to a peer's
-/// row (#36, #136).
-fn is_landing(old: &Snap, new: &Snap) -> bool {
+/// row is added, dropped or touched — and the commit's tree is `reviewed:`'s
+/// tree with only the queue files changed, which is exactly what a squash
+/// builds: the close of the very change in the commit, not of some other
+/// branch's. `differs` names the paths (NUL-separated) the commit's tree differs
+/// in from a revision, `None` when that cannot be read. Anything else mixing the
+/// two is still refused, because the guarantee being kept is that a queue commit
+/// cannot quietly carry an edit to a peer's row (#36, #136).
+fn is_landing(
+    repo: &Repo,
+    old: &Snap,
+    new: &Snap,
+    differs: impl Fn(&str) -> Option<String>,
+) -> bool {
     let ((oq, oa), (nq, na)) = (old.tasks(), new.tasks());
     let (before, after) = ([oq, oa].concat(), [nq, na].concat());
     let (before, after) = (queue::by_id(&before), queue::by_id(&after));
@@ -1046,10 +1064,21 @@ fn is_landing(old: &Snap, new: &Snap) -> bool {
         return false;
     };
     let (o, n) = (before[&id], after[&id]);
-    o.state != State::Done
+    let closes = o.state != State::Done
         && n.state == State::Done
         && n.via.as_deref() == Some("review")
-        && is_sha(n.reviewed.as_deref())
+        && is_sha(n.reviewed.as_deref());
+    // What lands beside the close is what was reviewed, and nothing more.
+    closes
+        && n.reviewed
+            .as_deref()
+            .and_then(&differs)
+            .is_some_and(|names| {
+                names
+                    .split('\0')
+                    .filter(|f| !f.is_empty())
+                    .all(|f| f == repo.cfg.file || f == repo.cfg.archive)
+            })
 }
 
 /// A queue edit is its own commit, on the trunk — except the one landing shape

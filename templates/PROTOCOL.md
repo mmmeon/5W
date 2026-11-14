@@ -79,11 +79,12 @@ submit, a rejection and a re-submit move no branch and cost no queue commit.
 ## Commits
 
 - A queue edit is **its own commit**, on the **trunk**, touching only `TASKS.md` and `DONE.md`.
-  **One exception, and only one:** a squashed landing may close the row it lands, in the same
-  commit as the code. That commit changes exactly one row, from open or submitted to
-  `[x] via:review` with `reviewed:`, and no other — the close of the very change it carries.
-  Any other commit mixing the queue with code is refused, because what this rule protects is that
-  a queue commit cannot quietly carry an edit to someone else's row.
+  **One exception, and only one:** a squashed landing may close the row it lands, in the same commit
+  as the code. That commit changes exactly one row, from open or submitted to `[x] via:review` with
+  `reviewed:`, and no other, and its tree is `reviewed:`'s tree with only the queue files changed —
+  the close of the very change it carries. Any other commit mixing the queue with code is refused,
+  because what this rule protects is that a queue commit cannot quietly carry an edit to someone
+  else's row.
   A merge carries each side's rows as they are. Resolving a conflict, a row both sides changed keeps
   every field either side changed (a close wins over edits made while open), and a row both sides
   added under one id is renumbered past both sides' highest id; any other change in a merge is a queue
@@ -96,12 +97,11 @@ submit, a rejection and a re-submit move no branch and cost no queue commit.
   holds each edit's message.
 - A branch lands by fast-forward — or, squashed, as one commit built on the trunk it was verified
   against, which is the landing that may carry its own close — and only if what it adds is still
-  exactly what was read: what
-  `reviewed:` holds for an accepted row, what the review ref (or a `[~]` row) submitted for one
-  still under review. Anything
-  added after that needs a fresh submit, or an accept of what is there now. Its row is
-  `[x] via:review` by the end of the push that lands it — the accept may be the commit that
-  follows the landing on the trunk, and then `reviewed:` names the commit that landed.
+  exactly what was read: what `reviewed:` holds for an accepted row, what the review ref (or a `[~]`
+  row) submitted for one still under review. Anything added after that needs a fresh submit, or an
+  accept of what is there now. Its row is `[x] via:review` by the end of the push that lands it —
+  the accept may be the commit that follows the landing on the trunk, and then `reviewed:` names the
+  commit that landed.
 - With `gate_trunk = true`, a landing is followed on the trunk by an empty commit
   `chore(tasks): land #<id>` whose body is `Landed: <trunk before>..<landed tip>` (full shas) and
   `Change: <change id>`; where the accept follows the landing it is that record, a commit

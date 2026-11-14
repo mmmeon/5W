@@ -428,7 +428,8 @@ commit, the `chore(tasks): add` that started it, and the landing is its close (#
 fast-forward cannot do this — it lands a commit that already exists, and a branch carries no queue
 changes — so an unsquashed ship keeps the two, and so does a gated one (above). `5w lint` allows
 exactly this shape and no other mixture of queue and code: one row, open or submitted to
-`[x] via:review` with `reviewed:`, no other row touched.
+`[x] via:review` with `reviewed:`, no other row touched, and nothing but the queue files different
+from the tree `reviewed:` names — so a close cannot ride in beside code that is not its branch's.
 
 **`--sync` replays only the branch's own commits.** A child of a parent that landed by `--squash`,
 or was rebased as it shipped, still holds the parent's old commits, which are not on the trunk;
