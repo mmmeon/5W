@@ -349,6 +349,10 @@ fn the_usage_block_matches_what_the_write_commands_actually_commit() {
         !help.contains("one commit each"),
         "help still promises a commit per id: {help}"
     );
+    assert!(
+        !help.contains("stopping at a refusal"),
+        "help says 'stopping at a refusal' but a refusal accepts none: {help}"
+    );
 
     // Several accepts: one commit, as the line now says.
     for t in ["one", "two"] {
@@ -375,5 +379,20 @@ fn the_usage_block_matches_what_the_write_commands_actually_commit() {
         r.git(&r.main, &["rev-list", "--count", "HEAD"]),
         before,
         "submit or reject committed to the trunk"
+    );
+
+    // A refusal among several ids accepts none.
+    r.ok(&r.main, &["add", "four"]);
+    let before = r.git(&r.main, &["rev-list", "--count", "HEAD"]);
+    r.fails(&r.main, &["accept", "4", "99", "--force"]);
+    let after = r.git(&r.main, &["rev-list", "--count", "HEAD"]);
+    assert_eq!(
+        before, after,
+        "accept with a refusal made a commit, but should make none"
+    );
+    let status = r.ok(&r.main, &["show", "4", "--json"]);
+    assert!(
+        status.contains("\"state\":\"open\""),
+        "valid id was rejected: {status}"
     );
 }
