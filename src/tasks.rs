@@ -27,7 +27,7 @@ write (a queue edit commits itself to the trunk, and only itself)
   add <text> [fields] [--body <text>|-]   over-long text is split into title + body
   set <id> <area|level|lane|needs|branch|body> <value|->
   submit <id> [branch]    worker: hand it back (writes the review ref, not a commit)
-  accept <id>... [--at <rev>] [--force]   several ids: one commit, stopping at a refusal
+  accept <id>... [--at <rev>] [--force]   several ids: one commit; a refusal accepts none
   reject <id> <reason>    send it back (writes the review ref, not a commit)
   done <id> --<close>     close without review; flag per lane (--self, --decided)
   open <id>
