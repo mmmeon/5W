@@ -867,7 +867,7 @@ fn branch(repo: &Repo, id: &str) -> Res<()> {
 /// and `#17` are `17`, `§22.1` is `22.1`, `#1183` is `1183`, `sect4` is `4`, `R7`
 /// stays `R7`. `None` when the token is not a number or an `R` number, or, with
 /// `marked_only`, when it carries no marker.
-fn section_id(tok: &str, marked_only: bool) -> Option<String> {
+pub(crate) fn section_id(tok: &str, marked_only: bool) -> Option<String> {
     let t = tok.trim_end_matches('.');
     let (rest, marked) = match t
         .strip_prefix('#')
@@ -891,8 +891,7 @@ fn section_id(tok: &str, marked_only: bool) -> Option<String> {
 /// (`17. Faces`, `§17 Faces`, `#1183 — …`): the first token through `section_id`,
 /// so a citation of any of those spellings finds the heading. `None` for a
 /// heading that opens with a word.
-#[allow(dead_code)] // the heading resolver (#152) calls it
-fn heading_id(text: &str) -> Option<String> {
+pub(crate) fn heading_id(text: &str) -> Option<String> {
     section_id(text.split_whitespace().next()?, false)
 }
 
@@ -1008,6 +1007,47 @@ fn cited_docs(root: &Path, cfg: &crate::config::Config, area: Option<&str>) -> V
     docs
 }
 
+/// The citations in a task's `text` (see `refs`) of files in the checkout, a
+/// file named bare that lives in a directory entry placed there.
+fn task_refs(repo: &Repo, area: Option<&str>, text: &str) -> Vec<String> {
+    let cfg = &repo.cfg;
+    let dirs: Vec<String> = cfg
+        .context_docs
+        .iter()
+        .filter(|d| d.ends_with('/'))
+        .cloned()
+        .chain(area.into_iter().flat_map(|a| {
+            cfg.area_docs
+                .iter()
+                .filter(|d| d.ends_with('/'))
+                .map(move |d| format!("{a}/{d}"))
+        }))
+        .collect();
+    refs(text)
+        .into_iter()
+        .filter_map(|r| {
+            let file = r.split(' ').next().unwrap_or_default();
+            if repo.primary.join(file).is_file() {
+                return Some(r);
+            }
+            dirs.iter()
+                .find(|d| repo.primary.join(d).join(file).is_file())
+                .map(|d| format!("{d}{r}"))
+        })
+        .collect()
+}
+
+/// One stderr line per section `text` cites that no heading has. A task may
+/// cite one it is about to write, so this warns and never refuses.
+fn warn_unresolved(repo: &Repo, area: Option<&str>, text: &str) {
+    for r in task_refs(repo, area, text) {
+        let file = r.split(' ').next().unwrap_or_default();
+        for s in crate::sections::unresolved(&repo.primary.join(file), &r) {
+            eprintln!("warning: {file} {s} — no such section (written anyway)");
+        }
+    }
+}
+
 /// The brief for an open, delegable task. `exists` says whether its branch is
 /// already there and `wt` where its worktree is, which pick the setup step.
 fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>) -> String {
@@ -1026,32 +1066,7 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>) -> String {
     };
     let area = t.area.as_deref();
     let docs = cited_docs(&repo.primary, cfg, area);
-    let all_text = format!("{} {}", t.text, t.body.join(" "));
-    // A file the text names bare that lives in a directory entry is cited there.
-    let dirs: Vec<String> = cfg
-        .context_docs
-        .iter()
-        .filter(|d| d.ends_with('/'))
-        .cloned()
-        .chain(area.into_iter().flat_map(|a| {
-            cfg.area_docs
-                .iter()
-                .filter(|d| d.ends_with('/'))
-                .map(move |d| format!("{a}/{d}"))
-        }))
-        .collect();
-    let refs: Vec<String> = refs(&all_text)
-        .into_iter()
-        .filter_map(|r| {
-            let file = r.split(' ').next().unwrap_or_default();
-            if repo.primary.join(file).is_file() {
-                return Some(r);
-            }
-            dirs.iter()
-                .find(|d| repo.primary.join(d).join(file).is_file())
-                .map(|d| format!("{d}{r}"))
-        })
-        .collect();
+    let refs = task_refs(repo, area, &format!("{} {}", t.text, t.body.join(" ")));
     // A branch cut before a doc was split or added lacks what the brief cites.
     let missing: Vec<&str> = wt
         .map(|w| {
@@ -1081,10 +1096,21 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>) -> String {
         let _ = writeln!(out, "lane: {n}");
     }
     if !refs.is_empty() {
+        // Read where the work happens: the worktree's copy, else the checkout's.
+        let shown: Vec<String> = refs
+            .iter()
+            .map(|r| {
+                let file = r.split(' ').next().unwrap_or_default();
+                let root = wt
+                    .filter(|w| w.join(file).is_file())
+                    .unwrap_or(&repo.primary);
+                crate::sections::describe(&root.join(file), r)
+            })
+            .collect();
         let _ = writeln!(
             out,
             "refs: {} — read these sections, not whole files",
-            refs.join(", ")
+            shown.join(", ")
         );
     }
     if !docs.is_empty() {
@@ -1205,6 +1231,61 @@ fn heavy_doc_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
                 cfg.doc_max_kb
             ));
         }
+    }
+    notes
+}
+
+/// What the section citations of open tasks resolve to in the checkout: one note
+/// per cited section that no heading has, or that several share (a brief takes
+/// the first); one per doc cited by section with no id-shaped heading at all, in
+/// place of a note per citation. Ids nothing cites may repeat freely — a doc may
+/// number subsections afresh under each parent — and are not checked.
+fn section_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
+    use std::collections::BTreeMap;
+    let mut docs: BTreeMap<String, Vec<crate::sections::Heading>> = BTreeMap::new();
+    let mut idless = std::collections::BTreeSet::new();
+    let mut notes = vec![];
+    for t in tasks.iter().filter(|t| t.state != State::Done) {
+        let text = format!("{} {}", t.text, t.body.join(" "));
+        for r in task_refs(repo, t.area.as_deref(), &text) {
+            let mut words = r.split(' ');
+            let file = words.next().unwrap_or_default().to_string();
+            let hs = docs.entry(file.clone()).or_insert_with(|| {
+                crate::sections::load(&repo.primary.join(&file)).unwrap_or_default()
+            });
+            let secs: Vec<&str> = words.collect();
+            if secs.is_empty() {
+                continue;
+            }
+            if hs.iter().all(|h| h.id.is_none()) {
+                idless.insert(file);
+                continue;
+            }
+            for s in secs {
+                let shared = crate::sections::all(hs, s);
+                match shared.len() {
+                    0 => notes.push(format!("#{} cites {file} {s}, which no heading has", t.id)),
+                    1 => {}
+                    k => {
+                        let mut l: Vec<String> =
+                            shared.iter().take(3).map(|h| h.line.to_string()).collect();
+                        if k > 3 {
+                            l.push("…".into());
+                        }
+                        notes.push(format!(
+                            "#{} cites {file} {s}, which {k} headings share (lines {}) — the brief takes the first",
+                            t.id,
+                            l.join(", ")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for file in idless {
+        notes.push(format!(
+            "{file} is cited by section but no heading opens with an id (`## 17. Title`) — every such citation resolves to nothing"
+        ));
     }
     notes
 }
@@ -1401,6 +1482,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::wt::copy_notes(repo));
     notes.extend(crate::wt::stack_notes(repo));
     notes.extend(heavy_doc_notes(repo, &tasks));
+    notes.extend(section_notes(repo, &tasks));
     if long > 0 {
         notes.push(format!(
             "{long} open titles over {} chars — `5w split`",
@@ -1591,6 +1673,8 @@ fn add(repo: &Repo, args: &[String]) -> Res<()> {
         },
     )?;
     println!("  added #{}", minted.get());
+    let area = fields.iter().find_map(|f| f.strip_prefix('@'));
+    warn_unresolved(repo, area, &format!("{text} {}", body_lines.join(" ")));
     Ok(())
 }
 
@@ -1659,7 +1743,7 @@ fn set(repo: &Repo, args: &[String]) -> Res<()> {
     }
     if field == "body" {
         let long = queue::split_title(&t.text, repo.cfg.title_max).is_some();
-        return set_body(repo, id, long, value);
+        return set_body(repo, id, long, value, t.area.as_deref());
     }
     let ids: HashSet<u64> = q.tasks.iter().chain(&q.archived).map(|t| t.id).collect();
     let (kind, v) = match field {
@@ -2104,7 +2188,7 @@ pub fn accept_one(
 /// `5w set <id> body <text|->`: the body, rewritten whole. `-` reads stdin, as
 /// `add --body` does, so a brief written into a file lands without quoting; an
 /// empty text leaves the row with none.
-fn set_body(repo: &Repo, id: u64, long_title: bool, value: &str) -> Res<()> {
+fn set_body(repo: &Repo, id: u64, long_title: bool, value: &str, area: Option<&str>) -> Res<()> {
     let tasks = repo.cfg.cmd_tasks.clone();
     // `split` owns where a title ends: while one is still over-long its
     // remainder belongs at the top of the body, and rewriting the body first
@@ -2145,6 +2229,7 @@ fn set_body(repo: &Repo, id: u64, long_title: bool, value: &str) -> Res<()> {
         |f, _| f.queue.set_body(id, &body),
     )?;
     println!("  #{id} body: {n} line{}", if n == 1 { "" } else { "s" });
+    warn_unresolved(repo, area, &body.join(" "));
     Ok(())
 }
 

@@ -1038,3 +1038,69 @@ fn doctor_measures_the_file_a_directory_entry_resolves_to() {
         "{out}"
     );
 }
+
+/// Doctor notes, never problems, what open tasks' section citations resolve to
+/// (#152): a section no heading has, a cited id two headings share, a doc cited
+/// by section with no id-shaped heading at all. A doc nothing cites is not read.
+#[test]
+fn doctor_notes_a_citation_that_resolves_to_nothing() {
+    let r = Repo::new("cite-doctor");
+    r.commit_in(
+        &r.main,
+        "PLAN.md",
+        "## 17. Faces\n## 17 Again\n## 18. Gears\n",
+    );
+    r.commit_in(&r.main, "PROSE.md", "# Intro\n## Usage\n");
+    r.commit_in(&r.main, "UNCITED.md", "## 1 One\n## 1 Two\n# Prose\n");
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(!out.contains(".md"), "{out}");
+
+    r.ok(
+        &r.main,
+        &["add", "one", "--body", "PLAN.md §17 §895, PROSE.md §2 §3"],
+    );
+    r.ok(&r.main, &["add", "two", "--body", "PROSE.md §4"]);
+    r.ok(&r.main, &["add", "closed", "--body", "PLAN.md §999"]);
+    r.ok(&r.main, &["done", "3", "--self"]);
+    let out = r.ok(&r.main, &["doctor"]);
+    let notes: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains(".md") && !l.contains("TASKS.md"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "  note: #1 cites PLAN.md §17, which 2 headings share (lines 1, 2) — the brief takes the first",
+            "  note: #1 cites PLAN.md §895, which no heading has",
+            "  note: PROSE.md is cited by section but no heading opens with an id (`## 17. Title`) — every such citation resolves to nothing",
+        ],
+        "{out}"
+    );
+    assert!(out.contains("ok —"), "{out}");
+}
+
+/// Subsections numbered afresh under each parent repeat their ids by design:
+/// only a citation of a shared id is noted, in one bounded line.
+#[test]
+fn doctor_notes_a_shared_id_only_where_a_task_cites_it() {
+    let r = Repo::new("cite-local");
+    let mut doc = String::new();
+    for p in ["Login", "Crash", "Faces", "Gears", "Menus"] {
+        doc += &format!("## {p}\n### 1. One\nx\n### 2. Two\ny\n");
+    }
+    r.commit_in(&r.main, "FINDINGS.md", &doc);
+    r.ok(&r.main, &["add", "one", "--body", "FINDINGS.md"]);
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(!out.contains("FINDINGS.md"), "{out}");
+
+    r.ok(&r.main, &["add", "two", "--body", "FINDINGS.md §2"]);
+    let out = r.ok(&r.main, &["doctor"]);
+    let notes: Vec<&str> = out.lines().filter(|l| l.contains("FINDINGS.md")).collect();
+    assert_eq!(
+        notes,
+        [
+            "  note: #2 cites FINDINGS.md §2, which 5 headings share (lines 4, 9, 14, …) — the brief takes the first"
+        ],
+        "{out}"
+    );
+}

@@ -6,6 +6,7 @@ mod lint;
 mod queue;
 mod report;
 mod review;
+mod sections;
 mod ship;
 mod store;
 mod tasks;

@@ -900,6 +900,45 @@ fn bodies_move_with_their_task() {
     assert!(r.ok(&r.main, &["show", "1"]).contains("line two"));
 }
 
+/// A citation of a section no heading has warns on stderr, one line each, and
+/// the row is written anyway: a task may cite a section it is about to write.
+#[test]
+fn add_and_set_body_warn_of_a_section_no_heading_has_and_still_write() {
+    let r = Repo::new("cite-warn");
+    r.commit_in(&r.main, "PLAN.md", "## 17. Faces\n");
+    let o = r.cli(
+        &r.main,
+        &["add", "fix PLAN.md §17", "--body", "and PLAN.md §895 §896"],
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert_eq!(
+        err,
+        "warning: PLAN.md §895 — no such section (written anyway)\nwarning: PLAN.md §896 — no such section (written anyway)\n"
+    );
+    assert!(r.line(1).contains("fix PLAN.md §17"), "{}", r.tasks());
+    assert!(r.tasks().contains("and PLAN.md §895 §896"), "{}", r.tasks());
+
+    let o = r.cli(&r.main, &["set", "1", "body", "PLAN.md §18"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert_eq!(
+        err,
+        "warning: PLAN.md §18 — no such section (written anyway)\n"
+    );
+    assert!(r.tasks().contains("  PLAN.md §18"), "{}", r.tasks());
+    // A section that exists, or a file cited whole, is silent.
+    let o = r.cli(
+        &r.main,
+        &["add", "more", "--body", "PLAN.md §17 and PLAN.md"],
+    );
+    assert!(
+        o.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
 #[test]
 fn concurrent_adds_mint_distinct_ids() {
     let r = Repo::new("concurrent");

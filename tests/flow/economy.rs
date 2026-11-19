@@ -131,21 +131,21 @@ fn briefs_point_at_sections_and_carry_the_steps() {
             "Evidence in client/FINDINGS.md #779 section 4 and PLAN.md. See faces/SCHEMA.md sect4 and faces/FINDINGS.md #483 #509 #521.",
         ],
     );
-    for f in [
-        "client/FINDINGS.md",
-        "PLAN.md",
-        "faces/SCHEMA.md",
-        "faces/FINDINGS.md",
+    for (f, body) in [
+        ("client/FINDINGS.md", "# #779 crash\n"),
+        ("PLAN.md", "x\n"),
+        ("faces/SCHEMA.md", "## 4. Schema\n"),
+        ("faces/FINDINGS.md", "# #483\n# #509\n# #521\n"),
     ] {
         let p = r.main.join(f);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, "x\n").unwrap();
+        std::fs::write(p, body).unwrap();
     }
     r.git(&r.main, &["add", "-A"]);
     r.git(&r.main, &["commit", "-qm", "docs"]);
     let b = r.ok(&r.main, &["delegate", "1"]);
     assert!(
-        b.contains("refs: client/FINDINGS.md #779, PLAN.md, faces/SCHEMA.md sect4, faces/FINDINGS.md #483 #509 #521"),
+        b.contains("refs: client/FINDINGS.md #779 \"#779 crash\" (lines 1–1), PLAN.md, faces/SCHEMA.md sect4 \"4. Schema\" (lines 1–1), faces/FINDINGS.md #483 \"#483\" (lines 1–1) #509 \"#509\" (lines 2–2) #521 \"#521\" (lines 3–3) —"),
         "{b}"
     );
     assert!(
@@ -221,7 +221,7 @@ fn a_file_the_body_names_in_a_directory_entry_is_cited_there() {
     let r = with_doc_dirs("doc-dir-refs");
     std::fs::create_dir_all(r.main.join("plan")).unwrap();
     std::fs::create_dir_all(r.main.join("ara/findings")).unwrap();
-    std::fs::write(r.main.join("plan/auth.md"), "section\n").unwrap();
+    std::fs::write(r.main.join("plan/auth.md"), "## 3 Auth\n").unwrap();
     std::fs::write(r.main.join("ara/findings/crash.md"), "section\n").unwrap();
     r.git(&r.main, &["add", "-A"]);
     r.git(&r.main, &["commit", "-qm", "docs"]);
@@ -237,7 +237,7 @@ fn a_file_the_body_names_in_a_directory_entry_is_cited_there() {
     );
     let b = r.ok(&r.main, &["delegate", "1"]);
     assert!(
-        b.contains("refs: plan/auth.md §3, ara/findings/crash.md #12 —"),
+        b.contains("refs: plan/auth.md §3 \"3 Auth\" (lines 1–1), ara/findings/crash.md #12 — no such section —"),
         "{b}"
     );
     assert!(!b.contains("NOWHERE.md —"), "{b}");
@@ -307,7 +307,96 @@ fn a_bare_or_parenthesised_number_after_a_file_is_not_a_section() {
     );
     let b = r.ok(&r.main, &["delegate", "1"]);
     assert!(
-        b.contains("refs: A.md, B.md, C.md §22.1, D.md #4, E.md #1183, A.md §2 —"),
+        b.contains("refs: A.md, B.md, C.md §22.1 — no such section, D.md #4 — no such section, E.md #1183 — no such section, A.md §2 — no such section —"),
+        "{b}"
+    );
+}
+
+fn refs_line(b: &str) -> &str {
+    b.lines().find(|l| l.starts_with("refs: ")).unwrap_or("")
+}
+
+/// A brief gives each cited section its heading and lines (#152): a section runs
+/// to the line before the next heading of its level or higher, or the file's end.
+#[test]
+fn a_cited_section_runs_to_the_next_heading_at_its_level() {
+    let r = Repo::new("sections-range");
+    r.commit_in(
+        &r.main,
+        "PLAN.md",
+        "# Plan\nintro\n## 17. Faces\ntext\n### 17.1 Eyes\neyes\n### 17.2 Ears\nears\n### 17.3 Nose\nnose\n## 18. Gears ##\ngears\n",
+    );
+    r.ok(
+        &r.main,
+        &["add", "fix it", "--body", "See PLAN.md §17 §17.2 §18."],
+    );
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    assert_eq!(
+        refs_line(&b),
+        "refs: PLAN.md §17 \"17. Faces\" (lines 3–10) §17.2 \"17.2 Ears\" (lines 7–8) §18 \"18. Gears\" (lines 11–12) — read these sections, not whole files",
+        "{b}"
+    );
+}
+
+#[test]
+fn a_heading_inside_a_code_fence_is_not_a_section() {
+    let r = Repo::new("sections-fence");
+    r.commit_in(
+        &r.main,
+        "PLAN.md",
+        "## 17. Faces\n```md\n## 18. Example\n```\nmore\n~~~\n# 19 Tilde\n~~~\n## 18. Gears\n",
+    );
+    r.ok(
+        &r.main,
+        &["add", "fix it", "--body", "See PLAN.md §17 §18 §19."],
+    );
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    assert_eq!(
+        refs_line(&b),
+        "refs: PLAN.md §17 \"17. Faces\" (lines 1–8) §18 \"18. Gears\" (lines 9–9) §19 — no such section — read these sections, not whole files",
+        "{b}"
+    );
+}
+
+/// A section no heading has is said to be missing, never guessed at; the
+/// task's worktree copy, where the work happens, is the one read.
+#[test]
+fn a_section_no_heading_has_says_so_and_the_worktree_copy_is_read() {
+    let r = Repo::new("sections-missing");
+    r.commit_in(&r.main, "PLAN.md", "## 17. Faces\n## 895 Near\n");
+    r.ok(
+        &r.main,
+        &["add", "fix it", "--body", "See PLAN.md §89 and PLAN.md."],
+    );
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    assert!(
+        refs_line(&b).starts_with("refs: PLAN.md §89 — no such section, PLAN.md —"),
+        "{b}"
+    );
+    r.ok(&r.main, &["wt", "new", "work/task-1"]);
+    let wt = r.wt("work/task-1");
+    std::fs::write(wt.join("PLAN.md"), "## 17. Faces\n## 89 Here\nx\n").unwrap();
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    assert!(
+        refs_line(&b).starts_with("refs: PLAN.md §89 \"89 Here\" (lines 2–3), PLAN.md —"),
+        "{b}"
+    );
+}
+
+/// A cited id several headings share says so beside the first one's range.
+#[test]
+fn a_brief_says_how_many_headings_share_a_cited_id() {
+    let r = Repo::new("sections-shared");
+    r.commit_in(
+        &r.main,
+        "FINDINGS.md",
+        "## Login\n### 1. One\n### 2. Two\nx\n## Crash\n### 1. One\n### 2. Two\n",
+    );
+    r.ok(&r.main, &["add", "fix it", "--body", "FINDINGS.md §2 §1."]);
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    assert_eq!(
+        refs_line(&b),
+        "refs: FINDINGS.md §2 \"2. Two\" (lines 3–4; 2 headings share §2) §1 \"1. One\" (lines 2–2; 2 headings share §1) — read these sections, not whole files",
         "{b}"
     );
 }

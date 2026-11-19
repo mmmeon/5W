@@ -878,7 +878,21 @@ The queue is read by agents, so every read is priced in tokens.
   bare number or a parenthesised size (`X.md (895 KB)`, `X.md 22`) cites the file alone. A section's
   id is the first token of a heading's text without its marker or trailing dot, so `§17`, `#17` and
   `17.` all match `## 17. Faces`, and `#1183` matches `## #1183 — …`; a dotted id (`17.2`) matches
-  its own heading. `review` prints its checklist once, on `--checklist`.
+  its own heading. The brief resolves each section against the doc — the task's worktree copy if
+  there is one, else the checkout's — and prints its heading and lines, `refs: PLAN.md §17 "17.
+  Faces" (lines 4410–4630)`; the text is there because lines drift. A section runs from its heading
+  to the line before the next heading of the same or a higher level, or the file's end, so §17
+  holds §17.1 and §17.2 stops at §17.3. Only ATX headings (`## 17. Faces`) outside code fences
+  count; setext (underlined) headings are not read. Headings sharing an id: the first wins, and the
+  range says so (`lines 12–30; 5 headings share §2`). A
+  section no heading has prints `PLAN.md §895 — no such section`, never a guess. `add` and `set <id>
+  body` warn on stderr, one line per such citation, and write the row anyway — a task may cite a
+  section it is about to write. `doctor` notes, never as problems, what open tasks' citations
+  resolve to: each cited section no heading has, each cited id several headings share (`#7 cites
+  FINDINGS.md §2, which 5 headings share (lines 4, 9, 14, …) — the brief takes the first`), and once
+  per doc a doc cited by section none of whose headings opens with an id. Ids nothing cites may
+  repeat — a doc may number subsections afresh under each parent — and how a doc numbers its
+  headings is not checked. `review` prints its checklist once, on `--checklist`.
 - **A document too big to cite whole becomes a directory.** A `delegate.context` or `area_docs`
   entry ending `/` (`context = ["plan/"]`, `area_docs = ["findings/"]`) cites, per task, the file
   named for its area (`plan/faces.md`), else the directory's `README.md` or `index.md` — never the
