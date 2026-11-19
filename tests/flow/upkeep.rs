@@ -960,3 +960,43 @@ fn discard_copy_hashes_a_name_starting_with_a_quote_as_itself() {
 fn discard_copy_hashes_a_name_ending_in_cr_as_itself() {
     untracked_name_is_not_its_twin("copy-cr", "y\r", "y");
 }
+
+#[test]
+fn doctor_names_a_cited_doc_over_the_size_limit_and_only_that() {
+    let r = Repo::new("heavy-doc");
+    r.ok(&r.main, &["add", "work", "area:ara"]);
+    std::fs::create_dir_all(r.main.join("ara")).unwrap();
+    std::fs::write(r.main.join("PLAN.md"), "x".repeat(4000)).unwrap();
+    std::fs::write(r.main.join("ara/README.md"), "x".repeat(4000)).unwrap();
+    std::fs::write(r.main.join("ara/DESIGN.md"), "small\n").unwrap();
+    std::fs::write(r.main.join("OTHER.md"), "x".repeat(4000)).unwrap();
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        format!("{cfg}\n[delegate]\ncontext = [\"PLAN.md\", \"GONE.md\"]\ndoc_max_kb = 2\n"),
+    )
+    .unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(out.contains("PLAN.md is 3 KB"), "{out}");
+    assert!(out.contains("ara/README.md is 3 KB"), "{out}");
+    assert!(!out.contains("DESIGN.md"), "{out}");
+    assert!(
+        !out.contains("OTHER.md") && !out.contains("GONE.md"),
+        "{out}"
+    );
+
+    // Under the limit, and with the note off, doctor says nothing of them.
+    for v in ["doc_max_kb = 3", "doc_max_kb = 0"] {
+        let t = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+        let t = t
+            .lines()
+            .map(|l| if l.starts_with("doc_max_kb") { v } else { l })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(r.main.join(".5w.toml"), t + "\n").unwrap();
+        r.git(&r.main, &["commit", "-qam", "limit"]);
+        assert!(!r.ok(&r.main, &["doctor"]).contains("KB"), "{v}");
+    }
+}

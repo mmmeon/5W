@@ -452,6 +452,8 @@ pub struct Config {
     pub disposable: Vec<String>,
     pub context_docs: Vec<String>,
     pub area_docs: Vec<String>,
+    /// Doctor notes a cited doc over this many KiB (0 turns the note off).
+    pub doc_max_kb: usize,
     pub conventions: Vec<String>,
     pub brief_footer: Option<String>,
     pub checklist: Vec<String>,
@@ -515,6 +517,7 @@ impl Default for Config {
             disposable: vec!["node_modules".into(), "target".into(), ".next".into()],
             context_docs: vec![],
             area_docs: vec!["README.md".into(), "FINDINGS.md".into(), "DESIGN.md".into()],
+            doc_max_kb: 100,
             conventions: vec![],
             brief_footer: None,
             checklist: vec![],
@@ -612,6 +615,10 @@ impl Config {
                     "worktrees.disposable" => c.disposable = arr(v, k)?,
                     "delegate.context" => c.context_docs = arr(v, k)?,
                     "delegate.area_docs" => c.area_docs = arr(v, k)?,
+                    "delegate.doc_max_kb" => match v {
+                        Val::Int(n) if *n >= 0 => c.doc_max_kb = *n as usize,
+                        _ => bail!("config: delegate.doc_max_kb must be a non-negative integer"),
+                    },
                     "delegate.conventions" => c.conventions = arr(v, k)?,
                     "delegate.footer" => c.brief_footer = Some(s(v, k)?),
                     "review.checklist" => c.checklist = arr(v, k)?,

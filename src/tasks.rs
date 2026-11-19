@@ -1055,6 +1055,41 @@ fn doctor(repo: &Repo) -> Res<()> {
     }
 }
 
+/// One note per doc that briefs cite whole (`delegate.context`, and the area docs
+/// of each area an open task uses) and that is over `delegate.doc_max_kb`.
+fn heavy_doc_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
+    let cfg = &repo.cfg;
+    if cfg.doc_max_kb == 0 {
+        return vec![];
+    }
+    let mut docs = cfg.context_docs.clone();
+    let mut areas: Vec<&String> = tasks
+        .iter()
+        .filter(|t| t.state != State::Done)
+        .filter_map(|t| t.area.as_ref())
+        .collect();
+    areas.sort();
+    areas.dedup();
+    for a in areas {
+        docs.extend(cfg.area_docs.iter().map(|d| format!("{a}/{d}")));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut notes = vec![];
+    for d in docs {
+        let Ok(m) = std::fs::metadata(repo.primary.join(&d)) else {
+            continue;
+        };
+        let kb = m.len() / 1024;
+        if m.is_file() && kb > cfg.doc_max_kb as u64 && seen.insert(d.clone()) {
+            notes.push(format!(
+                "{d} is {kb} KB and every brief cites it whole (limit {} KB, delegate.doc_max_kb) — cut it down or drop it from delegate.context/area_docs",
+                cfg.doc_max_kb
+            ));
+        }
+    }
+    notes
+}
+
 pub struct Doctor {
     pub problems: Vec<String>,
     pub notes: Vec<String>,
@@ -1234,6 +1269,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::upkeep::notes(repo)?);
     notes.extend(crate::wt::copy_notes(repo));
     notes.extend(crate::wt::stack_notes(repo));
+    notes.extend(heavy_doc_notes(repo, &tasks));
     if long > 0 {
         notes.push(format!(
             "{long} open titles over {} chars — `5w split`",

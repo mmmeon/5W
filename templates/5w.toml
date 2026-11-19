@@ -58,6 +58,8 @@ links_file = ".worktree-links"
 [delegate]
 context = []
 area_docs = ["README.md", "DESIGN.md"]
+# Notes (in doctor) a cited doc over this many KB; 0 is off.
+# doc_max_kb = 100
 conventions = []
 
 [review]
