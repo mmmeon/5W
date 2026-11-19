@@ -1595,6 +1595,17 @@ fn ask(repo: &Repo, args: &[String]) -> Res<()> {
         format!(">{}", lane.name),
         format!("from:#{from}"),
     ];
+    // The question stays in the raising task's area filters.
+    let q = Q::load(repo)?;
+    if let Some(area) = q
+        .tasks
+        .iter()
+        .chain(&q.archived)
+        .find(|t| t.id == from)
+        .and_then(|t| t.area.as_ref())
+    {
+        a.push(format!("@{area}"));
+    }
     if let Some(r) = rec {
         a.push("--body".into());
         a.push(format!("Recommendation: {r}"));

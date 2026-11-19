@@ -1095,3 +1095,18 @@ fn a_task_cannot_need_or_be_from_itself() {
         "{out}"
     );
 }
+
+#[test]
+fn ask_carries_the_raising_tasks_area() {
+    let r = Repo::new("ask-area");
+    r.ok(&r.main, &["add", "work", "@faces"]);
+    r.ok(&r.main, &["add", "plain"]);
+    r.ok(&r.main, &["ask", "1", "which way?"]);
+    assert!(
+        r.line(3).contains("@faces") && r.line(3).contains("from:#1"),
+        "{}",
+        r.line(3)
+    );
+    r.ok(&r.main, &["ask", "2", "or this?"]);
+    assert!(!r.line(4).contains('@'), "{}", r.line(4));
+}
