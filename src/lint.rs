@@ -1549,11 +1549,15 @@ fn judge_row(
         say(id, format!("lane >{lane} is not in the config"));
     }
     for d in &n.needs {
-        if !new_ids.contains(d) {
+        if *d == id {
+            say(id, "needs itself — drop it from needs:".to_string());
+        } else if !new_ids.contains(d) {
             say(id, format!("needs #{d}, which does not exist"));
         }
     }
-    if let Some(f) = n.from
+    if n.from == Some(id) {
+        say(id, "is from itself — drop from:".to_string());
+    } else if let Some(f) = n.from
         && !new_ids.contains(&f)
     {
         say(id, format!("from:#{f}, which does not exist"));

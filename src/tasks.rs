@@ -1253,11 +1253,23 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     let mut long = 0;
     for t in &tasks {
         for n in &t.needs {
-            if !ids.contains(n) {
+            if *n == t.id {
+                say(format!(
+                    "#{} needs itself, so it can never be ready — drop it from needs:",
+                    t.id
+                ));
+            } else if !ids.contains(n) {
                 say(format!("#{} needs #{n}, which does not exist", t.id));
             }
         }
         if let Some(f) = t.from
+            && f == t.id
+        {
+            say(format!(
+                "#{} is from itself — drop from: or name the task that raised it",
+                t.id
+            ));
+        } else if let Some(f) = t.from
             && !ids.contains(&f)
         {
             say(format!("#{} is from:#{f}, which does not exist", t.id));
@@ -1372,7 +1384,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
 
 // --- writing -------------------------------------------------------------------------------
 
-fn validate_field(repo: &Repo, w: &str, ids: &HashSet<u64>) -> Res<Kind> {
+fn validate_field(repo: &Repo, w: &str, ids: &HashSet<u64>, this: Option<u64>) -> Res<Kind> {
     if w.chars().any(|c| c.is_whitespace() || c.is_control()) {
         bail!("a field cannot contain whitespace or control characters: {w:?}");
     }
@@ -1416,12 +1428,20 @@ fn validate_field(repo: &Repo, w: &str, ids: &HashSet<u64>) -> Res<Kind> {
                 if !ids.contains(&n) {
                     bail!("needs #{n}, which does not exist");
                 }
+                if this == Some(n) {
+                    bail!("#{n} cannot need itself — name the task that blocks it");
+                }
             }
         }
         Kind::From => {
             let n: u64 = w[6..].parse().map_err(|_| format!("bad id in {w}"))?;
             if !ids.contains(&n) {
                 bail!("from #{n}, which does not exist");
+            }
+            if this == Some(n) {
+                bail!(
+                    "#{n} cannot be from itself — name the task that raised it, or clear from: with `-`"
+                );
             }
         }
         _ => bail!("not a field: {w:?} (want @area !n >lane needs:#a,#b from:#n branch:x)"),
@@ -1489,7 +1509,7 @@ fn add(repo: &Repo, args: &[String]) -> Res<()> {
     let ids: HashSet<u64> = q.tasks.iter().chain(&q.archived).map(|t| t.id).collect();
     let mut lane = repo.cfg.default_lane.clone();
     for f in &fields {
-        if validate_field(repo, f, &ids)? == Kind::Lane {
+        if validate_field(repo, f, &ids, None)? == Kind::Lane {
             lane = f[1..].to_string();
         }
     }
@@ -1620,7 +1640,7 @@ fn set(repo: &Repo, args: &[String]) -> Res<()> {
             Kind::From => format!("from:{v}"),
             _ => format!("branch:{v}"),
         };
-        if validate_field(repo, &spelled, &ids)? != kind {
+        if validate_field(repo, &spelled, &ids, Some(id))? != kind {
             bail!("{value:?} is not a valid {field}");
         }
     }

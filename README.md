@@ -58,8 +58,8 @@ is present) and per branch (`git-town-branch.<b>.parent` / `.branchtype`).
 | `@area`                  | groups the backlog; `delegate` lists the docs that exist under that directory                 |
 | `!1`–`!4`                | complexity — the _decision content_, not the size. Picks which model can be trusted with it   |
 | `>lane`                  | who can execute it at all: a configured name with a kind — `agent`, `restricted`, `manual`, `decision` (defaults: `>agent` `>restricted` `>manual` `>owner`) |
-| `needs:#a,#b`            | blocked until every one is `[x]`                                                              |
-| `from:#n`                | the task that raised this one; traced, never blocking. `show` lists both ends, archived rows too |
+| `needs:#a,#b`            | blocked until every one is `[x]`; never itself                                                        |
+| `from:#n`                | the task that raised this one (never itself); traced, never blocking. `show` lists both ends, archived rows too |
 | `branch:`                | the branch doing the work; `ship` keys the gate on it                                         |
 | `rework:"…"`             | why the last attempt was rejected; `delegate` opens with it                                   |
 | `via:`                   | how it closed — `review`, or the lane's close word (`self`, `decided`)                        |

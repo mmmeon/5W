@@ -27,6 +27,16 @@ fn lint_passes_a_correct_hand_edit_and_names_each_violation() {
         ),
         ("- [ ] #2 a call >owner\n", "".into(), "deleted"),
         (
+            "- [ ] #2 a call >owner",
+            "- [ ] #2 a call >owner needs:#2".into(),
+            "needs itself",
+        ),
+        (
+            "- [ ] #2 a call >owner",
+            "- [ ] #2 a call >owner from:#2".into(),
+            "is from itself",
+        ),
+        (
             &format!("- [~] #1 agent work branch:a/x submitted:{sha}"),
             "- [x] #1 agent work branch:a/x via:review".into(),
             "without reviewed",

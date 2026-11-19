@@ -1075,3 +1075,23 @@ fn ask_takes_the_decision_lane_from_the_config() {
     let e = r.fails(&r.main, &["ask", "1", "again"]);
     assert!(e.contains("decision") && e.contains("config"), "{e}");
 }
+
+#[test]
+fn a_task_cannot_need_or_be_from_itself() {
+    let r = Repo::new("self-ref");
+    r.ok(&r.main, &["add", "one"]);
+    let e = r.refuses(&r.main, &["set", "1", "needs", "#1"]);
+    assert!(e.contains("#1 cannot need itself"), "{e}");
+    let e = r.refuses(&r.main, &["set", "1", "from", "1"]);
+    assert!(e.contains("#1 cannot be from itself"), "{e}");
+    // Written by hand, the row is flagged.
+    let t = r
+        .tasks()
+        .replace("- [ ] #1 one", "- [ ] #1 one needs:#1 from:#1");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    let out = r.fails(&r.main, &["doctor"]);
+    assert!(
+        out.contains("#1 needs itself") && out.contains("#1 is from itself"),
+        "{out}"
+    );
+}
