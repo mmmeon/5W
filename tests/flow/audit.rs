@@ -548,3 +548,24 @@ fn a_batch_line_cannot_take_a_body_from_stdin() {
     );
     r.lint_history();
 }
+
+/// A default ship folds the row's close into the landing commit: code and a
+/// queue edit in one commit whose message is the change's. It is 5w's own, so
+/// audit does not list it as an outside queue commit (#141).
+#[test]
+fn audit_counts_a_default_ships_folded_landing_as_5ws_own() {
+    let r = Repo::new("auditlanding");
+    r.ok(&r.main, &["add", "write the thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["ship", "core/thing"]);
+    let head = r.git(&r.main, &["show", "--name-only", "--format=", "HEAD"]);
+    assert!(
+        head.contains("thing.txt") && head.contains("TASKS.md"),
+        "{head}"
+    );
+    let out = r.ok(&r.main, &["audit"]);
+    assert!(out.contains("outside 0 queue commits"), "{out}");
+}

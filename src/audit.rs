@@ -493,6 +493,10 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
             &c.subject,
             files.get(c.sha.as_str()).unwrap_or(&no_files),
         );
+        // A ship's landing carries the change and the row's close (#136).
+        if !why.is_empty() && crate::lint::landing_commit(repo, &c.sha) {
+            why.clear();
+        }
         // A subject that names rows is 5w's only if the commit changes those rows.
         let prefix = &repo.cfg.commit_prefix;
         let names_rows = inside

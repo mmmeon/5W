@@ -1151,6 +1151,25 @@ fn is_landing(
     }
 }
 
+/// Whether the commit `c` is a landing `is_landing` accepts: what `audit` counts
+/// as 5w's own though its message is the change's, not a queue edit's.
+pub fn landing_commit(repo: &Repo, c: &str) -> bool {
+    let Ok(line) = git::commit_parents(&repo.cwd, c) else {
+        return false;
+    };
+    if line.split_whitespace().count() != 2 {
+        return false;
+    }
+    let parent = git::rev(&repo.cwd, &format!("{c}^"));
+    is_landing(
+        repo,
+        &at_rev(repo, parent.as_deref()),
+        &at_rev(repo, Some(c)),
+        parent.as_deref(),
+        |reviewed| git::diff_names(&repo.cwd, reviewed, c).ok(),
+    ) == Landing::Yes
+}
+
 /// Whether `reviewed` is `submitted`, or the same change rebased: what `ship`
 /// lands for a submitted row, and so what a close folded into its landing may
 /// record (#136). `None` when either commit is not here.
