@@ -863,8 +863,43 @@ fn branch(repo: &Repo, id: &str) -> Res<()> {
     Ok(())
 }
 
-/// `path.md #12`, `path.md §3`, `path.md R7` — the sections a brief points at, so
-/// a worker reads those rather than the whole file.
+/// The id a section token names, marker and trailing dots dropped: `§17`, `17.`
+/// and `#17` are `17`, `§22.1` is `22.1`, `#1183` is `1183`, `sect4` is `4`, `R7`
+/// stays `R7`. `None` when the token is not a number or an `R` number, or, with
+/// `marked_only`, when it carries no marker.
+fn section_id(tok: &str, marked_only: bool) -> Option<String> {
+    let t = tok.trim_end_matches('.');
+    let (rest, marked) = match t
+        .strip_prefix('#')
+        .or_else(|| t.strip_prefix('§'))
+        .or_else(|| t.strip_prefix("sect"))
+    {
+        Some(r) => (r, true),
+        None => (t, false),
+    };
+    let (prefix, num) = match rest.strip_prefix('R') {
+        Some(n) if !marked => ("R", n),
+        _ => ("", rest),
+    };
+    let numeric = num.starts_with(|c: char| c.is_ascii_digit())
+        && num.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let marked = marked || !prefix.is_empty();
+    (numeric && (marked || !marked_only)).then(|| format!("{prefix}{num}"))
+}
+
+/// The id of a markdown heading, given its text after the heading's own `#`s
+/// (`17. Faces`, `§17 Faces`, `#1183 — …`): the first token through `section_id`,
+/// so a citation of any of those spellings finds the heading. `None` for a
+/// heading that opens with a word.
+#[allow(dead_code)] // the heading resolver (#152) calls it
+fn heading_id(text: &str) -> Option<String> {
+    section_id(text.split_whitespace().next()?, false)
+}
+
+/// `path.md §3`, `path.md#3`, `path.md #12`, `path.md R7`, `path.md sect4` — the
+/// sections a brief points at, so a worker reads those rather than the whole file.
+/// A section counts only when marked: `path.md (895 KB)` and `path.md 22` cite the
+/// file alone.
 fn refs(text: &str) -> Vec<String> {
     let words: Vec<&str> = text.split_whitespace().collect();
     let clean = |w: &str| {
@@ -872,33 +907,31 @@ fn refs(text: &str) -> Vec<String> {
             .trim_end_matches(['.', ',', ';', ':', ')'])
             .to_string()
     };
-    // `#12`, `§3`, `R7`, `sect4`, `section 4`'s `4`, `12.1`.
-    let is_section = |n: &str| {
-        let rest = n
-            .strip_prefix('#')
-            .or_else(|| n.strip_prefix('§'))
-            .or_else(|| n.strip_prefix("sect"))
-            .or_else(|| n.strip_prefix('R'))
-            .unwrap_or(n);
-        !rest.is_empty()
-            && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
-            && rest.starts_with(|c: char| c.is_ascii_digit())
-    };
     let mut out: Vec<String> = Vec::new();
     for (i, w) in words.iter().enumerate() {
         let w = clean(w);
-        if !w.ends_with(".md") {
-            continue;
-        }
-        let secs: Vec<String> = words[i + 1..]
-            .iter()
-            .map(|n| clean(n))
-            .take_while(|n| is_section(n))
+        // `path.md#4` carries its first section on the file name.
+        let (file, attached) = match w.find(".md").map(|p| p + 3) {
+            Some(e) if w.len() > e => match section_id(&w[e..], true) {
+                Some(_) => (w[..e].to_string(), Some(w[e..].to_string())),
+                None => continue,
+            },
+            Some(_) => (w.clone(), None),
+            None => continue,
+        };
+        let secs: Vec<String> = attached
+            .into_iter()
+            .chain(
+                words[i + 1..]
+                    .iter()
+                    .map(|n| clean(n))
+                    .take_while(|n| section_id(n, true).is_some()),
+            )
             .collect();
         let r = if secs.is_empty() {
-            w
+            file
         } else {
-            format!("{w} {}", secs.join(" "))
+            format!("{file} {}", secs.join(" "))
         };
         if !out.contains(&r) {
             out.push(r);

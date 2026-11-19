@@ -873,8 +873,12 @@ The queue is read by agents, so every read is priced in tokens.
   a terminal, byte-identical otherwise.
 - **The brief is the worker's only document.** `delegate` prints the task, the rework note, the
   steps and the rules, and names the sections the text cites (`refs: client/FINDINGS.md #779`) so the
-  worker reads those rather than whole files. `review` prints its checklist once, on
-  `--checklist`.
+  worker reads those rather than whole files. One grammar: a section counts only when marked,
+  `X.md §17`, `X.md#17`, `X.md #1183`, `X.md sect4` or `X.md R7` (several may follow one another); a
+  bare number or a parenthesised size (`X.md (895 KB)`, `X.md 22`) cites the file alone. A section's
+  id is the first token of a heading's text without its marker or trailing dot, so `§17`, `#17` and
+  `17.` all match `## 17. Faces`, and `#1183` matches `## #1183 — …`; a dotted id (`17.2`) matches
+  its own heading. `review` prints its checklist once, on `--checklist`.
 - **A document too big to cite whole becomes a directory.** A `delegate.context` or `area_docs`
   entry ending `/` (`context = ["plan/"]`, `area_docs = ["findings/"]`) cites, per task, the file
   named for its area (`plan/faces.md`), else the directory's `README.md` or `index.md` — never the

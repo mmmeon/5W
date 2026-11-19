@@ -285,3 +285,29 @@ fn a_brief_for_a_branch_cut_before_a_split_says_to_rebase() {
     r.git(&wt, &["rebase", "-q", "main"]);
     assert!(!r.ok(&r.main, &["delegate", "1"]).contains("rebase"));
 }
+
+/// A section counts only when marked (#151): a parenthesised size or a bare
+/// number after a file name is not one; `§`, `#` (attached or apart) are.
+#[test]
+fn a_bare_or_parenthesised_number_after_a_file_is_not_a_section() {
+    let r = Repo::new("refs-marked");
+    for f in ["A.md", "B.md", "C.md", "D.md", "E.md"] {
+        std::fs::write(r.main.join(f), "x\n").unwrap();
+    }
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
+    r.ok(
+        &r.main,
+        &[
+            "add",
+            "fix it",
+            "--body",
+            "A.md (895 KB) and B.md 22 and C.md §22.1 and D.md#4 and E.md #1183, then A.md §2.",
+        ],
+    );
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    assert!(
+        b.contains("refs: A.md, B.md, C.md §22.1, D.md #4, E.md #1183, A.md §2 —"),
+        "{b}"
+    );
+}
