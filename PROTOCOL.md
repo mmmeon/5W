@@ -17,7 +17,7 @@ If `5w` is installed, use it instead of editing.
   (below) and leaves the file alone, so a round of review costs the trunk no commit. `[~]` stays a
   legal mark for a queue edited by hand, and means the same thing.
 - Fields follow the title, space-separated, any order: `@area`, `!1`–`!4` complexity, `>lane`,
-  `needs:#a,#b`, `branch:<name>`, `rework:"<reason>"`, `via:<how>`, `submitted:<sha>`,
+  `needs:#a,#b`, `from:#n` (the task that raised this one; traced, never blocking), `branch:<name>`, `rework:"<reason>"`, `via:<how>`, `submitted:<sha>`,
   `reviewed:<sha>`. A field value holds no spaces; `rework` is double-quoted with `\"` for a quote.
 - Lanes are named in `.5w.toml`, each with a kind: `agent` (anything can do it), `restricted`
   (needs a machine, an account or a secret), `manual` (a person, by hand, outside the repository),

@@ -940,3 +940,42 @@ fn a_staged_edit_to_the_queue_keeps_the_new_row() {
         "{head}"
     );
 }
+
+#[test]
+fn from_links_a_row_to_the_one_that_raised_it_and_never_blocks() {
+    let r = Repo::new("from");
+    r.ok(&r.main, &["add", "the question"]);
+    r.ok(&r.main, &["add", "the answer's work", "from:#1"]);
+    r.ok(&r.main, &["add", "later", "from:#1"]);
+    r.ok(&r.main, &["set", "3", "from", "#2"]);
+    assert!(r.line(2).contains("from:#1"), "{}", r.line(2));
+    assert!(r.line(3).contains("from:#2"), "{}", r.line(3));
+    assert!(r.fails(&r.main, &["add", "x", "from:#99"]).contains("#99"));
+    assert!(
+        r.fails(&r.main, &["set", "2", "from", "#99"])
+            .contains("#99")
+    );
+
+    // It does not block: the row is ready while its source is open.
+    assert!(r.ok(&r.main, &["ready"]).contains("#2"));
+
+    let both = |r: &Repo| {
+        let s1 = r.ok(&r.main, &["show", "1"]);
+        let s2 = r.ok(&r.main, &["show", "2"]);
+        assert!(s1.contains("raised #2"), "{s1}");
+        assert!(s2.contains("from #1"), "{s2}");
+    };
+    both(&r);
+
+    // Still traced from both ends once the source is closed and archived.
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["archive"]);
+    both(&r);
+    assert!(
+        r.ok(&r.main, &["show", "2", "--json"])
+            .contains("\"from\":1")
+    );
+    r.ok(&r.main, &["set", "3", "from", "-"]);
+    assert!(!r.line(3).contains("from:"), "{}", r.line(3));
+    r.ok(&r.main, &["lint"]);
+}

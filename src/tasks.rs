@@ -25,7 +25,7 @@ read
 
 write (a queue edit commits itself to the trunk, and only itself)
   add <text> [fields] [--body <text>|-]   over-long text is split into title + body
-  set <id> <area|level|lane|needs|branch|body> <value|->
+  set <id> <area|level|lane|needs|from|branch|body> <value|->
   submit <id> [branch]    worker: hand it back (writes the review ref, not a commit)
   accept <id>... [--at <rev>] [--force]   several ids: one commit; a refusal accepts none
   reject <id> <reason>    send it back (writes the review ref, not a commit)
@@ -392,6 +392,9 @@ impl<'a> Q<'a> {
             ids(&self.unmet(t)),
             opt(&t.rework),
         );
+        if let Some(f) = t.from {
+            out += &format!(",\"from\":{f}");
+        }
         if body {
             out += &format!(
                 ",\"body\":[{}],\"via\":{},\"submitted\":{},\"reviewed\":{},\"archived\":{}",
@@ -788,6 +791,19 @@ fn print_task(q: &Q, t: &Task) {
     if !deps.is_empty() {
         facts.push(format!("blocks {}", ids_str(&deps)));
     }
+    if let Some(f) = t.from {
+        facts.push(format!("from #{f}"));
+    }
+    let raised: Vec<u64> = q
+        .tasks
+        .iter()
+        .chain(&q.archived)
+        .filter(|d| d.from == Some(t.id))
+        .map(|d| d.id)
+        .collect();
+    if !raised.is_empty() {
+        facts.push(format!("raised {}", ids_str(&raised)));
+    }
     if let Some(s) = &t.submitted {
         facts.push(format!("submitted at {}", short(s)));
     }
@@ -1105,6 +1121,11 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
                 say(format!("#{} needs #{n}, which does not exist", t.id));
             }
         }
+        if let Some(f) = t.from
+            && !ids.contains(&f)
+        {
+            say(format!("#{} is from:#{f}, which does not exist", t.id));
+        }
         let lane = t.lane.as_deref().unwrap_or(&cfg.default_lane);
         if cfg.lane(lane).is_none() {
             say(format!(
@@ -1260,7 +1281,13 @@ fn validate_field(repo: &Repo, w: &str, ids: &HashSet<u64>) -> Res<Kind> {
                 }
             }
         }
-        _ => bail!("not a field: {w:?} (want @area !n >lane needs:#a,#b branch:x)"),
+        Kind::From => {
+            let n: u64 = w[6..].parse().map_err(|_| format!("bad id in {w}"))?;
+            if !ids.contains(&n) {
+                bail!("from #{n}, which does not exist");
+            }
+        }
+        _ => bail!("not a field: {w:?} (want @area !n >lane needs:#a,#b from:#n branch:x)"),
     }
     Ok(k)
 }
@@ -1279,7 +1306,8 @@ fn normalise_field(a: &str) -> String {
 }
 
 fn add(repo: &Repo, args: &[String]) -> Res<()> {
-    let usage = "usage: 5w add <text> [@area] [!n] [>lane] [needs:#1,#2] [--body <text>|-]";
+    let usage =
+        "usage: 5w add <text> [@area] [!n] [>lane] [needs:#1,#2] [from:#n] [--body <text>|-]";
     let mut text = None;
     let mut fields = Vec::new();
     let mut body: Option<String> = None;
@@ -1377,7 +1405,7 @@ fn add(repo: &Repo, args: &[String]) -> Res<()> {
 }
 
 fn set(repo: &Repo, args: &[String]) -> Res<()> {
-    let usage = "usage: 5w set <id> <area|level|lane|needs|branch|body> <value|->";
+    let usage = "usage: 5w set <id> <area|level|lane|needs|from|branch|body> <value|->";
     let id = parse_id(args.first().ok_or(usage)?)?;
     let field = args.get(1).ok_or(usage)?.as_str();
     let value = args.get(2).ok_or(usage)?.as_str();
@@ -1397,6 +1425,10 @@ fn set(repo: &Repo, args: &[String]) -> Res<()> {
         "level" => (Kind::Level, value.trim_start_matches('!').to_string()),
         "lane" => (Kind::Lane, value.trim_start_matches('>').to_string()),
         "needs" => (Kind::Needs, value.trim_start_matches("needs:").to_string()),
+        "from" => {
+            let v = value.trim_start_matches("from:").trim_start_matches('#');
+            (Kind::From, format!("#{v}"))
+        }
         "branch" => (Kind::Branch, value.to_string()),
         _ => bail!("{usage}"),
     };
@@ -1407,6 +1439,7 @@ fn set(repo: &Repo, args: &[String]) -> Res<()> {
             Kind::Level => format!("!{v}"),
             Kind::Lane => format!(">{v}"),
             Kind::Needs => format!("needs:{v}"),
+            Kind::From => format!("from:{v}"),
             _ => format!("branch:{v}"),
         };
         if validate_field(repo, &spelled, &ids)? != kind {

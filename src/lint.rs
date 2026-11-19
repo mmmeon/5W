@@ -596,6 +596,7 @@ fn three_way(
         && pick(b.map(|t| &t.level), &a.level, &s.level, &n.level)
         && pick(b.map(|t| &t.lane), &a.lane, &s.lane, &n.lane)
         && pick(b.map(|t| &t.needs), &a.needs, &s.needs, &n.needs)
+        && pick(b.map(|t| &t.from), &a.from, &s.from, &n.from)
         && pick(b.map(|t| &t.branch), &a.branch, &s.branch, &n.branch)
         && pick(b.map(|t| &t.rework), &a.rework, &s.rework, &n.rework)
         && pick(b.map(|t| &t.via), &a.via, &s.via, &n.via)
@@ -1072,6 +1073,7 @@ fn fields(t: &Task) -> String {
             t.level,
             &t.lane,
             &t.needs,
+            &t.from,
             &t.branch,
             &t.rework,
             &t.via,
@@ -1346,6 +1348,11 @@ fn judge_row(
         if !new_ids.contains(d) {
             say(id, format!("needs #{d}, which does not exist"));
         }
+    }
+    if let Some(f) = n.from
+        && !new_ids.contains(&f)
+    {
+        say(id, format!("from:#{f}, which does not exist"));
     }
     if let Some(b) = &n.branch
         && !git::is_branch_name(&repo.primary, b)

@@ -59,10 +59,16 @@ is present) and per branch (`git-town-branch.<b>.parent` / `.branchtype`).
 | `!1`–`!4`                | complexity — the _decision content_, not the size. Picks which model can be trusted with it   |
 | `>lane`                  | who can execute it at all: a configured name with a kind — `agent`, `restricted`, `manual`, `decision` (defaults: `>agent` `>restricted` `>manual` `>owner`) |
 | `needs:#a,#b`            | blocked until every one is `[x]`                                                              |
+| `from:#n`                | the task that raised this one; traced, never blocking. `show` lists both ends, archived rows too |
 | `branch:`                | the branch doing the work; `ship` keys the gate on it                                         |
 | `rework:"…"`             | why the last attempt was rejected; `delegate` opens with it                                   |
 | `via:`                   | how it closed — `review`, or the lane's close word (`self`, `decided`)                        |
 | `submitted:` `reviewed:` | the commits submit and accept saw, as full shas (text output shows 12 digits, `--json` all); `accept` and `ship` check them |
+
+A decision answered in part is closed with what was decided, and the open part is filed as a new row
+`from:#n` the closed one, rather than held in a partial state. `from:` is the link: `5w add <text> from:#n`
+or `5w set <id> from #n` (`-` clears it); lint checks the id is in the queue or the archive.
+
 
 `[ ]` open · `[~]` submitted · `[x]` closed. A row out for review usually reads `[ ]`: submit and
 reject write the task's **review ref**, not the file (*Review on a ref*). Lines inside ```fences are

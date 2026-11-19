@@ -48,6 +48,8 @@ pub struct Task {
     pub level: Option<u8>,
     pub lane: Option<String>,
     pub needs: Vec<u64>,
+    /// The task that raised this one; traced, never blocking.
+    pub from: Option<u64>,
     pub branch: Option<String>,
     pub rework: Option<String>,
     pub via: Option<String>,
@@ -69,6 +71,7 @@ pub enum Kind {
     Level,
     Lane,
     Needs,
+    From,
     Branch,
     Rework,
     Via,
@@ -129,6 +132,12 @@ pub fn classify(w: &str) -> Kind {
         && v.bytes().any(|b| b.is_ascii_digit())
     {
         return Kind::Needs;
+    }
+    if let Some(v) = w.strip_prefix("from:#")
+        && !v.is_empty()
+        && all(v, |b| b.is_ascii_digit())
+    {
+        return Kind::From;
     }
     if let Some(v) = w.strip_prefix("branch:")
         && !v.is_empty()
@@ -287,6 +296,7 @@ pub fn parse(text: &str) -> Vec<Task> {
                         .filter_map(|n| n.parse().ok())
                         .collect();
                 }
+                Kind::From => t.from = w[6..].parse().ok(),
                 Kind::Branch => t.branch = Some(w[7..].into()),
                 Kind::Rework => t.rework = Some(unescape(&w[8..w.len() - 1])),
                 Kind::Via => t.via = Some(w[4..].into()),
@@ -376,6 +386,7 @@ fn repr(kind: Kind, v: &str) -> String {
         Kind::Level => format!("!{v}"),
         Kind::Lane => format!(">{v}"),
         Kind::Needs => format!("needs:{v}"),
+        Kind::From => format!("from:{v}"),
         Kind::Branch => format!("branch:{v}"),
         Kind::Rework => format!("rework:\"{}\"", escape(v)),
         Kind::Via => format!("via:{v}"),
@@ -672,8 +683,8 @@ impl Doc {
 pub fn identical(o: &Task, n: &Task) -> bool {
     o.text == n.text
         && o.body == n.body
-        && (&o.area, o.level, &o.lane, &o.needs, &o.branch)
-            == (&n.area, n.level, &n.lane, &n.needs, &n.branch)
+        && (&o.area, o.level, &o.lane, &o.needs, &o.from, &o.branch)
+            == (&n.area, n.level, &n.lane, &n.needs, &n.from, &n.branch)
         && (&o.rework, &o.via, &o.submitted, &o.reviewed)
             == (&n.rework, &n.via, &n.submitted, &n.reviewed)
 }
