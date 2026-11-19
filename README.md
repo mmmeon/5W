@@ -430,6 +430,15 @@ changes — so an unsquashed ship keeps the two, and so does a gated one (above)
 exactly this shape and no other mixture of queue and code: one row, open or submitted to
 `[x] via:review` with `reviewed:`, no other row touched, and nothing but the queue files different
 from the tree `reviewed:` names — so a close cannot ride in beside code that is not its branch's.
+And `reviewed:` has to be what the row's own review submitted (or that change rebased), read from
+`refs/5w/review/<id>` or the `refs/5w/log/<id>` ship ends it into: otherwise a row could close
+beside any commit with the right tree. The squash leaves the reviewed commit off the trunk, so a
+server's pre-receive (or a clone fetching only the trunk) can check the fold only with that log,
+which carries the reviewed commit too. `ship` prints the push — `git push <remote>
+refs/5w/log/<id> && git push <remote> <trunk>`, the log first, since a hook sees only refs
+already there — and a push without it is refused naming the ref. Where `ship` cannot fold a close
+lint could check (a branch that landed under another task's change), it closes after the landing
+as before.
 
 **`--sync` replays only the branch's own commits.** A child of a parent that landed by `--squash`,
 or was rebased as it shipped, still holds the parent's old commits, which are not on the trunk;

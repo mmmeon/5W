@@ -733,3 +733,137 @@ fn lint_refuses_a_close_beside_code_that_is_not_the_reviewed_change() {
     let out = r.fails(&r.main, &["lint", "main~1..main"]);
     assert!(out.contains("a queue edit is its own commit"), "{out}");
 }
+
+/// A task submitted on a two-commit branch and shipped `--squash`, so the close
+/// folds into the landing; returns the branch's tip.
+fn folded(r: &Repo, id: &str, branch: &str, file: &str) -> String {
+    r.ok(&r.main, &["wt", "new", branch]);
+    let wt = r.wt(branch);
+    r.commit_in(&wt, file, "a\n");
+    r.commit_in(&wt, file, "a\nb\n");
+    let tip = r.git(&wt, &["rev-parse", "HEAD"]);
+    r.ok(&wt, &["submit", id, branch]);
+    let out = r.ok(&r.main, &["ship", "--squash", branch]);
+    assert!(out.contains("closed in the landing"), "{out}");
+    tip
+}
+
+/// The pre-commit hook judges a fold staged in the index as `lint <rev>` judges
+/// it as a commit: the real landing passes, and the same landing with a field
+/// accept never writes changed — `from:` here — does not (#136).
+#[test]
+fn lint_staged_passes_a_real_fold_and_refuses_one_that_moves_another_field() {
+    let r = Repo::new("foldstaged");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["add", "two", "from:#1"]);
+    folded(&r, "2", "feat/x", "f");
+    r.ok(&r.main, &["lint", "main~1..main"]);
+    let line = r.line(2);
+    assert!(
+        line.contains("from:#1") && line.contains("via:review"),
+        "{line}"
+    );
+
+    r.git(&r.main, &["reset", "-q", "--soft", "main~1"]);
+    r.ok(&r.main, &["lint", "--staged"]);
+
+    let p = r.main.join("TASKS.md");
+    let s = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(&p, s.replace(" from:#1", "")).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    let out = r.fails(&r.main, &["lint", "--staged"]);
+    assert!(out.contains("a queue edit is its own commit"), "{out}");
+}
+
+/// A squash leaves the reviewed commit off the trunk, so a server's hook can
+/// only check a fold against the task's review: `ship` names the push that
+/// takes it there, a push without it is refused naming it, and with it the
+/// trunk goes through (#136).
+#[test]
+fn a_fold_reaches_a_hooked_server_once_its_review_is_pushed() {
+    let r = Repo::new("foldserver");
+    let _server = server_of(&r);
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "feat/x"]);
+    let wt = r.wt("feat/x");
+    r.commit_in(&wt, "f", "a\n");
+    r.commit_in(&wt, "f", "a\nb\n");
+    r.ok(&wt, &["submit", "1", "feat/x"]);
+    let out = r.ok(&r.main, &["ship", "--squash", "feat/x"]);
+    assert!(out.contains("closed in the landing"), "{out}");
+    assert!(
+        out.contains("git push origin refs/5w/log/1 && git push origin main"),
+        "{out}"
+    );
+
+    let (ok, err) = push_to(&r, &["main"]);
+    assert!(!ok, "{err}");
+    assert!(
+        err.contains("#1 closes in this landing") && err.contains("refs/5w/log/1"),
+        "{err}"
+    );
+    assert!(!err.contains("a queue edit is its own commit"), "{err}");
+
+    let (ok, err) = push_to(&r, &["refs/5w/log/1"]);
+    assert!(ok, "{err}");
+    let (ok, err) = push_to(&r, &["main"]);
+    assert!(ok, "{err}");
+}
+
+/// A close folded into code has to be of the change its own row submitted: a
+/// peer's row closed `via:review` beside code it never submitted is refused,
+/// whether `reviewed:` names a stand-in commit with the landing's tree or
+/// `submitted:` names it too (#136).
+#[test]
+fn lint_refuses_a_peers_close_beside_code_that_row_never_submitted() {
+    let r = Repo::new("foldpeer");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["add", "two"]);
+    r.ok(&r.main, &["wt", "new", "feat/b"]);
+    let wt = r.wt("feat/b");
+    r.commit_in(&wt, "f", "a\n");
+    r.ok(&wt, &["submit", "2", "feat/b"]);
+    let t2 = r.git(&wt, &["rev-parse", "HEAD"]);
+
+    // The stand-in: main plus code.rs, with no queue edit.
+    r.git(&r.main, &["checkout", "-q", "-b", "standin"]);
+    r.commit_in(&r.main, "code.rs", "fn main() {}\n");
+    let x = r.git(&r.main, &["rev-parse", "HEAD"]);
+    r.git(&r.main, &["checkout", "-q", "main"]);
+
+    for (sub, rev) in [(t2.as_str(), x.as_str()), (x.as_str(), x.as_str())] {
+        let p = r.main.join("TASKS.md");
+        let s = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(
+            &p,
+            s.replace(
+                "- [ ] #2",
+                &format!("- [x] #2 branch:feat/b via:review submitted:{sub} reviewed:{rev}"),
+            ),
+        )
+        .unwrap();
+        std::fs::write(r.main.join("code.rs"), "fn main() {}\n").unwrap();
+        r.git(&r.main, &["add", "-A"]);
+        r.git(&r.main, &["commit", "-q", "--no-verify", "-m", "sneak"]);
+        let out = r.fails(&r.main, &["lint", "main~1..main"]);
+        assert!(out.contains("a queue edit is its own commit"), "{out}");
+        r.git(&r.main, &["reset", "-q", "--hard", "main~1"]);
+    }
+}
+
+/// A fold writes only what a queue commit would: an archive nobody has yet
+/// stays absent rather than landing empty (#136).
+#[test]
+fn a_fold_writes_no_empty_archive() {
+    let r = Repo::new("foldarchive");
+    r.ok(&r.main, &["add", "one"]);
+    assert_eq!(
+        r.git(&r.main, &["ls-tree", "--name-only", "main", "DONE.md"]),
+        ""
+    );
+    folded(&r, "1", "feat/x", "f");
+    assert_eq!(
+        r.git(&r.main, &["ls-tree", "--name-only", "main", "DONE.md"]),
+        ""
+    );
+}

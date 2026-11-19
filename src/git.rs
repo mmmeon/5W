@@ -640,6 +640,12 @@ const PINNED_ENV: [(&str, &str); 2] = [("GIT_DIFF_OPTS", "--unified=3"), ("GIT_E
 /// `git diff-tree -r` with the given arguments, and every option config could
 /// otherwise set spelled out, for output that depends on the commits alone.
 fn pinned_diff<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    pinned("diff-tree", args)
+}
+
+/// `pinned_diff`'s settings on `cmd`: `diff-tree` between commits, or `diff`
+/// where one side is the index, which `diff-tree` cannot read (#136).
+fn pinned<'a>(cmd: &'a str, args: &[&'a str]) -> Vec<&'a str> {
     let mut v = vec![
         "-c",
         "core.quotePath=true",
@@ -657,7 +663,7 @@ fn pinned_diff<'a>(args: &[&'a str]) -> Vec<&'a str> {
         "diff.renames=false",
         "-c",
         "diff.ignoreSubmodules=none",
-        "diff-tree",
+        cmd,
         "-r",
         "--no-color",
         "--no-ext-diff",
@@ -1146,7 +1152,7 @@ pub fn diff_names(dir: &Path, from: &str, to: &str) -> Res<String> {
 pub fn staged_names_from(dir: &Path, rev: &str, env: &[(&str, &str)]) -> Res<Out> {
     raw(
         dir,
-        &pinned_diff(&["--cached", "--name-only", "-z", rev]),
+        &pinned("diff", &["--cached", "--name-only", "-z", rev]),
         env,
         None,
     )
@@ -1479,7 +1485,8 @@ pub fn write_tree(dir: &Path, env: &[(&str, &str)]) -> Res<String> {
 /// `base`'s tree with each named path replaced by a blob of the text given —
 /// a tree built without touching any checkout, which `ship --squash` uses to
 /// put a queue edit in the landing commit it is about to write. `common` is
-/// where the private index goes; it is removed whatever happens.
+/// where the private index goes; it is removed whatever happens. An empty text
+/// for a path `base` lacks adds nothing.
 pub fn tree_with(dir: &Path, common: &Path, base: &str, files: &[(&str, &str)]) -> Res<String> {
     let index = common.join(format!("5w-tree-index{}", std::process::id()));
     let idx = index.to_string_lossy().into_owned();
@@ -1487,6 +1494,11 @@ pub fn tree_with(dir: &Path, common: &Path, base: &str, files: &[(&str, &str)]) 
     let out = (|| -> Res<String> {
         read_tree(dir, base, &env)?;
         for (name, text) in files {
+            // An archive nobody has written yet stays unwritten, as a queue
+            // commit leaves it (`store::write`).
+            if text.is_empty() && blob_id(dir, base, name).is_none() {
+                continue;
+            }
             let o = write_blob(dir, text)?;
             if !o.ok {
                 return Err(format!("git hash-object: {}", o.stderr.trim()));

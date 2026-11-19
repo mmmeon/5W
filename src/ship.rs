@@ -478,7 +478,18 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // the commit after the landing, carrying `Landed: <base>..<its parent>`,
     // and a commit cannot name itself. So the gate keeps two, which is what it
     // asks for; ungated, a task costs the trunk one commit (`lint::is_landing`).
-    let folding = squash && closing.is_some() && !gating;
+    // And only a close lint can check: the row's `submitted:` landing as is or
+    // rebased, not a change that landed under another task (`landed_under`),
+    // which closes after the landing as before.
+    let folding = squash
+        && !gating
+        && closing.is_some_and(|id| {
+            rows.iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.submitted.as_deref())
+                .and_then(|s| crate::lint::same_change(repo, Some(&trunk_sha), &tip, s))
+                == Some(true)
+        });
 
     // --- squash: build the commit, move nothing yet --------------------------------------
     let mut land = tip.clone();
@@ -584,6 +595,15 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             "  #{id} accepted at {} — closed in the landing",
             short(&tip)
         );
+        // A server's hook checks the close against the task's review, which
+        // carries the reviewed commit the squash left off the trunk: it has to
+        // be there before the trunk is.
+        if let Some(remote) = git::remotes(p).and_then(|r| r.lines().next().map(String::from)) {
+            println!(
+                "  push the review first, then {trunk}: git push {remote} {} && git push {remote} {trunk}",
+                crate::review::log_ref_name(id)
+            );
+        }
     } else if let Some(id) = closing {
         // The close goes on top of the code, so the trunk never moved under the
         // branch and what it records as reviewed is on the trunk. Under the gate

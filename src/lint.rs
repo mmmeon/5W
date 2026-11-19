@@ -144,12 +144,18 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
                 &files,
                 git::current_branch(&repo.cwd).as_deref(),
                 "staged",
-                is_landing(repo, &at_rev(repo, head.as_deref()), &new, |reviewed| {
-                    git::staged_names_from(&repo.cwd, reviewed, &env)
-                        .ok()
-                        .filter(|o| o.ok)
-                        .map(|o| o.stdout)
-                }),
+                is_landing(
+                    repo,
+                    &at_rev(repo, head.as_deref()),
+                    &new,
+                    head.as_deref(),
+                    |reviewed| {
+                        git::staged_names_from(&repo.cwd, reviewed, &env)
+                            .ok()
+                            .filter(|o| o.ok)
+                            .map(|o| o.stdout)
+                    },
+                ),
                 &mut problems,
             );
             links(
@@ -264,6 +270,7 @@ pub fn commits_on(
                 repo,
                 &at_rev(repo, parent.as_deref()),
                 &at_rev(repo, Some(c)),
+                parent.as_deref(),
                 |reviewed| git::diff_names(&repo.cwd, reviewed, c).ok(),
             ),
             problems,
@@ -1034,51 +1041,137 @@ fn touches_queue(cfg: &Config, files: &[&str]) -> bool {
     files.iter().any(|f| *f == cfg.file || *f == cfg.archive)
 }
 
+/// What `is_landing` makes of a commit mixing code and a queue edit.
+#[derive(Debug, PartialEq)]
+enum Landing {
+    /// Not a landing: judged as any queue commit is.
+    No,
+    /// A landing closing the row it lands.
+    Yes,
+    /// The shape of one, but what it would be checked against is not here: the
+    /// line to say instead of the generic refusal, naming what to fetch or push.
+    Unread(String),
+}
+
 /// The one commit that may carry code and a queue edit together: a `ship
 /// --squash` landing closing the row it lands. Exactly one row changes, from
-/// open or submitted to `[x] via:review` with `reviewed:` a sha, and no other
-/// row is added, dropped or touched — and the commit's tree is `reviewed:`'s
-/// tree with only the queue files changed, which is exactly what a squash
-/// builds: the close of the very change in the commit, not of some other
-/// branch's. `differs` names the paths (NUL-separated) the commit's tree differs
-/// in from a revision, `None` when that cannot be read. Anything else mixing the
-/// two is still refused, because the guarantee being kept is that a queue commit
-/// cannot quietly carry an edit to a peer's row (#36, #136).
+/// open or submitted to `[x] via:review` — mark, `rework:`, `via:`,
+/// `submitted:`, `branch:` and `reviewed:` only, as accept writes them; its
+/// title, body, `from:` and `answer:` stay — and no other row is added,
+/// dropped or touched. Its `submitted:` is a commit the task's own review
+/// record says was submitted for it (the review ref, or the log `ship` ended it
+/// into; a legacy `[~]` row's own `submitted:`), its `reviewed:` that commit or
+/// the same change rebased onto `parent`, and the commit's tree is
+/// `reviewed:`'s with only the queue files changed — exactly what a squash
+/// builds: the close of the very change in the commit, submitted for that row,
+/// not some other branch's. `differs` names the paths (NUL-separated) the
+/// commit's tree differs in from a revision, `None` when that cannot be read.
+/// Anything else mixing the two is still refused, because the guarantee being
+/// kept is that a queue commit cannot quietly carry an edit to a peer's row
+/// (#36, #136).
 fn is_landing(
     repo: &Repo,
     old: &Snap,
     new: &Snap,
+    parent: Option<&str>,
     differs: impl Fn(&str) -> Option<String>,
-) -> bool {
+) -> Landing {
     let ((oq, oa), (nq, na)) = (old.tasks(), new.tasks());
     let (before, after) = ([oq, oa].concat(), [nq, na].concat());
     let (before, after) = (queue::by_id(&before), queue::by_id(&after));
     // No row appears or disappears: a landing closes one, it adds none.
     if before.len() != after.len() || before.keys().any(|id| !after.contains_key(id)) {
-        return false;
+        return Landing::No;
     }
     let mut touched = queue::changed_ids(&before, &after);
     touched.extend(queue::moved_ids(&before, &after));
     let [id] = touched.into_iter().collect::<Vec<_>>()[..] else {
         // No row changed, or more than one: judged as any queue commit is.
-        return false;
+        return Landing::No;
     };
     let (o, n) = (before[&id], after[&id]);
+    let kept = |t: &Task| {
+        format!(
+            "{:?}",
+            (
+                words(t),
+                &t.area,
+                t.level,
+                &t.lane,
+                &t.needs,
+                &t.from,
+                &t.answer
+            )
+        )
+    };
     let closes = o.state != State::Done
         && n.state == State::Done
         && n.via.as_deref() == Some("review")
-        && is_sha(n.reviewed.as_deref());
+        && kept(o) == kept(n);
+    let (Some(reviewed), Some(submitted)) = (n.reviewed.as_deref(), n.submitted.as_deref()) else {
+        return Landing::No;
+    };
+    if !closes || !is_sha(Some(reviewed)) || !is_sha(Some(submitted)) {
+        return Landing::No;
+    }
+    let log = crate::review::log_ref_name(id);
+    let unread = |what: String| {
+        Landing::Unread(format!(
+            "#{id} closes in this landing, but {what} is not here to check it against — fetch or push {log} (it carries the review and the reviewed commit)"
+        ))
+    };
+    // The record of what was submitted for this row, never the row's own say.
+    let record = match (o.state, o.submitted.as_deref()) {
+        (State::Review, Some(s)) => vec![s.to_string()],
+        _ => match crate::review::submits(repo, id) {
+            Some(r) => r,
+            None => return unread(format!("its review ({log})")),
+        },
+    };
+    let same = |a: &str, b: &str| a.starts_with(b) || b.starts_with(a);
+    if !record.iter().any(|r| same(r, submitted)) {
+        return Landing::No;
+    }
+    match same_change(repo, parent, reviewed, submitted) {
+        Some(true) => {}
+        Some(false) => return Landing::No,
+        None => return unread(format!("reviewed:{}", &reviewed[..reviewed.len().min(12)])),
+    }
     // What lands beside the close is what was reviewed, and nothing more.
-    closes
-        && n.reviewed
-            .as_deref()
-            .and_then(&differs)
-            .is_some_and(|names| {
-                names
-                    .split('\0')
-                    .filter(|f| !f.is_empty())
-                    .all(|f| f == repo.cfg.file || f == repo.cfg.archive)
-            })
+    match differs(reviewed) {
+        None => unread(format!("reviewed:{}", &reviewed[..reviewed.len().min(12)])),
+        Some(names) => match names
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .all(|f| f == repo.cfg.file || f == repo.cfg.archive)
+        {
+            true => Landing::Yes,
+            false => Landing::No,
+        },
+    }
+}
+
+/// Whether `reviewed` is `submitted`, or the same change rebased: what `ship`
+/// lands for a submitted row, and so what a close folded into its landing may
+/// record (#136). `None` when either commit is not here.
+pub fn same_change(
+    repo: &Repo,
+    parent: Option<&str>,
+    reviewed: &str,
+    submitted: &str,
+) -> Option<bool> {
+    let p = &repo.primary;
+    let git::Recorded::Commit(r) = git::recorded(p, reviewed) else {
+        return None;
+    };
+    let git::Recorded::Commit(s) = git::recorded(p, submitted) else {
+        return None;
+    };
+    if r == s {
+        return Some(true);
+    }
+    let base = parent?;
+    Some(git::change_id(p, base, &r).ok()? == git::change_id(p, base, &s).ok()?)
 }
 
 /// A queue edit is its own commit, on the trunk — except the one landing shape
@@ -1088,7 +1181,7 @@ fn shape(
     files: &[&str],
     branch: Option<&str>,
     at: &str,
-    landing: bool,
+    landing: Landing,
     out: &mut Vec<String>,
 ) {
     let cfg = &repo.cfg;
@@ -1101,16 +1194,20 @@ fn shape(
                 && **f != "PROTOCOL.md"
         })
         .collect();
-    if !others.is_empty() && !landing {
-        out.push(format!(
-            "{at}: a queue edit is its own commit — also touches {}",
-            others
-                .iter()
-                .take(3)
-                .map(|f| f.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+    if !others.is_empty() {
+        match landing {
+            Landing::Yes => {}
+            Landing::Unread(why) => out.push(format!("{at}: {why}")),
+            Landing::No => out.push(format!(
+                "{at}: a queue edit is its own commit — also touches {}",
+                others
+                    .iter()
+                    .take(3)
+                    .map(|f| f.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
     }
     if branch != Some(repo.trunk.as_str()) {
         out.push(format!(

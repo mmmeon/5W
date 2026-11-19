@@ -81,9 +81,13 @@ submit, a rejection and a re-submit move no branch and cost no queue commit.
 
 - A queue edit is **its own commit**, on the **trunk**, touching only `TASKS.md` and `DONE.md`.
   **One exception, and only one:** a squashed landing may close the row it lands, in the same commit
-  as the code. That commit changes exactly one row, from open or submitted to `[x] via:review` with
-  `reviewed:`, and no other, and its tree is `reviewed:`'s tree with only the queue files changed —
-  the close of the very change it carries. Any other commit mixing the queue with code is refused,
+  as the code. That commit changes exactly one row, from open or submitted to `[x] via:review`, and
+  no other; the row gains only what an accept writes (`via:`, `submitted:`, `branch:`,
+  `reviewed:`, losing `rework:`), its `submitted:` is a commit its own review ref or log
+  (`refs/5w/log/<id>`) records as submitted for it, `reviewed:` is that commit or the same change
+  rebased, and the commit's tree is `reviewed:`'s with only the queue files changed — the close of
+  the very change it carries. Where the review is not there to check against, the commit is refused
+  naming the ref to push or fetch. Any other commit mixing the queue with code is refused,
   because what this rule protects is that a queue commit cannot quietly carry an edit to someone
   else's row.
   A merge carries each side's rows as they are. Resolving a conflict, a row both sides changed keeps

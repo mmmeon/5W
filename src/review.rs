@@ -216,6 +216,58 @@ pub fn log(repo: &Repo, id: u64) -> Vec<Event> {
     out
 }
 
+/// Every commit `id` was submitted at, from its live review and its finished
+/// ones; `None` when this clone holds neither ref. What `lint`
+/// holds a close folded into a landing to: the commit a row says was reviewed
+/// has to be one somebody submitted for it (#136).
+pub fn submits(repo: &Repo, id: u64) -> Option<Vec<String>> {
+    let p = &repo.primary;
+    let trunk = format!("refs/heads/{}", repo.trunk);
+    let names: Vec<String> = [ref_name(id), log_ref_name(id)]
+        .into_iter()
+        .filter(|n| git::rev(p, n).is_some())
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for name in &names {
+        let not: Vec<&str> = match git::rev(p, &trunk) {
+            Some(_) => vec![&trunk],
+            None => vec![],
+        };
+        let Ok(text) = git::review_log(p, name, &not) else {
+            continue;
+        };
+        // Newest first, as `log` reads it: the chain ends at the first commit
+        // that is not one of its events, and what lies below is the work.
+        let mut seen = false;
+        for rec in text.split('\x01').rev() {
+            let rec = rec.trim_start_matches('\n');
+            let mut f = rec.splitn(3, '\0');
+            let (Some(sha), Some(time), Some(body)) = (f.next(), f.next(), f.next()) else {
+                continue;
+            };
+            let Ok(time) = time.parse::<i64>() else {
+                continue;
+            };
+            match parse(sha, time, body).filter(|e| e.id == id) {
+                Some(e) => {
+                    seen = true;
+                    if let (Kind::Submit, Some(at)) = (e.kind, e.at)
+                        && !out.contains(&at)
+                    {
+                        out.push(at);
+                    }
+                }
+                None if !seen => continue,
+                None => break,
+            }
+        }
+    }
+    Some(out)
+}
+
 /// The last event on one task's ref.
 pub fn last(repo: &Repo, id: u64) -> Option<Event> {
     log(repo, id).pop()
