@@ -101,7 +101,8 @@ submit, a rejection and a re-submit move no branch and cost no queue commit.
   names every row it changes and no other, `chore(tasks): <verb> #<id>, <verb> #<id>`; its body
   holds each edit's message.
 - A branch lands squashed, as one commit built on the trunk it was verified against — the landing
-  that may carry its own close — or by fast-forward of its own commits, and only if what it adds is
+  that may carry its own close — or by fast-forward of its own commits (the default under
+  `gate_trunk`, where a close cannot fold), and only if what it adds is
   still exactly what was read: what `reviewed:` holds for an accepted row, what the review ref (or a
   `[~]` row) submitted for one still under review. Anything added after that needs a fresh submit,
   or an accept of what is there now. Its row is `[x] via:review` by the end of the push that lands

@@ -15,7 +15,9 @@
 //! - **It squashes unless `--ff`**, and `--sync` rebases first. The squash is
 //!   built with `commit-tree` on the branch's own tree, parented on the trunk sha
 //!   it was just verified against — so it can never silently revert what the
-//!   trunk gained — and ungated it carries the row's close (#136).
+//!   trunk gained — and ungated it carries the row's close (#136). Under
+//!   `gate_trunk` the default is `--ff` (#140): the close cannot fold there,
+//!   and the reviewed commit landing as is is what a server can check.
 //! - **No git-town needed, and no cwd rule.** The fast-forward happens in
 //!   whichever worktree holds the trunk, or on the ref when none does.
 
@@ -33,8 +35,10 @@ usage: 5w ship [<branch> | --accepted] [--sync] [--ff] [-m <message>] [--discard
   --accepted every accepted task's branch, bottom of each stack first; stops at the first refusal
   --sync     rebase the branch's own commits onto the trunk first, in its worktree
   --ff       land the branch's own commits by fast-forward, the close after them
-             (default: one squashed commit that carries the close; --no-squash is --ff)
-  -m         the squash's message (default: composed from the branch's commits)
+             (default: one squashed commit that carries the close; --no-squash is --ff;
+             under gate_trunk the default is --ff)
+  --squash   squash under gate_trunk too
+  -m         the squash's message (default: composed from the branch's commits); implies --squash
   --discard-ignored   delete gitignored files in the branch's worktree with it
   --force    override the review gate only — never the safety checks
 
@@ -43,7 +47,8 @@ is. Behind the trunk by queue commits alone, it rebases without being asked.";
 
 struct Opts {
     sync: bool,
-    squash: bool,
+    /// None: the default, a squash ungated and `--ff` under the gate (#140).
+    squash: Option<bool>,
     force: bool,
     discard_ignored: bool,
     message: Option<String>,
@@ -57,7 +62,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     let mut accepted = false;
     let mut o = Opts {
         sync: false,
-        squash: false,
+        squash: None,
         force: false,
         discard_ignored: false,
         message: None,
@@ -92,14 +97,19 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         i += 1;
     }
     // A squash unless asked otherwise: it is the one shape that folds the close
-    // into the landing (#136, #138).
+    // into the landing (#136, #138). Under the gate nothing folds, so there the
+    // default is `--ff`, decided per branch in `ship` (#140).
     if squash_flag && ff_flag {
-        bail!("--ff and --squash contradict each other; squash is the default, so drop one");
+        bail!("--ff and --squash contradict each other; drop one");
     }
-    o.squash = !ff_flag;
-    if o.message.is_some() && !o.squash {
+    if o.message.is_some() && ff_flag {
         bail!("-m names a squash's message; drop --ff, or drop -m");
     }
+    o.squash = match (squash_flag || o.message.is_some(), ff_flag) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    };
     if accepted {
         if branch.is_some() {
             bail!(
@@ -483,6 +493,11 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // The record a close carries under the gate, built before anything moves:
     // after the fast-forward a refusal would leave the code landed.
     let gating = repo.cfg.gate_trunk || record;
+    // The default under the gate is `--ff` (#140): a gated close is the commit
+    // after the landing whatever the shape (below), so a squash would save only
+    // the branch's extra commits, and cost a push of the reviewed commit it
+    // leaves off the trunk before the trunk itself goes through.
+    let squash = squash.unwrap_or(!gating);
     // Folding the close into the landing (#36, #136): only a squash can, since
     // a fast-forward lands a commit that already exists and cannot be given a
     // queue edit. Not under the gate either — there the record is by definition

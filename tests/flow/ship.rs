@@ -124,6 +124,68 @@ fn under_gate_trunk_the_closing_commit_is_the_landing_record() {
     r.lint_history();
 }
 
+/// #140: under `gate_trunk` nothing folds, so the default is `--ff` — the
+/// reviewed commit lands as it is, and a plain push of the trunk passes. An
+/// explicit `--squash` still works, at the cost ship names: the reviewed commit
+/// is off the trunk, and the push without it is refused naming it.
+#[test]
+fn under_gate_trunk_a_plain_ship_lands_what_a_plain_push_can_take() {
+    let r = Repo::new("gatedff");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace("gate_trunk = false", "gate_trunk = true"),
+    )
+    .unwrap();
+    r.git(&r.main, &["commit", "-qam", "gate the trunk"]);
+    let server = server_of(&r);
+    r.ok(&r.main, &["add", "plain"]);
+    r.ok(&r.main, &["add", "squashed"]);
+    for (id, b) in [("1", "b/plain"), ("2", "b/squashed")] {
+        r.ok(&r.main, &["wt", "new", b]);
+        let wt = r.wt(b);
+        r.commit_in(&wt, b.replace('/', "-").as_str(), "a\n");
+        r.commit_in(&wt, b.replace('/', "-").as_str(), "a\nb\n");
+        r.ok(&wt, &["submit", id, b]);
+    }
+
+    // No flags: both commits land as they are, then the close that records them.
+    let before = r.git(&r.main, &["rev-parse", "main"]);
+    let tip = r.git(&r.main, &["rev-parse", "b/plain"]);
+    let out = r.ok(&r.main, &["ship", "b/plain"]);
+    assert!(!out.contains("squashed into"), "{out}");
+    assert!(!out.contains("refs/5w/"), "{out}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main~1"]), tip);
+    assert_eq!(
+        r.git(
+            &r.main,
+            &["rev-list", "--count", &format!("{before}..main")]
+        ),
+        "3"
+    );
+    let (ok, err) = push_to(&r, &["main"]);
+    assert!(ok, "{out}\n{err}");
+    assert_eq!(
+        r.git(&server, &["rev-parse", "main"]),
+        r.git(&r.main, &["rev-parse", "main"])
+    );
+
+    // --squash, asked for: one commit and the close, and the push it costs.
+    let out = r.ok(&r.main, &["ship", "--squash", "b/squashed", "--sync"]);
+    assert!(out.contains("squashed into"), "{out}");
+    assert!(out.contains("refs/5w/reviewed/2"), "{out}");
+    let (ok, err) = push_to(&r, &["main"]);
+    assert!(!ok && err.contains("refs/5w/reviewed/2"), "{err}");
+    let line = r.line(2);
+    let reviewed = line
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("reviewed:"))
+        .unwrap();
+    let (ok, err) = push_to(&r, &["main", &format!("{reviewed}:refs/5w/reviewed/2")]);
+    assert!(ok, "{err}");
+    r.lint_history();
+}
+
 #[test]
 fn a_recorded_prefix_that_is_ambiguous_or_too_short_authorises_nothing() {
     let r = Repo::new("ambiguous");

@@ -343,7 +343,7 @@ alone. The server holds it to every check below, and reads the row it names from
 the accept it carries is the accept the record stands on. This is why a squash does **not** fold
 the close into the landing under the gate: a record names its own parent in `Landed:`, and a commit
 cannot name itself. Gated, the close stays the commit after the landing, which is the commit the
-server is asking for.
+server is asking for — and so a gated ship fast-forwards unless told `--squash` (#140, below).
 
 and `5w ci --ref refs/heads/<trunk>` — the pre-receive hook, a push job — reports every commit the
 push brings to the trunk that no record in the push covers. The record is where to look, not
@@ -373,9 +373,11 @@ commits; merge instead, or ship again.
   a branch from before it is still new to the trunk, and turning the gate off is a gated change. A
   record counts for the judged commits it covers even when itself not judged (a push that turns
   the gate on, then off, lands the gate-off commit under a record made after it).
-- **The reviewed commit must be on the server.** Shipped as reviewed, it is what landed. After
-  `--sync` or a squash it is not on the trunk: keep its branch pushed, or push it with the trunk
-  (`git push origin main <sha>:refs/5w/reviewed/11`) — ship names it.
+- **The reviewed commit must be on the server.** Shipped as reviewed — a gated ship's default, a
+  fast-forward — it is what landed, and a plain `git push origin main` carries it. After `--sync`
+  or `--squash` it is not on the trunk: keep its branch pushed, or push it with the trunk
+  (`git push origin main <sha>:refs/5w/reviewed/11`) — ship names it, and the push without it is
+  refused naming the ref.
 - **Only a `via:review` row lands under the gate.** `--force`, or a task closed without review,
   records no landing, and the push is refused. A row `--force` leaves submitted authorises nothing
   either: a record naming a row that is not `[x] via:review` is one the server refuses, and the
@@ -424,6 +426,14 @@ cheap shape is the one typing nothing gets (#138). A one-commit branch is rebuil
 there is a close to fold; with nothing to fold it lands as it is. `--ff` (or `--no-squash`) lands
 the branch's own commits by fast-forward and closes the row in a commit after them — for a branch
 whose commits are meant to be read one by one on the trunk.
+
+**Under `gate_trunk` the default is `--ff`** (#140). The squash earns its place by folding the close
+into the landing, and a gated close cannot fold (a record cannot name itself, above): squashed, a
+gated task still costs the trunk the landing and its record, saving only the branch's extra
+commits, while it leaves the reviewed commit off the trunk — so the trunk's push is refused until
+that commit is pushed too. Fast-forwarded, what landed *is* the reviewed commit, and a plain push of
+the trunk goes through. `--squash` (or `-m`) still squashes under the gate, and ship prints the push
+it then needs.
 
 **A squash cannot revert the trunk.** The squash commit is built from the branch's own tree and
 parented on the trunk _sha_ the branch was just verified against — never on the trunk by name, which
@@ -1083,7 +1093,8 @@ text). Differences in behaviour to know about:
 - `set` refuses closed tasks; `open` them first.
 - `ship` refuses when the worktree holds gitignored files it would delete (`--discard-ignored`).
 - A fenced example's id counts toward the next id, so no two lines ever share a number.
-- `ship` needs no cwd, needs no git-town, can `--sync` itself, and squashes unless `--ff`.
+- `ship` needs no cwd, needs no git-town, can `--sync` itself, and squashes unless `--ff`
+  (fast-forwards under `gate_trunk` unless `--squash`).
 - `reject` requires the task to be submitted, takes the reason as the remaining arguments and accepts
   any character in it.
 - The branch scans that read rework notes, submissions and ids off every branch are gone: they
