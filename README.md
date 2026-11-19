@@ -866,6 +866,15 @@ The queue is read by agents, so every read is priced in tokens.
   steps and the rules, and names the sections the text cites (`refs: client/FINDINGS.md #779`) so the
   worker reads those rather than whole files. `review` prints its checklist once, on
   `--checklist`.
+- **A document too big to cite whole becomes a directory.** A `delegate.context` or `area_docs`
+  entry ending `/` (`context = ["plan/"]`, `area_docs = ["findings/"]`) cites, per task, the file
+  named for its area (`plan/faces.md`), else the directory's `README.md` or `index.md` — never the
+  whole directory. The area is the key: a task that needs another section names its file in the body
+  (`auth.md §3`), and the `refs:` line cites it inside the directory (`plan/auth.md §3`). `doctor`
+  measures what an entry resolves to against `doc_max_kb`. Where to cut the prose is the project's
+  call; `5w` splits nothing. Docs resolve against the primary checkout, so a branch cut before the
+  split may lack a cited file: the brief then adds `rebase: <branch> lacks plan/faces.md — git
+  rebase main in its worktree first`.
 - **Help is per command.** `5w <command> --help` prints that command's entry from the listing (and
   the `filters`, `out` or `ids` line it refers to), not the whole listing; bare `5w --help` prints
   all of it, ending with a `docs` line linking this README on the web (the `repository` field in
@@ -1047,7 +1056,7 @@ on one line.
 | `[levels]`                                  | the tier text per complexity                                                          |
 | `[lanes.<name>]`                            | `kind`, `section`; `delegable`, `close`, `note`, `refuse` override the kind            |
 | `[worktrees]`                               | `root`, `links_file`, `install`, `install_marker`, `disposable`                       |
-| `[delegate]`                                | `context`, `area_docs`, `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
+| `[delegate]`                                | `context`, `area_docs` (an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
 | `[review]`                                  | `checklist`, printed under `5w review`                                                |
 | `[commands]`                                | how briefs spell the tools: `tasks`, `wt`, `ship`                                     |
 

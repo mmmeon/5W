@@ -1000,3 +1000,41 @@ fn doctor_names_a_cited_doc_over_the_size_limit_and_only_that() {
         assert!(!r.ok(&r.main, &["doctor"]).contains("KB"), "{v}");
     }
 }
+
+#[test]
+fn doctor_measures_the_file_a_directory_entry_resolves_to() {
+    let r = Repo::new("heavy-doc-dir");
+    r.ok(&r.main, &["add", "work", "area:ara"]);
+    for d in ["plan", "ara/findings"] {
+        std::fs::create_dir_all(r.main.join(d)).unwrap();
+    }
+    std::fs::write(r.main.join("plan/ara.md"), "x".repeat(4000)).unwrap();
+    std::fs::write(r.main.join("plan/other.md"), "x".repeat(4000)).unwrap();
+    std::fs::write(r.main.join("plan/README.md"), "small\n").unwrap();
+    std::fs::write(r.main.join("ara/findings/index.md"), "x".repeat(4000)).unwrap();
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace(
+            "context = []\narea_docs = [\"README.md\", \"DESIGN.md\"]",
+            "context = [\"plan/\"]\narea_docs = [\"findings/\"]\ndoc_max_kb = 2",
+        ),
+    )
+    .unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
+    let out = r.ok(&r.main, &["doctor"]);
+    let notes: Vec<&str> = out.lines().filter(|l| l.contains(" KB")).collect();
+    assert_eq!(notes.len(), 2, "{out}");
+    assert!(out.contains("plan/ara.md is 3 KB"), "{out}");
+    assert!(out.contains("ara/findings/index.md is 3 KB"), "{out}");
+    assert!(
+        !out.contains("plan/other.md") && !out.contains("plan/ is"),
+        "{out}"
+    );
+    // The fix names the directory form.
+    assert!(
+        out.contains("an entry ending / cites <dir>/<area>.md"),
+        "{out}"
+    );
+}

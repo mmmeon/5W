@@ -142,3 +142,112 @@ fn briefs_point_at_sections_and_carry_the_steps() {
     );
     assert!(b.lines().count() < 15, "{b}");
 }
+
+/// A repository whose `[delegate]` cites `plan/` and each area's `findings/` as
+/// directory entries, beside the file entry `README.md`.
+fn with_doc_dirs(name: &str) -> Repo {
+    let r = Repo::new(name);
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        &cfg.replace(
+            "context = []\narea_docs = [\"README.md\", \"DESIGN.md\"]",
+            "context = [\"plan/\"]\narea_docs = [\"README.md\", \"findings/\"]",
+        ),
+    );
+    r
+}
+
+fn docs_line(b: &str) -> &str {
+    b.lines().find(|l| l.starts_with("docs: ")).unwrap_or("")
+}
+
+#[test]
+fn a_directory_entry_cites_the_areas_file_else_the_index() {
+    let r = with_doc_dirs("doc-dirs");
+    for d in ["plan", "ara/findings", "faces/findings"] {
+        std::fs::create_dir_all(r.main.join(d)).unwrap();
+    }
+    for f in [
+        "plan/ara.md",
+        "plan/README.md",
+        "ara/findings/ara.md",
+        "ara/findings/index.md",
+        "faces/findings/index.md",
+    ] {
+        std::fs::write(r.main.join(f), "section\n").unwrap();
+    }
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
+    r.ok(&r.main, &["add", "one", "area:ara"]);
+    r.ok(&r.main, &["add", "two", "area:faces"]);
+    r.ok(&r.main, &["add", "three"]);
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    assert_eq!(
+        docs_line(&b),
+        "docs: plan/ara.md, ara/findings/ara.md",
+        "{b}"
+    );
+    let b = r.ok(&r.main, &["delegate", "2"]);
+    assert_eq!(
+        docs_line(&b),
+        "docs: plan/README.md, faces/findings/index.md",
+        "{b}"
+    );
+    // No area: the index. No index either: nothing, never the directory.
+    let b = r.ok(&r.main, &["delegate", "3"]);
+    assert_eq!(docs_line(&b), "docs: plan/README.md", "{b}");
+    r.git(&r.main, &["rm", "-q", "plan/README.md"]);
+    r.git(&r.main, &["commit", "-qm", "no index"]);
+    let b = r.ok(&r.main, &["delegate", "3"]);
+    assert!(!b.contains("docs:") && !b.contains("plan/"), "{b}");
+}
+
+#[test]
+fn a_file_the_body_names_in_a_directory_entry_is_cited_there() {
+    let r = with_doc_dirs("doc-dir-refs");
+    std::fs::create_dir_all(r.main.join("plan")).unwrap();
+    std::fs::create_dir_all(r.main.join("ara/findings")).unwrap();
+    std::fs::write(r.main.join("plan/auth.md"), "section\n").unwrap();
+    std::fs::write(r.main.join("ara/findings/crash.md"), "section\n").unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
+    r.ok(
+        &r.main,
+        &[
+            "add",
+            "fix it",
+            "area:ara",
+            "--body",
+            "Needs auth.md §3, crash.md #12 and NOWHERE.md.",
+        ],
+    );
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    assert!(
+        b.contains("refs: plan/auth.md §3, ara/findings/crash.md #12, NOWHERE.md —"),
+        "{b}"
+    );
+}
+
+#[test]
+fn a_brief_for_a_branch_cut_before_a_split_says_to_rebase() {
+    let r = with_doc_dirs("doc-dir-rebase");
+    r.ok(&r.main, &["add", "one", "area:ara"]);
+    r.ok(&r.main, &["wt", "new", "ara/task-1"]);
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    assert!(!b.contains("rebase"), "{b}");
+    // The split lands on the trunk after the branch was cut.
+    std::fs::create_dir_all(r.main.join("plan")).unwrap();
+    r.commit_in(&r.main, "plan/ara.md", "section\n");
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    let lines: Vec<&str> = b.lines().filter(|l| l.contains("rebase")).collect();
+    assert_eq!(
+        lines,
+        ["rebase: ara/task-1 lacks plan/ara.md — git rebase main in its worktree first"],
+        "{b}"
+    );
+    let wt = r.wt("ara/task-1");
+    r.git(&wt, &["rebase", "-q", "main"]);
+    assert!(!r.ok(&r.main, &["delegate", "1"]).contains("rebase"));
+}

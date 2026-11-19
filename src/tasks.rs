@@ -6,6 +6,7 @@ use crate::store::{self, Repo};
 use crate::util::{Res, Sty, parse_id, short, truncate};
 use std::collections::HashSet;
 use std::io::{IsTerminal, Read};
+use std::path::Path;
 
 pub const USAGE: &str = concat!(
     "\
@@ -929,14 +930,54 @@ fn delegate(repo: &Repo, id: &str) -> Res<()> {
     }
     let branch = t.branch.clone().unwrap_or_else(|| suggested_branch(t));
     let exists = git::branch_exists(&repo.primary, &branch);
-    let has_wt = exists && git::worktree_of(&repo.primary, &branch)?.is_some();
-    print!("{}", brief(&q, t, exists, has_wt));
+    let wt = if exists {
+        git::worktree_of(&repo.primary, &branch)?
+    } else {
+        None
+    };
+    print!("{}", brief(&q, t, exists, wt.as_deref()));
     Ok(())
 }
 
-/// The brief for an open, delegable task. `exists` and `has_wt` say whether its
-/// branch and a worktree for it are already there, which picks the setup step.
-fn brief(q: &Q, t: &Task, exists: bool, has_wt: bool) -> String {
+/// The file a `delegate.context` or `area_docs` entry (`path` from the checkout's
+/// root) cites for a task in `area`. A file entry is itself; a directory entry
+/// (ending `/`) is `<dir>/<area>.md` where that exists, else the directory's
+/// `README.md` or `index.md`, else nothing — never the directory.
+fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
+    let Some(dir) = path.strip_suffix('/') else {
+        return Some(path.to_string());
+    };
+    let own = area.map(|a| format!("{a}.md"));
+    own.iter()
+        .map(String::as_str)
+        .chain(["README.md", "index.md"])
+        .map(|f| format!("{dir}/{f}"))
+        .find(|f| root.join(f).is_file())
+}
+
+/// The docs a brief for a task in `area` cites whole, resolved against `root`:
+/// `delegate.context`, then the area's `area_docs` that exist.
+fn cited_docs(root: &Path, cfg: &crate::config::Config, area: Option<&str>) -> Vec<String> {
+    let mut docs: Vec<String> = cfg
+        .context_docs
+        .iter()
+        .filter_map(|d| resolve_doc(root, d, area))
+        .collect();
+    if let Some(a) = area {
+        for d in &cfg.area_docs {
+            if let Some(f) = resolve_doc(root, &format!("{a}/{d}"), area)
+                .filter(|f| root.join(f).is_file() && !docs.contains(f))
+            {
+                docs.push(f);
+            }
+        }
+    }
+    docs
+}
+
+/// The brief for an open, delegable task. `exists` says whether its branch is
+/// already there and `wt` where its worktree is, which pick the setup step.
+fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>) -> String {
     use std::fmt::Write;
     let repo = q.repo;
     let cfg = &repo.cfg;
@@ -945,21 +986,53 @@ fn brief(q: &Q, t: &Task, exists: bool, has_wt: bool) -> String {
     let branch = t.branch.clone().unwrap_or_else(|| suggested_branch(t));
     let setup = if !exists {
         format!("{} new {branch}", cfg.cmd_wt)
-    } else if has_wt {
+    } else if wt.is_some() {
         format!("# {branch} and its worktree exist — the last attempt is there")
     } else {
         format!("{} add {branch}", cfg.cmd_wt)
     };
-    let mut docs = cfg.context_docs.clone();
-    if let Some(a) = &t.area {
-        for d in &cfg.area_docs {
-            if repo.primary.join(a).join(d).is_file() {
-                docs.push(format!("{a}/{d}"));
-            }
-        }
-    }
+    let area = t.area.as_deref();
+    let docs = cited_docs(&repo.primary, cfg, area);
     let all_text = format!("{} {}", t.text, t.body.join(" "));
-    let refs = refs(&all_text);
+    // A file the text names bare that lives in a directory entry is cited there.
+    let dirs: Vec<String> = cfg
+        .context_docs
+        .iter()
+        .filter(|d| d.ends_with('/'))
+        .cloned()
+        .chain(area.into_iter().flat_map(|a| {
+            cfg.area_docs
+                .iter()
+                .filter(|d| d.ends_with('/'))
+                .map(move |d| format!("{a}/{d}"))
+        }))
+        .collect();
+    let refs: Vec<String> = refs(&all_text)
+        .into_iter()
+        .map(|r| {
+            let file = r.split(' ').next().unwrap_or_default();
+            if repo.primary.join(file).is_file() {
+                return r;
+            }
+            match dirs
+                .iter()
+                .find(|d| repo.primary.join(d).join(file).is_file())
+            {
+                Some(d) => format!("{d}{r}"),
+                None => r,
+            }
+        })
+        .collect();
+    // A branch cut before a doc was split or added lacks what the brief cites.
+    let missing: Vec<&str> = wt
+        .map(|w| {
+            docs.iter()
+                .map(String::as_str)
+                .chain(refs.iter().filter_map(|r| r.split(' ').next()))
+                .filter(|f| repo.primary.join(f).is_file() && !w.join(f).is_file())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut out = String::new();
     let level = t.level.map(|l| format!(" !{l}")).unwrap_or_default();
@@ -987,6 +1060,14 @@ fn brief(q: &Q, t: &Task, exists: bool, has_wt: bool) -> String {
     }
     if !docs.is_empty() {
         let _ = writeln!(out, "docs: {}", docs.join(", "));
+    }
+    if !missing.is_empty() {
+        let _ = writeln!(
+            out,
+            "rebase: {branch} lacks {} — git rebase {} in its worktree first",
+            missing.join(", "),
+            repo.trunk
+        );
     }
     if !cfg.conventions.is_empty() {
         let _ = writeln!(out, "conventions: {}", cfg.conventions.join(", "));
@@ -1016,17 +1097,24 @@ pub fn brief_costs(repo: &Repo) -> Res<Vec<(u64, usize, usize)>> {
         .lines()
         .map(String::from)
         .collect();
-    let trees: HashSet<String> = git::worktrees(&repo.primary)?
-        .into_iter()
-        .filter_map(|w| w.branch)
-        .collect();
+    let trees: std::collections::HashMap<String, std::path::PathBuf> =
+        git::worktrees(&repo.primary)?
+            .into_iter()
+            .filter_map(|w| Some((w.branch?, w.path)))
+            .collect();
     let mut v: Vec<(u64, usize, usize)> = q
         .tasks
         .iter()
         .filter(|t| t.state == State::Open && q.delegable(t))
         .map(|t| {
             let b = t.branch.clone().unwrap_or_else(|| suggested_branch(t));
-            let text = brief(&q, t, branches.contains(&b), trees.contains(&b));
+            let has = branches.contains(&b);
+            let text = brief(
+                &q,
+                t,
+                has,
+                trees.get(&b).filter(|_| has).map(|p| p.as_path()),
+            );
             (t.id, text.len(), crate::tokens::estimate(&text))
         })
         .collect();
@@ -1062,17 +1150,19 @@ fn heavy_doc_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
     if cfg.doc_max_kb == 0 {
         return vec![];
     }
-    let mut docs = cfg.context_docs.clone();
-    let mut areas: Vec<&String> = tasks
+    // What each brief resolves to: a directory entry's file, never the directory.
+    let mut areas: Vec<Option<&str>> = tasks
         .iter()
         .filter(|t| t.state != State::Done)
-        .filter_map(|t| t.area.as_ref())
+        .map(|t| t.area.as_deref())
+        .chain([None])
         .collect();
     areas.sort();
     areas.dedup();
-    for a in areas {
-        docs.extend(cfg.area_docs.iter().map(|d| format!("{a}/{d}")));
-    }
+    let docs: Vec<String> = areas
+        .into_iter()
+        .flat_map(|a| cited_docs(&repo.primary, cfg, a))
+        .collect();
     let mut seen = std::collections::BTreeSet::new();
     let mut notes = vec![];
     for d in docs {
@@ -1082,7 +1172,7 @@ fn heavy_doc_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
         let kb = m.len() / 1024;
         if m.is_file() && kb > cfg.doc_max_kb as u64 && seen.insert(d.clone()) {
             notes.push(format!(
-                "{d} is {kb} KB and every brief cites it whole (limit {} KB, delegate.doc_max_kb) — cut it down or drop it from delegate.context/area_docs",
+                "{d} is {kb} KB and every brief cites it whole (limit {} KB, delegate.doc_max_kb) — cut it down, split it into a directory (an entry ending / cites <dir>/<area>.md, else its README.md or index.md), or drop it from delegate.context/area_docs",
                 cfg.doc_max_kb
             ));
         }
