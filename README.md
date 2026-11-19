@@ -70,6 +70,13 @@ A decision answered in part is closed with what was decided, and the open part i
 `from:#n` the closed one, rather than held in a partial state. `from:` is the link: `5w add <text> from:#n`
 or `5w set <id> from #n` (`-` clears it); lint checks the id is in the queue or the archive.
 
+**Asking the owner mid-task.** `5w ask <from-id> <text> [--rec <text>]` files the question on the first
+lane of kind `decision` in the config (refused with a line naming the fix if there is none), `from:#<from-id>`
+the task that raised it, the recommendation in the body. It is `add <text> >owner from:#n --body …` with
+the lane read from the config, so a worker needs not know what the repository calls it. Work that waits
+on the answer says `needs:#<question>`: `blocked` lists it as blocked by the open row, and the owner's
+`done <question> --decided <answer>` frees it and keeps the answer on the row.
+
 
 `[ ]` open · `[~]` submitted · `[x]` closed. A row out for review usually reads `[ ]`: submit and
 reject write the task's **review ref**, not the file (*Review on a ref*). Lines inside ```fences are

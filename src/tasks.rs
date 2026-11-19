@@ -25,6 +25,7 @@ read
 
 write (a queue edit commits itself to the trunk, and only itself)
   add <text> [fields] [--body <text>|-]   over-long text is split into title + body
+  ask <from-id> <text> [--rec <text>]   worker: file an owner question linked to the task that raised it
   set <id> <area|level|lane|needs|from|branch|body> <value|->
   submit <id> [branch]    worker: hand it back (writes the review ref, not a commit)
   accept <id>... [--at <rev>] [--force]   several ids: one commit; a refusal accepts none
@@ -512,6 +513,7 @@ fn flags_of(cmd: &str) -> Option<&'static [&'static str]> {
         "show" => &["--json"],
         "review" => &["--checklist", "--json", "--ids", "--full"],
         "split" => &["--all"],
+        "ask" => &["--rec"],
         "delegate" | "branch" | "doctor" | "levels" | "archive" | "open" | "reopen" | "batch" => {
             &[]
         }
@@ -557,6 +559,7 @@ pub fn run(repo: &Repo, cmd: &str, args: &[String]) -> Res<()> {
         "branch" => branch(repo, arg(args, 0, "branch <id>")?),
         "doctor" => doctor(repo),
         "add" => add(repo, args),
+        "ask" => ask(repo, args),
         "set" => set(repo, args),
         "submit" => submit(repo, args),
         "review" => review(repo, args),
@@ -1408,6 +1411,47 @@ fn add(repo: &Repo, args: &[String]) -> Res<()> {
     )?;
     println!("  added #{}", minted.get());
     Ok(())
+}
+
+/// A worker's question for the owner: a row on the first decision lane, linked
+/// `from:` the task that raised it, the recommendation in the body. Work that
+/// waits on the answer says `needs:` the new row.
+fn ask(repo: &Repo, args: &[String]) -> Res<()> {
+    let usage = "usage: 5w ask <from-id> <text> [--rec <text>]";
+    let mut words = Vec::new();
+    let mut rec = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--rec" {
+            rec = Some(args.get(i + 1).ok_or(usage)?.clone());
+            i += 2;
+        } else {
+            words.push(args[i].as_str());
+            i += 1;
+        }
+    }
+    let [from, text] = words[..] else {
+        bail!("{usage}");
+    };
+    let from = parse_id(from)?;
+    let Some(lane) = repo
+        .cfg
+        .lanes
+        .iter()
+        .find(|l| l.kind == crate::config::LaneKind::Decision)
+    else {
+        bail!("no decision lane is configured: add a lane of kind decision to the config");
+    };
+    let mut a = vec![
+        text.to_string(),
+        format!(">{}", lane.name),
+        format!("from:#{from}"),
+    ];
+    if let Some(r) = rec {
+        a.push("--body".into());
+        a.push(format!("Recommendation: {r}"));
+    }
+    add(repo, &a)
 }
 
 fn set(repo: &Repo, args: &[String]) -> Res<()> {

@@ -1025,3 +1025,52 @@ fn from_links_a_row_to_the_one_that_raised_it_and_never_blocks() {
     assert!(!r.line(3).contains("from:"), "{}", r.line(3));
     r.ok(&r.main, &["lint"]);
 }
+
+#[test]
+fn ask_files_an_owner_question_a_followup_waits_on_and_the_answer_closes_it() {
+    let r = Repo::new("ask");
+    r.ok(&r.main, &["add", "build the thing"]);
+    assert!(r.fails(&r.main, &["ask", "1"]).contains("usage"));
+    assert!(r.fails(&r.main, &["ask", "9", "which host"]).contains("#9"));
+    let out = r.ok(
+        &r.main,
+        &["ask", "1", "which host", "--rec", "the small one"],
+    );
+    assert!(out.contains("added #2"), "{out}");
+    let l = r.line(2);
+    assert!(l.contains(">owner") && l.contains("from:#1"), "{l}");
+    assert!(r.tasks().contains("Recommendation: the small one"));
+
+    // Work that waits on it says so, and `blocked` shows what it waits on.
+    r.ok(&r.main, &["add", "deploy", "needs:#2"]);
+    let b = r.ok(&r.main, &["blocked"]);
+    assert!(b.contains("#3") && b.contains("blocked by #2"), "{b}");
+    assert!(r.ok(&r.main, &["show", "1"]).contains("raised #2"));
+
+    r.ok(&r.main, &["done", "2", "--decided", "the small one"]);
+    assert!(r.line(2).contains("answer:\"the small one\""));
+    assert!(!r.ok(&r.main, &["blocked"]).contains("#3"));
+    r.lint_history();
+}
+
+#[test]
+fn ask_takes_the_decision_lane_from_the_config() {
+    let r = Repo::new("ask-lane");
+    let edit = |from: &str, to: &str| {
+        let cfg = std::fs::read_to_string(r.main.join(".5w.toml"))
+            .unwrap()
+            .replace(from, to);
+        std::fs::write(r.main.join(".5w.toml"), cfg).unwrap();
+        r.git(&r.main, &["commit", "-qam", "lanes"]);
+    };
+    r.ok(&r.main, &["add", "work"]);
+    edit("[lanes.owner]", "[lanes.ruling]");
+    r.ok(&r.main, &["ask", "1", "which host"]);
+    assert!(r.line(2).contains(">ruling"), "{}", r.line(2));
+    edit(
+        "[lanes.ruling]\nkind = \"decision\"",
+        "[lanes.ruling]\nkind = \"manual\"",
+    );
+    let e = r.fails(&r.main, &["ask", "1", "again"]);
+    assert!(e.contains("decision") && e.contains("config"), "{e}");
+}
