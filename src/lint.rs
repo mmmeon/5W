@@ -228,6 +228,47 @@ fn report(problems: Vec<String>) -> Res<()> {
     bail!("{} protocol violation(s) — see PROTOCOL.md", problems.len())
 }
 
+/// The symlinks `wt link` makes, committed: paths `to` adds as a mode-120000 entry
+/// that `worktrees.links_file` lists, or whose target is absolute and inside the
+/// primary checkout or the worktrees root. Such a link is local by definition;
+/// committed, it publishes a path of one machine. A relative link, or an absolute
+/// one pointing elsewhere, is not one.
+pub fn local_links(repo: &Repo, from: &str, to: &str) -> Res<Vec<String>> {
+    let raw = git::raw_tree_diff(&repo.cwd, from, to)?;
+    let mut f = raw.split('\0');
+    let mut found = Vec::new();
+    let roots = [repo.primary.clone(), repo.wt_root()];
+    while let Some(meta) = f.next() {
+        let Some(meta) = meta.strip_prefix(':') else {
+            break;
+        };
+        let m: Vec<&str> = meta.split(' ').collect();
+        let Some(name) = f.next() else { break };
+        if m.len() < 5 || m[1] != LINK || m[4] == "D" {
+            continue;
+        }
+        let target = git::blob(&repo.cwd, m[3]).unwrap_or_default();
+        let t = std::path::Path::new(&target);
+        let inside = t.is_absolute() && roots.iter().any(|r| t.starts_with(r));
+        if inside || crate::wt::is_link_path(repo, name) {
+            found.push(name.to_string());
+        }
+    }
+    Ok(found)
+}
+
+/// The refusal for `local_links`: one line, the first three paths, then a count.
+pub fn local_links_refusal(paths: &[String]) -> String {
+    let shown = paths.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    let more = match paths.len() {
+        n if n > 3 => format!(" (+{} more)", n - 3),
+        _ => String::new(),
+    };
+    format!(
+        "local symlinks committed: {shown}{more} — `git rm --cached <path>` each and add it to .gitignore (wt link's links are never shared)"
+    )
+}
+
 /// Lint each commit against its parent. `on_trunk` says whether a commit is
 /// (or is landing) on the trunk — asked of git locally, told by the caller in CI
 /// and in a pre-receive hook, where the ref has not moved yet.
@@ -253,6 +294,12 @@ pub fn commits_on(
                 problems,
             );
             continue;
+        }
+        if let Some(parent) = parents.first() {
+            let bad = local_links(repo, parent, c)?;
+            if !bad.is_empty() {
+                problems.push(format!("{short}: {}", local_links_refusal(&bad)));
+            }
         }
         let files = git::changed_names(&repo.cwd, c)?;
         let files: Vec<&str> = files.lines().collect();

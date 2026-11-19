@@ -123,3 +123,93 @@ fn a_stack_note_never_names_a_backup_or_a_child() {
     assert!(!out.contains("holds"), "{out}");
     assert!(!r.ok(&r.main, &["wt", "ls"]).contains("note:"));
 }
+
+/// A branch with `link` committed as a symlink to `target`, on task #1.
+fn branch_with_symlink(
+    name: &str,
+    link: &str,
+    target: impl Fn(&std::path::Path) -> String,
+) -> (Repo, std::path::PathBuf) {
+    let r = Repo::new(name);
+    std::fs::write(r.main.join(".worktree-links"), "cache/*\n").unwrap();
+    r.ok(&r.main, &["add", "write the thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    std::fs::create_dir_all(wt.join(link).parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(target(&r.main), wt.join(link)).unwrap();
+    r.git(&wt, &["add", "-f", link]);
+    r.git(&wt, &["commit", "-qm", "edit link"]);
+    (r, wt)
+}
+
+#[test]
+fn submit_and_ship_refuse_a_wt_link_symlink_committed() {
+    let (r, wt) = branch_with_symlink("locallink", "cache/a", |_| "/nowhere/else".into());
+    let args = ["submit", "1"];
+    let err = refusal(&r.cli(&wt, &args), &args);
+    assert!(
+        err.contains("cache/a") && err.contains("git rm --cached"),
+        "{err}"
+    );
+    assert_eq!(err.lines().count(), 1, "{err}");
+    // Ship refuses even with --force: this is a safety check, not the review gate.
+    let args = ["ship", "--force", "core/thing"];
+    let err = refusal(&r.cli(&r.main, &args), &args);
+    assert!(
+        err.contains("cache/a") && err.contains(".gitignore"),
+        "{err}"
+    );
+}
+
+#[test]
+fn submit_and_ship_refuse_an_absolute_symlink_into_the_primary() {
+    let (r, wt) = branch_with_symlink("localabs", "other/x", |main| {
+        main.join("data/x").display().to_string()
+    });
+    let args = ["submit", "1"];
+    let err = refusal(&r.cli(&wt, &args), &args);
+    assert!(err.contains("other/x"), "{err}");
+    let args = ["ship", "--force", "core/thing"];
+    assert!(refusal(&r.cli(&r.main, &args), &args).contains("other/x"));
+}
+
+#[test]
+fn a_relative_symlink_submits_and_an_absolute_one_elsewhere_too() {
+    let (r, wt) = branch_with_symlink("relink", "other/rel", |_| "../thing.txt".into());
+    std::os::unix::fs::symlink("/usr/bin/env", wt.join("elsewhere")).unwrap();
+    r.git(&wt, &["add", "elsewhere"]);
+    r.git(&wt, &["commit", "-qm", "edit elsewhere"]);
+    r.ok(&wt, &["submit", "1"]);
+}
+
+#[test]
+fn lint_over_a_range_flags_a_committed_local_symlink() {
+    let r = Repo::new("lintlink");
+    std::fs::write(r.main.join(".worktree-links"), "cache/*\n").unwrap();
+    std::fs::create_dir_all(r.main.join("cache")).unwrap();
+    std::os::unix::fs::symlink("/nowhere", r.main.join("cache/a")).unwrap();
+    r.git(&r.main, &["add", "-f", "cache/a"]);
+    r.git(&r.main, &["commit", "-qm", "oops"]);
+    let args = ["lint", "main~1..main"];
+    let err = r.fails(&r.main, &args);
+    assert!(
+        err.contains("cache/a") && err.contains("git rm --cached"),
+        "{err}"
+    );
+}
+
+#[test]
+fn wt_link_warns_about_a_linked_path_nothing_ignores() {
+    let r = Repo::new("linkwarn");
+    std::fs::write(r.main.join(".worktree-links"), ".env\n.cache\n").unwrap();
+    std::fs::write(r.main.join(".env"), "x\n").unwrap();
+    std::fs::write(r.main.join(".cache"), "x\n").unwrap();
+    std::fs::write(r.main.join(".git/info/exclude"), ".env\n").unwrap();
+    let o = r.cli(&r.main, &["wt", "new", "core/thing"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(
+        err.contains("not gitignored: .cache") && !err.contains(".env"),
+        "{err}"
+    );
+}

@@ -1024,7 +1024,14 @@ from either, is read from the primary checkout whatever directory 5w runs in (a 
 worktree), and its `..` is resolved as written (symlinks are kept) so every path 5w prints is clean. `.worktree-links`
 lists gitignored paths or globs to symlink in from the primary — `.env`, a dev database, large
 samples. **Links are shared, not copied**; a branch that must change one copies it. Globs expand
-file by file so a directory with tracked content is never shadowed. `node_modules` is never linked;
+file by file so a directory with tracked content is never shadowed. A link is local by
+definition, so `submit`, `ship` (even with `--force`) and `lint` over a range refuse a change that
+adds a symlink at a path `.worktree-links` lists, or whose target is absolute and inside the
+primary checkout or the worktrees root: one line naming the first three paths and a count, and the
+fix (`git rm --cached <path>`, then add it to `.gitignore`). A relative symlink, or an absolute one
+pointing elsewhere, is untouched. `wt link` and `wt new` only warn when a path they link is not
+gitignored: refusing would block a worktree for a missing ignore rule, while the refusal at
+`submit` already stops the commit, and the warning arrives when the mistake becomes likely. `node_modules` is never linked;
 set `worktrees.install` to run a real install per worktree.
 
 Stacking records the parent in git-town's own config keys, so `git town sync` and friends work on

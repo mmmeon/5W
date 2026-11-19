@@ -695,6 +695,20 @@ fn expand(root: &Path, pattern: &str) -> Vec<PathBuf> {
     paths
 }
 
+/// Whether `path` (repository-relative) is one `.worktree-links` lists, matched
+/// component by component as `expand` does.
+pub fn is_link_path(repo: &Repo, path: &str) -> bool {
+    let comps: Vec<&str> = path.split('/').collect();
+    patterns(repo).iter().any(|pat| {
+        let pc: Vec<&str> = pat.split('/').filter(|c| !c.is_empty()).collect();
+        pc.len() == comps.len()
+            && pc
+                .iter()
+                .zip(&comps)
+                .all(|(p, c)| glob_match(p.as_bytes(), c.as_bytes()))
+    })
+}
+
 fn patterns(repo: &Repo) -> Vec<String> {
     let Ok(s) = fs::read_to_string(repo.primary.join(&repo.cfg.links_file)) else {
         return vec![];
@@ -713,6 +727,7 @@ pub fn link(repo: &Repo, dest: &Path) -> Res<usize> {
     }
     crate::lint::say_note();
     let (mut n, mut present) = (0, 0);
+    let mut exposed = Vec::new();
     for pat in patterns(repo) {
         let found = expand(&repo.primary, &pat);
         if found.is_empty() {
@@ -733,7 +748,27 @@ pub fn link(repo: &Repo, dest: &Path) -> Res<usize> {
             std::os::unix::fs::symlink(&src, &target)
                 .map_err(|e| format!("link {}: {e}", target.display()))?;
             n += 1;
+            if let Some(r) = rel.to_str()
+                && !git::is_ignored(&dest, r)
+            {
+                exposed.push(r.to_string());
+            }
         }
+    }
+    if !exposed.is_empty() {
+        let more = match exposed.len() {
+            k if k > 3 => format!(" (+{} more)", k - 3),
+            _ => String::new(),
+        };
+        eprintln!(
+            "wt: linked but not gitignored: {}{more} — add to .gitignore, or `git add -A` commits local symlinks (ship refuses them)",
+            exposed
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     if n + present > 0 {
         println!(

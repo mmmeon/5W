@@ -1078,6 +1078,12 @@ pub fn changed_names_z(dir: &Path, cached: bool) -> Res<String> {
     git(dir, &args)
 }
 
+/// Whether git ignores `path` (relative to `dir`) or has it tracked: a link made
+/// there is shared by `git add -A` unless an ignore rule covers it.
+pub fn is_ignored(dir: &Path, path: &str) -> bool {
+    ok(dir, &["check-ignore", "-q", "--", path])
+}
+
 /// Untracked files git does not ignore, NUL-separated.
 pub fn untracked(dir: &Path) -> Res<String> {
     git(dir, &["ls-files", "-o", "--exclude-standard", "-z"])
@@ -1145,6 +1151,13 @@ pub fn status_with_ignored(dir: &Path) -> Res<String> {
 /// settings `pinned_diff` fixes so a repository's own config cannot move them.
 pub fn diff_names(dir: &Path, from: &str, to: &str) -> Res<String> {
     git(dir, &pinned_diff(&["--name-only", "-z", from, to]))
+}
+
+/// The `--raw -z` records of the paths changed between `from` and `to`, under the
+/// same pinned settings as `diff_names`: `:<old mode> <new mode> <old> <new> <status>`
+/// NUL, the name, NUL.
+pub fn raw_tree_diff(dir: &Path, from: &str, to: &str) -> Res<String> {
+    git(dir, &pinned_diff(&["--raw", "-z", "--no-abbrev", from, to]))
 }
 
 /// The names the index differs in from `rev`, NUL-separated, under the same

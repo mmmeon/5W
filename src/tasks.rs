@@ -1840,6 +1840,12 @@ pub fn submit_at(repo: &Repo, t: &Task, branch: &str, tip: &str) -> Res<()> {
     if ahead == "0" {
         eprintln!("warning: {branch} has nothing {} lacks", repo.trunk);
     }
+    if let Some(base) = git::merge_base_opt(&repo.primary, &repo.trunk, tip) {
+        let bad = crate::lint::local_links(repo, &base, tip)?;
+        if !bad.is_empty() {
+            bail!("{}", crate::lint::local_links_refusal(&bad));
+        }
+    }
     warn_not_delegable(repo, t, "submit it");
     // The row's own branch: field still binds, as it did when submit committed.
     if let Some(b) = &t.branch

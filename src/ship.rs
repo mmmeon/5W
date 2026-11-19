@@ -287,6 +287,15 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     {
         bail!("{why}");
     }
+    // A safety check, not the review gate: --force does not skip it.
+    if let Some(tip) = git::rev(p, &format!("refs/heads/{branch}"))
+        && let Some(base) = git::merge_base_opt(p, trunk, &tip)
+    {
+        let bad = crate::lint::local_links(repo, &base, &tip)?;
+        if !bad.is_empty() {
+            bail!("{}", crate::lint::local_links_refusal(&bad));
+        }
+    }
     if let Some(parent) = git::parent_of(p, &branch)
         && &parent != trunk
         && git::branch_exists(p, &parent)
