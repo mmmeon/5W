@@ -1478,7 +1478,7 @@ fn judge(
             cfg,
             repo,
             old_all.get(&id).copied(),
-            n,
+            (n, na.iter().any(|t| t.id == id)),
             &new_ids,
             old_max,
             subject,
@@ -1495,7 +1495,7 @@ fn judge_row(
     cfg: &Config,
     repo: &Repo,
     old: Option<&Task>,
-    n: &Task,
+    (n, archived): (&Task, bool),
     new_ids: &HashSet<u64>,
     old_max: u64,
     subject: Option<&str>,
@@ -1610,8 +1610,40 @@ fn judge_row(
     }
     match (o.state, n.state) {
         (State::Done, State::Done) => {
-            if !same_content {
+            // The one edit a closed row takes in place: a re-accept, which
+            // moves `reviewed:` and `submitted:` and nothing else (#153).
+            let reaccept = words(o) == words(n)
+                && o.via.as_deref() == Some("review")
+                && n.via == o.via
+                && is_sha(n.reviewed.as_deref())
+                && is_sha(n.submitted.as_deref())
+                && fields(&Task {
+                    submitted: None,
+                    reviewed: None,
+                    ..o.clone()
+                }) == fields(&Task {
+                    submitted: None,
+                    reviewed: None,
+                    ..n.clone()
+                });
+            // A staged edit has no subject yet: its commit is judged again.
+            if same_content {
+                // Untouched, or reflowed.
+            } else if !reaccept {
                 say(id, "a closed row changed — reopen it first".into());
+            } else if archived {
+                say(
+                    id,
+                    "re-accepted in the archive — a landed change is not re-accepted".into(),
+                );
+            } else if subject.is_some() && !tool_edit("accept") {
+                say(
+                    id,
+                    format!(
+                        "a re-accept is its own commit `{}: accept #{id}`",
+                        cfg.commit_prefix
+                    ),
+                );
             }
         }
         (State::Done, State::Open) => {

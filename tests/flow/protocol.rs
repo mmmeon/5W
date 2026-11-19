@@ -2092,6 +2092,53 @@ fn an_archive_counts_only_the_rows_closed_on_the_trunk() {
     r.lint_history();
 }
 
+/// #153: a re-accept is the one edit a closed row takes in place — its
+/// `reviewed:` and `submitted:` move, under `accept #<id>`, and nothing else.
+#[test]
+fn lint_takes_a_reaccept_and_refuses_any_other_edit_of_a_closed_row() {
+    let r = Repo::new("reacceptlint");
+    r.ok(&r.main, &["add", "feature"]);
+    r.ok(&r.main, &["wt", "new", "f/a"]);
+    let wt = r.wt("f/a");
+    r.commit_in(&wt, "g", "1\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["accept", "1"]);
+    let old = r.git(&r.main, &["rev-parse", "f/a"]);
+    r.commit_in(&wt, "g", "2\n");
+    let new = r.git(&r.main, &["rev-parse", "f/a"]);
+    let reaccepted = |extra: &str| {
+        let row = r.line(1);
+        let to = row.replace(&old, &new);
+        hand_edit(&r, &row, &format!("{to}{extra}"));
+    };
+    let commit = |msg: &str| r.git(&r.main, &["commit", "-q", "--no-verify", "-m", msg]);
+    let undo = || r.git(&r.main, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // By hand, under its own subject: lint takes it, staged and committed.
+    reaccepted("");
+    r.ok(&r.main, &["lint"]);
+    commit("chore(tasks): accept #1");
+    r.ok(&r.main, &["lint", "HEAD"]);
+    undo();
+
+    // Under another subject.
+    reaccepted("");
+    commit("chore(tasks): set #1");
+    let err = r.fails(&r.main, &["lint", "HEAD"]);
+    assert!(err.contains("a re-accept is its own commit"), "{err}");
+    undo();
+
+    // Anything else on the row with it.
+    reaccepted(" !2");
+    let err = r.fails(&r.main, &["lint"]);
+    assert!(err.contains("a closed row changed"), "{err}");
+    r.git(&r.main, &["reset", "-q", "--hard"]);
+    let row = r.line(1);
+    hand_edit(&r, &row, &row.replace("branch:f/a", "branch:f/b"));
+    let err = r.fails(&r.main, &["lint"]);
+    assert!(err.contains("a closed row changed"), "{err}");
+}
+
 #[test]
 fn a_closed_row_is_immutable_but_may_be_reflowed_or_archived() {
     let r = Repo::new("immutable");

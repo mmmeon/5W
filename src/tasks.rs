@@ -2030,6 +2030,39 @@ fn accept(repo: &Repo, args: &[String]) -> Res<()> {
     Ok(())
 }
 
+/// Whether `t`, a closed row, may be re-accepted: closed via:review, still in
+/// the queue file, and its branch still there with neither the reviewed commit
+/// nor the branch's tip on the trunk — a change not landed yet.
+fn reaccept_allowed(repo: &Repo, q: &Q, t: &Task) -> Res<()> {
+    let id = t.id;
+    let p = &repo.primary;
+    let trunk = &repo.trunk;
+    if t.via.as_deref() != Some("review") {
+        bail!(
+            "#{id} closed via:{}, not via:review — nothing to re-accept",
+            t.via.as_deref().unwrap_or("?")
+        );
+    }
+    if q.is_archived(id) {
+        bail!("#{id} is archived: its change landed — nothing to re-accept");
+    }
+    let Some(b) = t.branch.as_deref() else {
+        bail!("#{id} names no branch — nothing to re-accept");
+    };
+    let Some(tip) = git::rev(p, &format!("refs/heads/{b}")) else {
+        bail!("#{id}'s branch {b} is gone: its change landed — nothing to re-accept");
+    };
+    let reviewed = match t.reviewed.as_deref().map(|r| git::recorded(p, r)) {
+        Some(git::Recorded::Commit(c)) => Some(c),
+        _ => None,
+    };
+    if git::is_ancestor(p, &tip, trunk) || reviewed.is_some_and(|r| git::is_ancestor(p, &r, trunk))
+    {
+        bail!("#{id}'s change is on {trunk}: it landed — nothing to re-accept");
+    }
+    Ok(())
+}
+
 /// Accept #`id`. With `fold`, the queue edit is computed and returned instead
 /// of committed: `ship --squash` puts it in the landing commit's tree, so the
 /// landing and the close are one commit (#136). Everything judged before the
@@ -2046,7 +2079,15 @@ pub fn accept_one(
     let tasks = &repo.cfg.cmd_tasks;
     let q = Q::load(repo)?;
     let t = q.get(id)?;
+    // A re-accept: a row accepted via:review whose branch has not landed, read
+    // again at `--at` after it changed (a rebase that moved its context). Only
+    // `reviewed:` and `submitted:` move; the row stays closed.
+    let reaccept = t.state == State::Done && at.is_some() && !fold;
+    if reaccept {
+        reaccept_allowed(repo, &q, t)?;
+    }
     match t.state {
+        State::Done if reaccept => {}
         State::Done => bail!("#{id} is already closed"),
         State::Open if !force => {
             bail!(
@@ -2066,11 +2107,25 @@ pub fn accept_one(
             }
             (None, Some(tip)) => {
                 // The review was of the submitted commit; later ones are unread.
+                // A rebase whose diff is the same change (`git::change_id`, as
+                // ship compares it) was read, and is recorded at its new tip.
                 if let Some(sub) = &t.submitted
                     && !force
                 {
-                    let n = match git::recorded(&repo.primary, sub) {
+                    let p = &repo.primary;
+                    let trunk = &repo.trunk;
+                    let n = match git::recorded(p, sub) {
                         git::Recorded::Commit(c) if c == tip => None,
+                        git::Recorded::Commit(c)
+                            if git::change_id(p, trunk, &c).ok()
+                                == git::change_id(p, trunk, &tip).ok() =>
+                        {
+                            None
+                        }
+                        git::Recorded::Commit(c) if !git::is_ancestor(p, &c, &tip) => bail!(
+                            "{b} is not the change submitted at {} (`git range-diff {trunk}...{sub} {trunk}...{b}`); once read, `{tasks} accept {id} --at {b}`",
+                            short(sub)
+                        ),
                         git::Recorded::Commit(c) => Some(
                             git::count_opt(&repo.primary, &format!("{c}..{tip}"))
                                 .unwrap_or("?".into()),
@@ -2133,8 +2188,11 @@ pub fn accept_one(
         {
             bail!("#{id} differs on the trunk from what you read — look again");
         }
-        if c.state == State::Done {
+        if c.state == State::Done && !reaccept {
             bail!("#{id} is already closed");
+        }
+        if reaccept {
+            return Ok(());
         }
         // Submitted is what the trunk's row or the task's review ref says —
         // never a working copy someone marked `[~]` by hand.
@@ -2151,6 +2209,17 @@ pub fn accept_one(
         Ok(())
     };
     let op = |f: &mut store::Files, _: &store::Ctx| -> Res<()> {
+        if reaccept {
+            return f.queue.update(
+                id,
+                |l| {
+                    let l = queue::set_field(l, Kind::Submitted, sha.as_deref());
+                    queue::set_field(&l, Kind::Reviewed, sha.as_deref())
+                },
+                None,
+                None,
+            );
+        }
         f.queue.update(
             id,
             |l| {
@@ -2178,7 +2247,8 @@ pub fn accept_one(
     // The row is the record from here: the review it closes is over.
     end_review(repo, id);
     println!(
-        "  #{id} accepted{}",
+        "  #{id} {}accepted{}",
+        if reaccept { "re-" } else { "" },
         sha.map(|s| format!(" at {}", short(&s)))
             .unwrap_or_default()
     );

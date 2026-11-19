@@ -432,6 +432,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         force,
         quiet: behind && sync,
         closing,
+        rebased: false,
     };
     let mut authorised = verify_reviewed(repo, &all, &rows, &branch, &v, &mut notices)?;
 
@@ -474,6 +475,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             );
         }
         v.quiet = false;
+        v.rebased = true;
         match verify_reviewed(repo, &all, &rows, &branch, &v, &mut notices) {
             Ok(a) => authorised = a,
             Err(e) => {
@@ -777,6 +779,9 @@ struct Verify {
     force: bool,
     quiet: bool,
     closing: Option<u64>,
+    /// The check after `--sync`'s rebase, which a refusal rolls back: the
+    /// rebased commit is what there is to read and accept.
+    rebased: bool,
 }
 
 /// The reviewed change is the change that lands: compare what the branch adds
@@ -795,11 +800,18 @@ fn verify_reviewed(
         force,
         quiet,
         closing,
+        rebased,
     } = v;
     let p = &repo.primary;
     let trunk = &repo.trunk;
     let tasks = &repo.cfg.cmd_tasks;
     let tip = git::rev(p, &format!("refs/heads/{branch}")).ok_or("cannot resolve branch")?;
+    // What a refusal names to read and accept: the branch, or after `--sync`
+    // the rebased commit, since the refusal puts the branch back.
+    let (at, then) = match rebased {
+        true => (tip[..12].to_string(), "ship --sync"),
+        false => (branch.to_string(), "ship"),
+    };
     macro_rules! say { ($($t:tt)*) => { if !quiet { println!($($t)*) } } }
     // A --force notice waits for the ship to land, and is said once across the
     // checks before and after a rebase.
@@ -867,7 +879,7 @@ fn verify_reviewed(
                     ),
                 };
                 let now = git::change_id(p, trunk, &tip)?;
-                let then = git::change_id(p, trunk, &reviewed)?;
+                let was = git::change_id(p, trunk, &reviewed)?;
                 // What a close records as reviewed is the commit that lands,
                 // not the older one it was read at: after a rebase that is the
                 // tip, and it is on the trunk the moment the close commits.
@@ -875,7 +887,7 @@ fn verify_reviewed(
                     true => tip.clone(),
                     false => reviewed.clone(),
                 };
-                if now == then {
+                if now == was {
                     authorised.get_or_insert((t.id, record.clone()));
                     say!("ship: {} (rebased since; same change)", how(short(r)));
                 } else if let Some(under) = landed_under(repo, all, &reviewed, &now, trunk, true)? {
@@ -884,6 +896,10 @@ fn verify_reviewed(
                         "ship: {} (on #{under}, which landed; same change)",
                         how(short(r))
                     );
+                } else if quiet && !git::is_ancestor(p, &reviewed, &tip) {
+                    // Before `--sync`'s rebase, a commit off the branch — the
+                    // rebased one a refused `--sync` named, re-accepted — is
+                    // judged by the check after it, which puts a refusal back.
                 } else if force {
                     note(format!(
                         "ship: #{}'s branch changed since {} at {}; --force",
@@ -896,17 +912,29 @@ fn verify_reviewed(
                         short(r)
                     ));
                 } else if pending {
-                    // Commits added after the submit were never read: land them
-                    // only once someone has, and says so.
+                    // Commits added or rewritten after the submit were never
+                    // read: land them only once someone has, and says so.
+                    let what = match git::is_ancestor(p, &reviewed, &tip) {
+                        true => format!(
+                            "gained commits after #{} was submitted at {} (`git log {r}..{at}`)",
+                            t.id,
+                            short(r)
+                        ),
+                        false => format!(
+                            "is not the change #{} submitted at {} (`git range-diff {trunk}...{r} {trunk}...{at}`)",
+                            t.id,
+                            short(r)
+                        ),
+                    };
                     bail!(
-                        "{branch} gained commits after #{} was submitted at {}: `git log {r}..{branch}`; once reviewed, `{tasks} accept {id} --at {branch}`, then ship",
-                        t.id,
-                        short(r),
+                        "{branch} {what}; once read, `{tasks} accept {id} --at {at}`, then {then}",
                         id = t.id
                     );
                 } else {
+                    // An accepted row whose branch has not landed is read again
+                    // and re-accepted in one step (`accept --at`, #153).
                     bail!(
-                        "{branch} is not the change #{} accepted at {}: `git range-diff {trunk}...{r} {trunk}...{branch}`; re-review with `{tasks} open {id}`, submit, accept",
+                        "{branch} is not the change #{} accepted at {} (`git range-diff {trunk}...{r} {trunk}...{at}`); once read, `{tasks} accept {id} --at {at}`, then {then}",
                         t.id,
                         short(r),
                         id = t.id

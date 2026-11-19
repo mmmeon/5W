@@ -289,6 +289,152 @@ fn a_forced_ship_of_a_changed_branch_says_so_once_and_only_once_it_lands() {
     assert!(r.main.join("f").exists());
 }
 
+/// Ten distinct lines, and the same with `x` inserted after the fifth.
+const TEN: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+const TEN_X: &str = "1\n2\n3\n4\n5\nx\n6\n7\n8\n9\n10\n";
+
+/// An accepted branch, then a trunk edit to a line its hunk shows as context.
+fn accepted_then_context_moved(name: &str) -> (Repo, std::path::PathBuf) {
+    let r = Repo::new(name);
+    r.commit_in(&r.main, "g", TEN);
+    r.ok(&r.main, &["add", "feature"]);
+    r.ok(&r.main, &["wt", "new", "f/a"]);
+    let wt = r.wt("f/a");
+    r.commit_in(&wt, "g", TEN_X);
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["accept", "1"]);
+    r.commit_in(&r.main, "g", &TEN.replace("7\n", "77\n"));
+    (r, wt)
+}
+
+/// #153: changed context still asks for a fresh look, but the look is one
+/// step — the refusal names the range-diff to read and `accept --at`, which
+/// re-accepts the closed row in place, and ship then lands it.
+#[test]
+fn a_moved_context_is_refused_with_its_range_diff_and_one_reaccept_lands_it() {
+    let (r, wt) = accepted_then_context_moved("ctxreaccept");
+    r.git(&wt, &["rebase", "-q", "main"]);
+    let err = r.refuses(&r.main, &["ship", "f/a"]);
+    assert!(
+        err.contains("is not the change #1 accepted")
+            && err.contains("git range-diff main...")
+            && err.contains("`5w accept 1 --at f/a`, then ship"),
+        "{err}"
+    );
+    let out = r.ok(&r.main, &["accept", "1", "--at", "f/a"]);
+    assert!(out.contains("#1 re-accepted"), "{out}");
+    let tip = r.git(&r.main, &["rev-parse", "f/a"]);
+    let l = r.line(1);
+    assert!(
+        l.starts_with("- [x] #1")
+            && l.contains("via:review")
+            && l.contains(&format!("reviewed:{tip}"))
+            && l.contains(&format!("submitted:{tip}")),
+        "{l}"
+    );
+    let before = r.git(&r.main, &["rev-parse", "main"]);
+    r.ok(&r.main, &["ship", "f/a"]);
+    assert_eq!(
+        r.git(
+            &r.main,
+            &["rev-list", "--count", &format!("{before}..main")]
+        ),
+        "1"
+    );
+    assert_eq!(
+        r.git(&r.main, &["show", "main:g"]),
+        TEN_X.replace("7\n", "77\n").trim_end()
+    );
+    r.lint_history();
+}
+
+/// `--sync` puts a refused branch back, so its refusal names the rebased
+/// commit to read and accept, and `ship --sync` to land it.
+#[test]
+fn a_refused_sync_names_the_rebased_commit_to_reaccept() {
+    let (r, _wt) = accepted_then_context_moved("ctxreacceptsync");
+    let args = ["ship", "f/a", "--sync"];
+    let err = refusal(&r.cli(&r.main, &args), &args);
+    let at = err
+        .split("`5w accept 1 --at ")
+        .nth(1)
+        .and_then(|s| s.split('`').next())
+        .unwrap_or_else(|| panic!("no accept --at in: {err}"))
+        .to_string();
+    assert!(
+        at.len() == 12 && err.contains("then ship --sync") && err.contains("is back at"),
+        "{err}"
+    );
+    r.ok(&r.main, &["accept", "1", "--at", &at]);
+    r.ok(&r.main, &["ship", "f/a", "--sync"]);
+    assert_eq!(
+        r.git(&r.main, &["show", "main:g"]),
+        TEN_X.replace("7\n", "77\n").trim_end()
+    );
+    r.lint_history();
+}
+
+/// Accept compares as ship does: a branch rebased after its submit into the
+/// same change is accepted at its new tip; one whose context moved is refused
+/// with the range-diff to read and `accept --at`.
+#[test]
+fn accept_takes_a_rebase_into_the_same_change_and_names_a_moved_context() {
+    let r = Repo::new("acceptrebased");
+    r.commit_in(&r.main, "g", TEN);
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["add", "two"]);
+    r.ok(&r.main, &["wt", "new", "f/a"]);
+    r.ok(&r.main, &["wt", "new", "f/b"]);
+    let (a, b) = (r.wt("f/a"), r.wt("f/b"));
+    r.commit_in(&a, "h", "h\n");
+    r.commit_in(&b, "g", TEN_X);
+    r.ok(&a, &["submit", "1"]);
+    r.ok(&b, &["submit", "2"]);
+    r.commit_in(&r.main, "g", &TEN.replace("7\n", "77\n"));
+    r.git(&a, &["rebase", "-q", "main"]);
+    r.git(&b, &["rebase", "-q", "main"]);
+    let out = r.ok(&r.main, &["accept", "1"]);
+    let tip = r.git(&r.main, &["rev-parse", "f/a"]);
+    assert!(r.line(1).contains(&format!("reviewed:{tip}")), "{out}");
+    let err = r.refuses(&r.main, &["accept", "2"]);
+    assert!(
+        err.contains("git range-diff main...") && err.contains("`5w accept 2 --at f/b`"),
+        "{err}"
+    );
+}
+
+/// A re-accept is for a change that has not landed: not a row whose change is
+/// on the trunk, whose branch is gone, that is archived, or that closed
+/// another way.
+#[test]
+fn accept_at_refuses_a_closed_row_that_landed_or_was_not_reviewed() {
+    let r = Repo::new("reacceptno");
+    r.ok(&r.main, &["add", "feature"]);
+    r.ok(&r.main, &["wt", "new", "f/a"]);
+    let wt = r.wt("f/a");
+    r.commit_in(&wt, "g", "1\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["accept", "1"]);
+    // On the trunk by hand: the branch is still there, its change landed.
+    r.git(&r.main, &["merge", "-q", "--no-edit", "f/a"]);
+    let err = r.refuses(&r.main, &["accept", "1", "--at", "f/a"]);
+    assert!(err.contains("is on main"), "{err}");
+    r.ok(&r.main, &["ship", "f/a"]);
+    let err = r.refuses(&r.main, &["accept", "1", "--at", "main"]);
+    assert!(err.contains("is gone"), "{err}");
+    r.ok(&r.main, &["archive"]);
+    let err = r.refuses(&r.main, &["accept", "1", "--at", "main"]);
+    assert!(err.contains("archived"), "{err}");
+
+    r.ok(&r.main, &["add", "by hand"]);
+    r.ok(&r.main, &["done", "2", "--self"]);
+    let err = r.refuses(&r.main, &["accept", "2", "--at", "main"]);
+    assert!(err.contains("not via:review"), "{err}");
+    // Without --at a closed row is closed, as ever.
+    let err = r.refuses(&r.main, &["accept", "2"]);
+    assert!(err.contains("already closed"), "{err}");
+}
+
 #[test]
 fn squash_lands_one_commit_on_the_verified_trunk() {
     let r = Repo::new("squash");

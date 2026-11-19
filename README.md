@@ -297,10 +297,15 @@ parsing prose, and dropped by `open`, which makes the question open again (histo
 answer). The body stays the question — its evidence and any recommendation. `lint` holds hand edits
 to the same rule: a decision closed without `answer:`, or an `answer:` on any other row, is a finding.
 
-**Accept is of what was submitted.** A branch that gained commits after `submit` is not accepted
-until you say which commit you reviewed (`--at`). A task whose branch does not exist is not
-accepted at all without `--force`, and a closed task's fields cannot be changed without reopening
-it — otherwise a closure could be pointed at a branch it never saw. Field values are validated
+**Accept is of what was submitted.** A branch that gained commits after `submit`, or was rebased
+into anything but the same change (as ship compares it, below), is not accepted until you say which
+commit you reviewed (`--at`); a rebase that is the same change is accepted at its new tip. A task
+whose branch does not exist is not accepted at all without `--force`, and a closed task's fields
+cannot be changed without reopening it — otherwise a closure could be pointed at a branch it never
+saw. The one exception is a **re-accept**: `accept <id> --at <commit>` on a row closed `via:review`
+whose change has not landed (its branch still there and off the trunk, the row not archived) moves
+only `reviewed:` and `submitted:` to the commit you read, in one `accept` commit — what a changed
+branch costs instead of reopen, submit, accept (#153). Field values are validated
 (branch names by `git check-ref-format`, no whitespace or control characters), so no value can
 write a second line into the file.
 
@@ -316,8 +321,11 @@ only shifts lines keeps it. The count is taken in each diff's own pre-image, so 
 number, not the block: when the trunk has since added a copy above, the change in the same-numbered
 copy — which may be the new one, where `git rebase` can put it — still reads as the reviewed one.
 A clean rebase passes. A commit added after review, or a rebase that changed the lines next to the
-change, does not, and a refused `--sync` puts the branch
-back where it was. The check runs before anything rewrites the branch, and again after the rebase. A
+change, does not: what lands is exactly what was read, so changed context is a fresh look. The look
+is one step — the refusal names the `git range-diff` to read and `accept <id> --at <branch>`, then
+ship. A refused `--sync` puts the branch back where it was, so its refusal names the rebased commit
+instead, and `ship --sync` after accepting it: a reviewed commit that is not on the branch is judged
+after the rebase, not before. The check runs before anything rewrites the branch, and again after the rebase. A
 stacked branch was reviewed on top of its parent; once the parent has landed, the change compared is
 what the branch added on top of the parent's reviewed commit — allowed only when that parent's
 branch is gone and the trunk holds the parent's version of every path the parent changed.

@@ -1007,10 +1007,12 @@ fn ship_check(
                     );
                 } else {
                     out.push(format!(
-                        "#{}: {branch} is not the change accepted at {} — re-review (`git range-diff {r}...{}`)",
+                        "#{}: {branch} is not the change accepted at {} (`git range-diff {r}...{}`); once read, `{} accept {} --at {branch}`, then ship",
                         t.id,
                         short(r),
-                        short(head)
+                        short(head),
+                        repo.cfg.cmd_tasks,
+                        t.id
                     ));
                 }
             }

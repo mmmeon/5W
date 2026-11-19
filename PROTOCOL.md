@@ -39,6 +39,7 @@ If `5w` is installed, use it instead of editing.
 | Accept (the reviewer) | `[ ]` or `[~]`→`[x]` | gain `via:review`, `branch:`, `submitted:` = what was reviewed, and `reviewed:` = the commit you reviewed; lose `rework:`; move to `## Done` |
 | Reject (the reviewer) | `[~]`→`[ ]` | gain `rework:"why"`; lose `submitted:`. `5w` writes the review ref instead, and the row does not change |
 | Close without review | `[ ]`→`[x]` | gain `via:` = its lane's close word, and on a `decision` lane `answer:"…"` = the owner's answer; move to `## Done`. Never for work someone else did |
+| Re-accept (the reviewer, after reading the branch again) | `[x]`→`[x]` | be closed `via:review`, still in `TASKS.md`, its change not landed (`branch:` still there, neither its tip nor `reviewed:` on the trunk); change only `reviewed:` = the commit you read and `submitted:` = that commit, in a commit `chore(tasks): accept #<id>` |
 | Reopen | `[x]`→`[ ]` | lose `via:`, `answer:`, `reviewed:`, `submitted:`; move back to its open heading |
 | Retitle, re-field | `[ ]`→`[ ]` | change anything but the id and the closure fields, the body included; gain no `rework:` — only a reject adds one |
 | Archive | `[x]` row | move, byte for byte, from `TASKS.md` to `DONE.md` |
@@ -46,7 +47,7 @@ If `5w` is installed, use it instead of editing.
 
 Never:
 
-- change or delete a closed row, other than reopening, archiving or unarchiving it;
+- change or delete a closed row, other than re-accepting, reopening, archiving or unarchiving it;
 - delete any row, or reuse or renumber an id;
 - close, submit or accept a `decision` row unless you are the owner, or a `manual` row nobody did
   by hand;
