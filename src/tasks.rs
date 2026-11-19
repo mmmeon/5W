@@ -1009,18 +1009,14 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>) -> String {
         .collect();
     let refs: Vec<String> = refs(&all_text)
         .into_iter()
-        .map(|r| {
+        .filter_map(|r| {
             let file = r.split(' ').next().unwrap_or_default();
             if repo.primary.join(file).is_file() {
-                return r;
+                return Some(r);
             }
-            match dirs
-                .iter()
+            dirs.iter()
                 .find(|d| repo.primary.join(d).join(file).is_file())
-            {
-                Some(d) => format!("{d}{r}"),
-                None => r,
-            }
+                .map(|d| format!("{d}{r}"))
         })
         .collect();
     // A branch cut before a doc was split or added lacks what the brief cites.

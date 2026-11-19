@@ -131,6 +131,18 @@ fn briefs_point_at_sections_and_carry_the_steps() {
             "Evidence in client/FINDINGS.md #779 section 4 and PLAN.md. See faces/SCHEMA.md sect4 and faces/FINDINGS.md #483 #509 #521.",
         ],
     );
+    for f in [
+        "client/FINDINGS.md",
+        "PLAN.md",
+        "faces/SCHEMA.md",
+        "faces/FINDINGS.md",
+    ] {
+        let p = r.main.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x\n").unwrap();
+    }
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
     let b = r.ok(&r.main, &["delegate", "1"]);
     assert!(
         b.contains("refs: client/FINDINGS.md #779, PLAN.md, faces/SCHEMA.md sect4, faces/FINDINGS.md #483 #509 #521"),
@@ -225,9 +237,31 @@ fn a_file_the_body_names_in_a_directory_entry_is_cited_there() {
     );
     let b = r.ok(&r.main, &["delegate", "1"]);
     assert!(
-        b.contains("refs: plan/auth.md §3, ara/findings/crash.md #12, NOWHERE.md —"),
+        b.contains("refs: plan/auth.md §3, ara/findings/crash.md #12 —"),
         "{b}"
     );
+    assert!(!b.contains("NOWHERE.md —"), "{b}");
+}
+
+#[test]
+fn a_brief_cites_no_md_that_is_absent_from_the_repository() {
+    let r = Repo::new("refs-absent");
+    r.ok(
+        &r.main,
+        &[
+            "add",
+            "fix it",
+            "--body",
+            "Compare QUESTIONS.md and README.md.",
+        ],
+    );
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    assert!(!b.contains("refs:"), "{b}");
+    std::fs::write(r.main.join("README.md"), "x\n").unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "readme"]);
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    assert!(b.contains("refs: README.md —"), "{b}");
 }
 
 #[test]
