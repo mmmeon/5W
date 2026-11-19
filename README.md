@@ -979,6 +979,7 @@ on the trunk: a task submitted a day after the work was finished is measured fro
 5w wt new <branch> [--from <parent>] [--install]
 5w wt add <branch>        # worktree for an existing branch
 5w wt ls | path | rm | link | install | setup
+5w wt reparent <branch> <parent>   # change the recorded parent (a stale one blocks ship)
 5w wt discard-copy <branch>   # drop the trunk checkout's uncommitted copy of <branch>'s diff
 5w wt prune [--yes]       # list, then remove, branches and worktrees left with nothing in them
 ```
@@ -1000,6 +1001,13 @@ stack: `5w wt ls` and `5w doctor` note each branch whose commits include another
 tip while its recorded parent is the trunk, with the `git config git-town-branch.<b>.parent` that
 fixes it. Only branches with a recorded parent count on either side, so a backup made with
 `git branch` is never named, and a branch recorded as stacked on the flagged one is its child.
+
+`5w wt reparent <branch> <parent>` rewrites the parent a branch records, for the branch that was
+made from the wrong checkout and moved (`git branch -f`, `reset`) without its lineage following: ship
+refuses it as stacked on a branch it no longer sits on. It refuses a parent that is missing, the
+branch itself, not an ancestor of the branch, or stacked on the branch (a cycle), and the trunk as the
+branch. `wt add` and `wt prune` do not notice such a parent: the branch's own tip says nothing about
+which parent was meant, so the fix stays a deliberate command.
 
 `5w wt prune` lists the branches safe to drop, with their worktrees: no commits past the recorded
 parent (the trunk when none is recorded), no task in the queue or archive naming the branch — nor

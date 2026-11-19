@@ -19,6 +19,8 @@ usage: 5w wt <command> [args]
         where you stand, or the trunk) in its own worktree.
   add <branch> [--install]   Worktree for a branch that already exists
   ls                          Worktrees with their parent branch
+  reparent <branch> <parent>  Record <parent> as <branch>'s parent; <parent> must be an ancestor
+                              of <branch> and not stacked on it
   path <branch>               Print the worktree path: cd \"$(5w wt path <branch>)\"
   rm <branch> [--force]       Remove the worktree; the branch is kept
   prune [--yes]               List branches with no commits past their parent, no task naming
@@ -87,6 +89,13 @@ fn dispatch(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
             }
             remove(repo, branch.ok_or(usage)?, force)
         }
+        "reparent" => match rest {
+            [b, p] if !b.starts_with("--") && !p.starts_with("--") => reparent(repo, b, p),
+            _ => match rest.iter().find(|a| a.starts_with("--")) {
+                Some(f) => Err(unknown_flag(repo, cmd, f)),
+                None => bail!("usage: 5w wt reparent <branch> <parent>"),
+            },
+        },
         "prune" => {
             let yes = match rest {
                 [] => false,
@@ -207,6 +216,51 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     println!(
         "\nwt: {branch} (child of {parent})\n    cd {}",
         dir.display()
+    );
+    Ok(())
+}
+
+/// Record `parent` as the parent of `branch`: the one lineage edit wt allows after the fact.
+/// Refused unless the branch's history holds the parent's tip and the parent's own chain
+/// never leads back to the branch.
+fn reparent(repo: &Repo, branch: &str, parent: &str) -> Res<()> {
+    let p = &repo.primary;
+    if !git::branch_exists(p, branch) {
+        bail!("branch {branch} does not exist");
+    }
+    if !git::branch_exists(p, parent) {
+        bail!("parent branch {parent} does not exist");
+    }
+    if branch == repo.trunk {
+        bail!("{branch} is the trunk and has no parent");
+    }
+    if branch == parent {
+        bail!("{branch} cannot be its own parent");
+    }
+    if !git::is_ancestor(p, parent, branch) {
+        bail!(
+            "{parent} is not an ancestor of {branch}; rebase {branch} onto it first or pick the branch it sits on"
+        );
+    }
+    let mut cur = parent.to_string();
+    for _ in 0..1000 {
+        let Some(up) = git::parent_of(p, &cur) else {
+            break;
+        };
+        if up == branch {
+            bail!("{parent} is stacked on {branch}; that would make a cycle");
+        }
+        cur = up;
+    }
+    let was = git::parent_of(p, branch);
+    if was.as_deref() == Some(parent) {
+        println!("wt: {branch} already has {parent} as its parent");
+        return Ok(());
+    }
+    git::config_set(p, &format!("git-town-branch.{branch}.parent"), parent)?;
+    println!(
+        "wt: {branch} (child of {parent}, was {})",
+        was.as_deref().unwrap_or("unrecorded")
     );
     Ok(())
 }

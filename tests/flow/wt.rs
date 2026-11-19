@@ -25,6 +25,58 @@ fn stacks_ship_bottom_first_and_children_reparent() {
 }
 
 #[test]
+fn reparent_fixes_a_stale_parent_and_refuses_what_is_not_a_lineage() {
+    let r = Repo::new("reparent");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.commit_in(&r.wt("s/a"), "a", "a\n");
+    // Made from s/a's worktree by mistake, then put back onto main by hand.
+    r.ok(&r.wt("s/a"), &["wt", "new", "s/x"]);
+    let x = r.wt("s/x");
+    r.git(&x, &["reset", "-q", "--hard", "main"]);
+    r.commit_in(&x, "x", "x\n");
+    assert!(
+        r.fails(&r.main, &["ship", "s/x"])
+            .contains("ship that first")
+    );
+    // Not an ancestor, itself, the trunk, missing branches, a cycle.
+    assert!(
+        r.fails(&r.main, &["wt", "reparent", "s/x", "s/a"])
+            .contains("not an ancestor")
+    );
+    assert!(
+        r.fails(&r.main, &["wt", "reparent", "s/x", "s/x"])
+            .contains("own parent")
+    );
+    assert!(
+        r.fails(&r.main, &["wt", "reparent", "main", "s/x"])
+            .contains("trunk")
+    );
+    assert!(
+        r.fails(&r.main, &["wt", "reparent", "s/x", "nope"])
+            .contains("does not exist")
+    );
+    assert!(
+        r.fails(&r.main, &["wt", "reparent", "s/x"])
+            .contains("usage")
+    );
+    r.ok(&r.main, &["wt", "new", "s/y", "--from", "s/a"]);
+    r.git(&r.main, &["config", "git-town-branch.s/a.parent", "s/y"]);
+    assert!(
+        r.fails(&r.main, &["wt", "reparent", "s/y", "s/a"])
+            .contains("cycle")
+    );
+    r.git(&r.main, &["config", "git-town-branch.s/a.parent", "main"]);
+    let out = r.ok(&r.main, &["wt", "reparent", "s/x", "main"]);
+    assert!(out.contains("child of main, was s/a"), "{out}");
+    assert_eq!(
+        r.git(&r.main, &["config", "git-town-branch.s/x.parent"]),
+        "main"
+    );
+    r.ok(&r.main, &["ship", "s/x"]);
+    assert!(r.main.join("x").exists());
+}
+
+#[test]
 fn a_stack_recorded_on_the_trunk_is_flagged_by_doctor_and_wt_ls() {
     let r = Repo::new("misstack");
     r.ok(&r.main, &["wt", "new", "s/a"]);
