@@ -600,6 +600,7 @@ fn three_way(
         && pick(b.map(|t| &t.branch), &a.branch, &s.branch, &n.branch)
         && pick(b.map(|t| &t.rework), &a.rework, &s.rework, &n.rework)
         && pick(b.map(|t| &t.via), &a.via, &s.via, &n.via)
+        && pick(b.map(|t| &t.answer), &a.answer, &s.answer, &n.answer)
         && pick(
             b.map(|t| &t.submitted),
             &a.submitted,
@@ -1077,6 +1078,7 @@ fn fields(t: &Task) -> String {
             &t.branch,
             &t.rework,
             &t.via,
+            &t.answer,
             &t.submitted,
             &t.reviewed
         )
@@ -1370,12 +1372,13 @@ fn judge_row(
         }
         if n.state != State::Open
             || n.via.is_some()
+            || n.answer.is_some()
             || n.submitted.is_some()
             || n.reviewed.is_some()
         {
             say(
                 id,
-                "a new row is open, with no via:, submitted: or reviewed:".into(),
+                "a new row is open, with no via:, answer:, submitted: or reviewed:".into(),
             );
         }
         if n.rework.is_some() {
@@ -1406,10 +1409,14 @@ fn judge_row(
             }
         }
         (State::Done, State::Open) => {
-            if n.via.is_some() || n.reviewed.is_some() || n.submitted.is_some() {
+            if n.via.is_some()
+                || n.answer.is_some()
+                || n.reviewed.is_some()
+                || n.submitted.is_some()
+            {
                 say(
                     id,
-                    "reopened, but still carries via:, reviewed: or submitted:".into(),
+                    "reopened, but still carries via:, answer:, reviewed: or submitted:".into(),
                 );
             }
         }
@@ -1418,8 +1425,8 @@ fn judge_row(
             "[x]→[~] is not a transition; reopen, then submit".into(),
         ),
         (State::Open, State::Open) | (State::Review, State::Open) => {
-            if n.via.is_some() || n.reviewed.is_some() {
-                say(id, "an open row carries via: or reviewed:".into());
+            if n.via.is_some() || n.answer.is_some() || n.reviewed.is_some() {
+                say(id, "an open row carries via:, answer: or reviewed:".into());
             }
             if n.submitted.is_some() {
                 say(id, "an open row carries submitted:".into());
@@ -1438,8 +1445,11 @@ fn judge_row(
                     "submitted without submitted:<sha> (git rev-parse <branch>)".into(),
                 );
             }
-            if n.via.is_some() || n.reviewed.is_some() {
-                say(id, "a submitted row carries via: or reviewed:".into());
+            if n.via.is_some() || n.answer.is_some() || n.reviewed.is_some() {
+                say(
+                    id,
+                    "a submitted row carries via:, answer: or reviewed:".into(),
+                );
             }
         }
         (_, State::Done) => {
@@ -1468,6 +1478,21 @@ fn judge_row(
             }
             if n.rework.is_some() {
                 say(id, "closed but still carries rework:".into());
+            }
+            let decides = cfg
+                .lane(&lane)
+                .is_some_and(|l| l.kind == crate::config::LaneKind::Decision);
+            if decides && n.via == close && n.answer.is_none() {
+                say(
+                    id,
+                    format!(
+                        "a decision closed without answer:\"…\" (done {id} --{} <answer>)",
+                        close.as_deref().unwrap_or("?")
+                    ),
+                );
+            }
+            if !decides && n.answer.is_some() {
+                say(id, "answer: on a row that is not a decision".into());
             }
         }
     }

@@ -53,6 +53,8 @@ pub struct Task {
     pub branch: Option<String>,
     pub rework: Option<String>,
     pub via: Option<String>,
+    /// The owner's answer, recorded when a decision closes.
+    pub answer: Option<String>,
     pub submitted: Option<String>,
     pub reviewed: Option<String>,
     pub text: String,
@@ -75,6 +77,7 @@ pub enum Kind {
     Branch,
     Rework,
     Via,
+    Answer,
     Submitted,
     Reviewed,
 }
@@ -172,8 +175,12 @@ pub fn tokenize(rest: &str) -> Vec<Tok> {
             continue;
         }
         let start = i;
-        if rest[i..].starts_with("rework:\"") {
-            let mut j = i + 8;
+        // The quoted fields: their value may hold spaces.
+        let quoted = [("rework:\"", Kind::Rework), ("answer:\"", Kind::Answer)]
+            .into_iter()
+            .find(|(p, _)| rest[i..].starts_with(p));
+        if let Some((p, kind)) = quoted {
+            let mut j = i + p.len();
             let mut end = None;
             while j < b.len() {
                 match b[j] {
@@ -189,7 +196,7 @@ pub fn tokenize(rest: &str) -> Vec<Tok> {
                 && (e == b.len() || b[e] == b' ' || b[e] == b'\t' || b[e] == b'\r')
             {
                 out.push(Tok {
-                    kind: Kind::Rework,
+                    kind,
                     start,
                     end: e,
                 });
@@ -300,6 +307,7 @@ pub fn parse(text: &str) -> Vec<Task> {
                 Kind::Branch => t.branch = Some(w[7..].into()),
                 Kind::Rework => t.rework = Some(unescape(&w[8..w.len() - 1])),
                 Kind::Via => t.via = Some(w[4..].into()),
+                Kind::Answer => t.answer = Some(unescape(&w[8..w.len() - 1])),
                 Kind::Submitted => t.submitted = Some(w[10..].into()),
                 Kind::Reviewed => t.reviewed = Some(w[9..].into()),
             }
@@ -390,6 +398,7 @@ fn repr(kind: Kind, v: &str) -> String {
         Kind::Branch => format!("branch:{v}"),
         Kind::Rework => format!("rework:\"{}\"", escape(v)),
         Kind::Via => format!("via:{v}"),
+        Kind::Answer => format!("answer:\"{}\"", escape(v)),
         Kind::Submitted => format!("submitted:{v}"),
         Kind::Reviewed => format!("reviewed:{v}"),
         Kind::Text => v.to_string(),
@@ -685,8 +694,8 @@ pub fn identical(o: &Task, n: &Task) -> bool {
         && o.body == n.body
         && (&o.area, o.level, &o.lane, &o.needs, &o.from, &o.branch)
             == (&n.area, n.level, &n.lane, &n.needs, &n.from, &n.branch)
-        && (&o.rework, &o.via, &o.submitted, &o.reviewed)
-            == (&n.rework, &n.via, &n.submitted, &n.reviewed)
+        && (&o.rework, &o.via, &o.answer, &o.submitted, &o.reviewed)
+            == (&n.rework, &n.via, &n.answer, &n.submitted, &n.reviewed)
 }
 
 /// Every row of a queue and its archive, the queue's first.

@@ -65,7 +65,7 @@ fn a_flag_a_command_does_not_take_is_refused() {
         r.ok(&r.main, args);
     }
     assert!(r.tasks().contains("\n  --x text\n"), "{}", r.tasks());
-    r.ok(&r.main, &["done", "2", "--signed-off"]);
+    r.ok(&r.main, &["done", "2", "--signed-off", "ok"]);
     assert!(r.line(2).contains("via:signed-off"), "{}", r.line(2));
     r.ok(&r.main, &["done", "3", "--self"]);
     r.ok(&r.main, &["open", "3"]);

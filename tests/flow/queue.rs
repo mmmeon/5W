@@ -797,14 +797,60 @@ fn closing_needs_the_flag_that_matches_the_lane() {
     );
     assert!(r.fails(&r.main, &["delegate", "1"]).contains("decision"));
     assert!(!r.ok(&r.main, &["ready"]).contains("#1 "));
-    r.ok(&r.main, &["done", "1", "--decided"]);
+    r.ok(&r.main, &["done", "1", "--decided", "yes"]);
     assert!(r.line(1).contains("via:decided"));
     r.ok(&r.main, &["open", "1"]);
     r.lint_history();
-    assert!(r.line(1).starts_with("- [ ] #1") && !r.line(1).contains("via:"));
+    assert!(
+        r.line(1).starts_with("- [ ] #1")
+            && !r.line(1).contains("via:")
+            && !r.line(1).contains("answer:")
+    );
     // Open moves it back out of Done.
     let t = r.tasks();
     assert!(t.find("#1 decide").unwrap() < t.find("## Done").unwrap());
+}
+
+#[test]
+fn a_decision_records_its_answer_and_the_archive_keeps_it() {
+    let r = Repo::new("answer");
+    r.ok(&r.main, &["add", "which host", "lane:owner"]);
+    r.ok(&r.main, &["add", "tidy", "lane:agent"]);
+    // A decision closed with no answer is the queue saying "decided" about nothing.
+    let bare = r.fails(&r.main, &["done", "1", "--decided"]);
+    assert!(bare.contains("done 1 --decided <answer>"), "{bare}");
+    // Only a decision takes an answer.
+    r.fails(&r.main, &["done", "2", "--self", "because"]);
+    r.ok(
+        &r.main,
+        &[
+            "done",
+            "1",
+            "--decided",
+            "the \"small\" one,",
+            "CX23 | not R2",
+        ],
+    );
+    assert!(
+        r.line(1)
+            .contains(r#"via:decided answer:"the \"small\" one, CX23 | not R2""#),
+        "{}",
+        r.line(1)
+    );
+    r.ok(&r.main, &["archive"]);
+    assert!(!r.tasks().contains("#1 which host"));
+    let shown = r.ok(&r.main, &["show", "1"]);
+    assert!(
+        shown.contains("answer: the \"small\" one, CX23 | not R2"),
+        "{shown}"
+    );
+    let j = r.ok(&r.main, &["show", "1", "--json"]);
+    assert!(
+        j.contains(r#""answer":"the \"small\" one, CX23 | not R2""#)
+            && j.contains("\"archived\":true"),
+        "{j}"
+    );
+    r.lint_history();
 }
 
 #[test]

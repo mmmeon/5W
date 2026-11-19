@@ -63,6 +63,7 @@ is present) and per branch (`git-town-branch.<b>.parent` / `.branchtype`).
 | `branch:`                | the branch doing the work; `ship` keys the gate on it                                         |
 | `rework:"…"`             | why the last attempt was rejected; `delegate` opens with it                                   |
 | `via:`                   | how it closed — `review`, or the lane's close word (`self`, `decided`)                        |
+| `answer:"…"`             | a closed decision's answer, in the owner's words; `show` prints it                            |
 | `submitted:` `reviewed:` | the commits submit and accept saw, as full shas (text output shows 12 digits, `--json` all); `accept` and `ship` check them |
 
 A decision answered in part is closed with what was decided, and the open part is filed as a new row
@@ -84,7 +85,7 @@ the work needs, and 5W's behaviour follows the kind:
 | `agent` | nothing but the repository | yes | `done --self` |
 | `restricted` | access an agent may not have: a machine, an account, a secret | yes | `done --self` |
 | `manual` | a person, by hand, outside the repository | no | `done --self` |
-| `decision` | the owner's call | no | `done --decided` |
+| `decision` | the owner's call | no | `done --decided <answer>` |
 
 The defaults are `>agent`, `>restricted`, `>manual` and `>owner`. A project renames freely —
 `[lanes.game]` with `kind = "manual"` is a game-client capture lane. `delegate` refuses a manual or
@@ -279,6 +280,16 @@ by then, that command refuses rather than commit a reused id, and names the id t
 **Closing says how.** `accept` records `via:review`. `done` refuses without the flag its lane
 names — `--decided` on a decision lane, `--self` on the rest — so closing an owner decision is never
 a reflex. Nothing can check who is typing; the flag makes it a deliberate, recorded act.
+
+**A decision carries its answer.** `5w done 14 --decided the small host, CX23` closes the row with
+`via:decided answer:"the small host, CX23"`; `show` and `show --json` print it, and the archive keeps
+it because archiving moves the row byte for byte. A bare `--decided` is refused: an answer kept
+anywhere else — a questions file beside the queue — takes two writes, and when only one happens the
+queue and the file disagree about whether the decision is open. The answer is a field rather than
+body text because it belongs to the closure, like `via:`: it is written by the close, read without
+parsing prose, and dropped by `open`, which makes the question open again (history keeps the old
+answer). The body stays the question — its evidence and any recommendation. `lint` holds hand edits
+to the same rule: a decision closed without `answer:`, or an `answer:` on any other row, is a finding.
 
 **Accept is of what was submitted.** A branch that gained commits after `submit` is not accepted
 until you say which commit you reviewed (`--at`). A task whose branch does not exist is not

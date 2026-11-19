@@ -2128,6 +2128,36 @@ fn the_hook_blocks_a_bad_hand_edit_and_warns_without_the_binary() {
 }
 
 #[test]
+fn lint_wants_an_answer_on_a_closed_decision_and_none_elsewhere() {
+    let r = Repo::new("answer-lint");
+    r.ok(&r.main, &["add", "pick", "lane:owner"]);
+    r.ok(&r.main, &["add", "do", "lane:agent"]);
+    hand_edit(
+        &r,
+        "- [ ] #1 pick >owner",
+        "- [x] #1 pick >owner via:decided",
+    );
+    let out = r.fails(&r.main, &["lint", "--staged"]);
+    assert!(out.contains("a decision closed without answer:"), "{out}");
+    hand_edit(
+        &r,
+        "via:decided",
+        "via:decided answer:\"the second, \\\"cheap\\\" one\"",
+    );
+    r.ok(&r.main, &["lint", "--staged"]);
+    hand_edit(
+        &r,
+        "- [ ] #2 do >agent",
+        "- [x] #2 do >agent via:self answer:\"x\"",
+    );
+    let out = r.fails(&r.main, &["lint", "--staged"]);
+    assert!(
+        out.contains("answer: on a row that is not a decision"),
+        "{out}"
+    );
+}
+
+#[test]
 fn the_hook_lints_what_commit_a_and_commit_path_are_committing() {
     // git hands the hook a temporary index (GIT_INDEX_FILE) for these: the
     // commit is that index, not .git/index.

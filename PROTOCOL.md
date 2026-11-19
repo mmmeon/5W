@@ -17,11 +17,13 @@ If `5w` is installed, use it instead of editing.
   (below) and leaves the file alone, so a round of review costs the trunk no commit. `[~]` stays a
   legal mark for a queue edited by hand, and means the same thing.
 - Fields follow the title, space-separated, any order: `@area`, `!1`–`!4` complexity, `>lane`,
-  `needs:#a,#b`, `from:#n` (the task that raised this one; traced, never blocking), `branch:<name>`, `rework:"<reason>"`, `via:<how>`, `submitted:<sha>`,
-  `reviewed:<sha>`. A field value holds no spaces; `rework` is double-quoted with `\"` for a quote.
+  `needs:#a,#b`, `from:#n` (the task that raised this one; traced, never blocking), `branch:<name>`,
+  `rework:"<reason>"`, `via:<how>`, `answer:"<text>"`, `submitted:<sha>`, `reviewed:<sha>`. A field
+  value holds no spaces; `rework` and `answer` are double-quoted with `\"` for a quote.
 - Lanes are named in `.5w.toml`, each with a kind: `agent` (anything can do it), `restricted`
   (needs a machine, an account or a secret), `manual` (a person, by hand, outside the repository),
   `decision` (the owner's call). A `decision` lane closes `via:decided`, every other `via:self`.
+  A decision's answer lives on its row, as `answer:"…"`, and only there.
   No `>lane` means the default lane, `>agent` unless configured.
 - Open rows sit under `## Open` (or their lane's own heading); closed rows under `## Done` or in the
   archive file `DONE.md`, never in both. Lines inside ``` fences are never rows.
@@ -32,12 +34,12 @@ If `5w` is installed, use it instead of editing.
 
 | Change | Mark | The row must |
 |---|---|---|
-| Add | new `[ ]` | take an id greater than every id in `TASKS.md` and `DONE.md`, fenced ones included; carry no `via:`, `submitted:`, `reviewed:` or `rework:` |
+| Add | new `[ ]` | take an id greater than every id in `TASKS.md` and `DONE.md`, fenced ones included; carry no `via:`, `answer:`, `submitted:`, `reviewed:` or `rework:` |
 | Submit (whoever did the work) | `[ ]`→`[~]` | gain `branch:` and `submitted:` = that branch's tip. The branch has no uncommitted work. `5w` writes the review ref instead, and the row does not change |
 | Accept (the reviewer) | `[ ]` or `[~]`→`[x]` | gain `via:review`, `branch:`, `submitted:` = what was reviewed, and `reviewed:` = the commit you reviewed; lose `rework:`; move to `## Done` |
 | Reject (the reviewer) | `[~]`→`[ ]` | gain `rework:"why"`; lose `submitted:`. `5w` writes the review ref instead, and the row does not change |
-| Close without review | `[ ]`→`[x]` | gain `via:` = its lane's close word; move to `## Done`. Never for work someone else did |
-| Reopen | `[x]`→`[ ]` | lose `via:`, `reviewed:`, `submitted:`; move back to its open heading |
+| Close without review | `[ ]`→`[x]` | gain `via:` = its lane's close word, and on a `decision` lane `answer:"…"` = the owner's answer; move to `## Done`. Never for work someone else did |
+| Reopen | `[x]`→`[ ]` | lose `via:`, `answer:`, `reviewed:`, `submitted:`; move back to its open heading |
 | Retitle, re-field | `[ ]`→`[ ]` | change anything but the id and the closure fields, the body included; gain no `rework:` — only a reject adds one |
 | Archive | `[x]` row | move, byte for byte, from `TASKS.md` to `DONE.md` |
 | Unarchive (to reopen it) | `[x]` row | move, byte for byte, from `DONE.md` back under `TASKS.md`'s `## Done`, in a commit `chore(tasks): unarchive #<id>` that changes no row |

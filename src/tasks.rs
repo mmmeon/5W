@@ -29,7 +29,7 @@ write (a queue edit commits itself to the trunk, and only itself)
   submit <id> [branch]    worker: hand it back (writes the review ref, not a commit)
   accept <id>... [--at <rev>] [--force]   several ids: one commit; a refusal accepts none
   reject <id> <reason>    send it back (writes the review ref, not a commit)
-  done <id> --<close>     close without review; flag per lane (--self, --decided)
+  done <id> --<close> [answer]   close without review; flag per lane (--self, --decided <answer>)
   open <id>
   archive                 move closed tasks to the archive file
   split [--all]           shorten over-long titles into title + body
@@ -404,6 +404,9 @@ impl<'a> Q<'a> {
                 opt(&t.reviewed),
                 self.is_archived(t.id)
             );
+            if let Some(a) = &t.answer {
+                out += &format!(",\"answer\":{}", js(a));
+            }
         }
         out + "}"
     }
@@ -818,6 +821,9 @@ fn print_task(q: &Q, t: &Task) {
     }
     if let Some(r) = &t.rework {
         println!("rework: {r}");
+    }
+    if let Some(a) = &t.answer {
+        println!("answer: {a}");
     }
 }
 
@@ -1938,7 +1944,10 @@ fn reject(repo: &Repo, args: &[String]) -> Res<()> {
 }
 
 fn done(repo: &Repo, args: &[String]) -> Res<()> {
-    let id = parse_id(args.first().ok_or("usage: 5w done <id> --<close>")?)?;
+    let id = parse_id(
+        args.first()
+            .ok_or("usage: 5w done <id> --<close> [answer]")?,
+    )?;
     let flag = args.get(1).map(|s| s.as_str()).unwrap_or("");
     let rules = &repo.cfg;
     // The flags `done` takes are the lanes' close words, from the config.
@@ -1957,7 +1966,13 @@ fn done(repo: &Repo, args: &[String]) -> Res<()> {
     let Some(lane) = rules.lane(&lane_name) else {
         bail!("#{id} is on unknown lane >{lane_name}")
     };
+    let decides = lane.kind == crate::config::LaneKind::Decision;
     let want = format!("--{}", lane.close);
+    let usage = if decides {
+        format!("{want} <answer>")
+    } else {
+        want.clone()
+    };
     if flag != want {
         let tasks = &repo.cfg.cmd_tasks;
         let review = if lane.delegable {
@@ -1966,16 +1981,25 @@ fn done(repo: &Repo, args: &[String]) -> Res<()> {
             String::new()
         };
         bail!(
-            "#{id} is >{lane_name}: close with `{tasks} done {id} {want}` (records via:{}){review}",
+            "#{id} is >{lane_name}: close with `{tasks} done {id} {usage}` (records via:{}){review}",
             lane.close
         );
     }
-    if args.len() > 2 {
+    let answer = args[2..].join(" ");
+    let answer = answer.trim();
+    if decides && answer.is_empty() {
+        bail!(
+            "#{id} is a decision: record it with `{} done {id} {usage}`",
+            repo.cfg.cmd_tasks
+        );
+    }
+    if !decides && args.len() > 2 {
         bail!(
             "done takes one close flag: `{} done {id} {want}`",
             repo.cfg.cmd_tasks
         );
     }
+    let answer = decides.then(|| answer.to_string());
     if t.state == State::Review {
         eprintln!(
             "warning: #{id} was submitted; closing via:{} instead of review",
@@ -2008,7 +2032,8 @@ fn done(repo: &Repo, args: &[String]) -> Res<()> {
                 |l| {
                     let l = queue::set_mark(l, State::Done);
                     let l = queue::set_field(&l, Kind::Rework, None);
-                    queue::set_field(&l, Kind::Via, Some(&close))
+                    let l = queue::set_field(&l, Kind::Via, Some(&close));
+                    queue::set_field(&l, Kind::Answer, answer.as_deref())
                 },
                 Some(&done),
                 None,
@@ -2041,6 +2066,7 @@ fn reopen(repo: &Repo, id: &str) -> Res<()> {
                 |l| {
                     let l = queue::set_mark(l, State::Open);
                     let l = queue::set_field(&l, Kind::Via, None);
+                    let l = queue::set_field(&l, Kind::Answer, None);
                     let l = queue::set_field(&l, Kind::Reviewed, None);
                     queue::set_field(&l, Kind::Submitted, None)
                 },
