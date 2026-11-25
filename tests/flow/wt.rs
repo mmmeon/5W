@@ -213,3 +213,64 @@ fn wt_link_warns_about_a_linked_path_nothing_ignores() {
         "{err}"
     );
 }
+
+/// A repository whose trunk has a submodule `sub`, a worktree `core/thing` with it
+/// checked out and a linked `cache/a`.
+fn worktree_with_submodule(name: &str) -> (Repo, std::path::PathBuf, std::path::PathBuf) {
+    let r = Repo::new(name);
+    let up = r.root.join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    r.git(&up, &["init", "-q", "-b", "main"]);
+    r.commit_in(&up, "f", "1\n");
+    let add = ["-c", "protocol.file.allow=always", "submodule"];
+    let mut a = add.to_vec();
+    a.extend(["add", "-q", up.to_str().unwrap(), "sub"]);
+    r.git(&r.main, &a);
+    std::fs::write(r.main.join(".worktree-links"), "cache/*\n").unwrap();
+    std::fs::create_dir_all(r.main.join("cache")).unwrap();
+    std::fs::write(r.main.join("cache/a"), "x\n").unwrap();
+    std::fs::write(r.main.join(".gitignore"), "cache/\n").unwrap();
+    r.git(&r.main, &["add", ".gitignore", ".worktree-links"]);
+    r.git(&r.main, &["commit", "-qm", "add submodule"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    let mut u = add.to_vec();
+    u.extend(["update", "-q", "--init", "sub"]);
+    r.git(&wt, &u);
+    assert!(wt.join("sub/f").exists());
+    (r, wt, up)
+}
+
+#[test]
+fn wt_rm_removes_a_worktree_holding_clean_submodules() {
+    let (r, wt, _) = worktree_with_submodule("subclean");
+    let out = r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(out.contains("dropped 1 submodule"), "{out}");
+    assert!(!wt.exists());
+}
+
+#[test]
+fn wt_rm_refuses_a_submodule_commit_no_remote_has() {
+    let (r, wt, _) = worktree_with_submodule("subunpushed");
+    r.commit_in(&wt.join("sub"), "f", "2\n");
+    // Committed in the superproject too (else the worktree is dirty and the
+    // older check refuses): the recorded gitlink does not make the commit safe.
+    r.git(&wt, &["commit", "-qam", "bump sub"]);
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(
+        err.contains("submodule sub") && err.contains("commits no remote has"),
+        "{err}"
+    );
+    assert!(wt.join("cache/a").exists(), "links were stripped");
+    r.ok(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(!wt.exists());
+}
+
+#[test]
+fn ship_removes_a_worktree_holding_a_clean_submodule() {
+    let (r, wt, _) = worktree_with_submodule("subship");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&r.main, &["ship", "--ff", "core/thing"]);
+    assert!(r.main.join("thing.txt").exists());
+    assert!(!wt.exists());
+}

@@ -1020,6 +1020,46 @@ pub fn worktree_remove(dir: &Path, path: &Path, force: bool) -> Res<()> {
     git(dir, &args).map(|_| ())
 }
 
+/// The paths of the submodules checked out in the worktree at `dir`.
+pub fn populated_submodules(dir: &Path) -> Res<Vec<String>> {
+    let out = git(dir, &["ls-files", "--stage", "-z"])?;
+    Ok(out
+        .split('\0')
+        .filter_map(|e| {
+            let (meta, path) = e.split_once('\t')?;
+            meta.starts_with("160000 ").then(|| path.to_string())
+        })
+        .filter(|p| dir.join(p).join(".git").exists())
+        .collect())
+}
+
+/// Commits in the repository at `dir` that only it has: reachable from HEAD or a
+/// local branch, but from no remote-tracking ref. A gitlink recording one does
+/// not make it safe: the superproject's branch outlives the worktree.
+pub fn only_here(dir: &Path) -> Res<String> {
+    git(
+        dir,
+        &["rev-list", "--branches", "HEAD", "--not", "--remotes", "--"],
+    )
+}
+
+/// The git directory of the worktree at `dir`, absolute.
+pub fn worktree_git_dir(dir: &Path) -> Res<String> {
+    git(dir, &["rev-parse", "--absolute-git-dir"])
+}
+
+/// Unregister every checked-out submodule of the worktree at `dir`; `force`
+/// takes ones with changes. Git still refuses to remove the worktree until its
+/// `modules` directory is gone.
+pub fn submodule_deinit_all(dir: &Path, force: bool) -> Res<()> {
+    let mut args = vec!["submodule", "deinit"];
+    if force {
+        args.push("--force");
+    }
+    args.push("--all");
+    git(dir, &args).map(|_| ())
+}
+
 /// Delete `branch`, but only while it still points at `tip`.
 pub fn delete_branch_at(dir: &Path, branch: &str, tip: &str) -> Res<()> {
     git(

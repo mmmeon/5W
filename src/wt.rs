@@ -850,6 +850,41 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
     Ok(())
 }
 
+/// Deinit the submodules checked out in `dir` and drop the worktree's copies of
+/// them. Unless `force`, a submodule with uncommitted or untracked files, or with
+/// commits no remote-tracking ref holds, refuses the lot.
+/// Force discards both: the submodule's working files and any such commits (they
+/// stay in the object store until git prunes them, but no ref names them).
+fn drop_submodules(dir: &Path, branch: &str, force: bool) -> Res<()> {
+    let subs = git::populated_submodules(dir)?;
+    if subs.is_empty() {
+        return Ok(());
+    }
+    if !force {
+        for path in &subs {
+            let sub = dir.join(path);
+            let why = if git::dirty(&sub)? {
+                "uncommitted or untracked files"
+            } else if !git::only_here(&sub)?.is_empty() {
+                "commits no remote has"
+            } else {
+                continue;
+            };
+            bail!(
+                "submodule {path} in {} has {why}; push or clean them, or `5w wt rm {branch} --force` to discard them",
+                dir.display()
+            );
+        }
+    }
+    git::submodule_deinit_all(dir, force)?;
+    let modules = Path::new(&git::worktree_git_dir(dir)?).join("modules");
+    if modules.exists() {
+        std::fs::remove_dir_all(&modules).map_err(|e| format!("{}: {e}", modules.display()))?;
+    }
+    println!("wt: dropped {} submodule(s)", subs.len());
+    Ok(())
+}
+
 pub fn remove(repo: &Repo, branch: &str, force: bool) -> Res<()> {
     if repo.is_perennial(branch) {
         bail!("{branch} is perennial — its worktree is not ours to remove");
@@ -867,6 +902,9 @@ pub fn remove(repo: &Repo, branch: &str, force: bool) -> Res<()> {
             dir.display()
         );
     }
+    // Git refuses a worktree holding submodules, so they go first — after a check
+    // that nothing is lost with them, and before the links are stripped.
+    drop_submodules(&dir, branch, force)?;
     let n = unlink(repo, &dir)?;
     if n > 0 {
         println!("wt: unlinked {n} artifact(s)");
