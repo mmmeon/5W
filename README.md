@@ -460,7 +460,9 @@ beside any commit with the right tree. The squash leaves the reviewed commit off
 server's pre-receive (or a clone fetching only the trunk) can check the fold only with that log,
 which carries the reviewed commit too. `ship` prints the push — `git push <remote>
 refs/5w/log/<id> && git push <remote> <trunk>`, the log first, since a hook sees only refs
-already there — and a push without it is refused naming the ref. Where `ship` cannot fold a close
+already there — and a push without it is refused naming the ref. `<remote>` is the trunk's
+`branch.<trunk>.remote`, else `remote.pushDefault`, else the only remote with a url (a remote
+without one is never named); with none of those the hint is left out, here and on `submit`. Where `ship` cannot fold a close
 lint could check (a branch that landed under another task's change), it closes after the landing
 as before.
 

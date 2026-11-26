@@ -638,7 +638,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         // A server's hook checks the close against the task's review, which
         // carries the reviewed commit the squash left off the trunk: it has to
         // be there before the trunk is.
-        if let Some(remote) = git::remotes(p).and_then(|r| r.lines().next().map(String::from)) {
+        if let Some(remote) = git::push_remote(p, trunk) {
             println!(
                 "  push the review first, then {trunk}: git push {remote} {} && git push {remote} {trunk}",
                 crate::review::log_ref_name(id)
