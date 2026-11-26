@@ -856,11 +856,7 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
     Ok(())
 }
 
-/// Deinit the submodules checked out in `dir` and drop the worktree's copies of
-/// them. Unless `force`, a submodule with uncommitted or untracked files, or with
-/// commits no remote-tracking ref holds, refuses the lot.
-/// Force discards both: the submodule's working files and any such commits (they
-/// stay in the object store until git prunes them, but no ref names them).
+/// The first submodule with uncommitted or untracked files or commits no remote has, with the reason.
 fn submodule_blocker(dir: &Path, subs: &[String]) -> Res<Option<(String, &'static str)>> {
     for path in subs {
         let sub = dir.join(path);
@@ -874,6 +870,11 @@ fn submodule_blocker(dir: &Path, subs: &[String]) -> Res<Option<(String, &'stati
     Ok(None)
 }
 
+/// Deinit the submodules checked out in `dir` and drop the worktree's copies of
+/// them. Unless `force`, a submodule with uncommitted or untracked files, or with
+/// commits no remote-tracking ref holds, refuses the lot.
+/// Force discards both: the submodule's working files and any such commits (they
+/// stay in the object store until git prunes them, but no ref names them).
 fn drop_submodules(dir: &Path, branch: &str, force: bool) -> Res<()> {
     let subs = git::populated_submodules(dir)?;
     if subs.is_empty() {
