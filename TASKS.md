@@ -21,7 +21,7 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   so a nested submodule's local-only commits are deleted without --force
   drop_submodules checks dirt and commits no remote has only for gitlinks in the worktree's own index, then remove_dir_all on <worktree git dir>/modules takes nested submodules' git dirs too. A commit only a nested submodule has is lost on a plain wt rm or ship. Check recursively (git submodule foreach --recursive, or walk each submodule's own populated gitlinks) before deinit.
 - [ ] #158 ship's push hint names the first of git remote, not the trunk's upstream: a URL-less remote from global config wins @queue !1
-  ship.rs:641 takes git::remotes(p).lines().next(). Here ~/.gitconfig sets remote.home.push (no url), so git remote lists home before origin and ship printed 'git push home ...', which fails. Pick branch.<trunk>.remote, then remote.pushDefault, then the only remote with a url; print no hint when none resolves.
+  ship.rs:641 takes git::remotes(p).lines().next(); submit's and reject's push hints print the same wrong remote. Here ~/.gitconfig sets remote.home.push (no url), so git remote lists home before origin and the hints say 'git push home ...', which fails. Pick branch.<trunk>.remote, then remote.pushDefault, then the only remote with a url, in one helper all three use; print no hint when none resolves.
 
 ## Done
 
