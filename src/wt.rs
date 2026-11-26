@@ -591,6 +591,7 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
             bail!("{b} changed since it was checked ({why}); stopped, nothing more removed");
         }
         if let Some(dir) = w {
+            drop_submodules(dir, b, false)?;
             unlink(repo, dir)?;
             git::worktree_remove(p, dir, false)?;
         }
@@ -608,6 +609,11 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
 fn worktree_blocker(repo: &Repo, dir: &Path) -> Option<String> {
     if git::dirty(dir).unwrap_or(true) {
         return Some(format!("uncommitted or untracked files in {}", tilde(dir)));
+    }
+    match git::populated_submodules(dir).and_then(|s| submodule_blocker(dir, &s)) {
+        Err(e) => return Some(e),
+        Ok(Some((path, why))) => return Some(format!("submodule {path} has {why}")),
+        Ok(None) => {}
     }
     match crate::ship::ignored_files(repo, dir) {
         Err(e) => Some(e),
@@ -850,6 +856,20 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
     Ok(())
 }
 
+/// The first submodule with uncommitted or untracked files or commits no remote has, with the reason.
+fn submodule_blocker(dir: &Path, subs: &[String]) -> Res<Option<(String, &'static str)>> {
+    for path in subs {
+        let sub = dir.join(path);
+        if git::dirty(&sub)? {
+            return Ok(Some((path.clone(), "uncommitted or untracked files")));
+        }
+        if !git::only_here(&sub)?.is_empty() {
+            return Ok(Some((path.clone(), "commits no remote has")));
+        }
+    }
+    Ok(None)
+}
+
 /// Deinit the submodules checked out in `dir` and drop the worktree's copies of
 /// them. Unless `force`, a submodule with uncommitted or untracked files, or with
 /// commits no remote-tracking ref holds, refuses the lot.
@@ -860,21 +880,11 @@ fn drop_submodules(dir: &Path, branch: &str, force: bool) -> Res<()> {
     if subs.is_empty() {
         return Ok(());
     }
-    if !force {
-        for path in &subs {
-            let sub = dir.join(path);
-            let why = if git::dirty(&sub)? {
-                "uncommitted or untracked files"
-            } else if !git::only_here(&sub)?.is_empty() {
-                "commits no remote has"
-            } else {
-                continue;
-            };
-            bail!(
-                "submodule {path} in {} has {why}; push or clean them, or `5w wt rm {branch} --force` to discard them",
-                dir.display()
-            );
-        }
+    if !force && let Some((path, why)) = submodule_blocker(dir, &subs)? {
+        bail!(
+            "submodule {path} in {} has {why}; push or clean them, or `5w wt rm {branch} --force` to discard them",
+            dir.display()
+        );
     }
     git::submodule_deinit_all(dir, force)?;
     let modules = Path::new(&git::worktree_git_dir(dir)?).join("modules");
