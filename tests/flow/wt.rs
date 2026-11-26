@@ -267,6 +267,52 @@ fn wt_rm_refuses_a_submodule_commit_no_remote_has() {
 }
 
 #[test]
+fn wt_rm_refuses_a_nested_submodule_commit_no_remote_has() {
+    let (r, wt, up) = worktree_with_submodule("subnested");
+    fn with<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        let mut a = vec!["-c", "protocol.file.allow=always"];
+        a.extend(extra);
+        a
+    }
+    // The outer submodule's upstream gains a submodule of its own.
+    let inner_up = r.root.join("inner_up");
+    std::fs::create_dir_all(&inner_up).unwrap();
+    r.git(&inner_up, &["init", "-q", "-b", "main"]);
+    r.commit_in(&inner_up, "g", "1\n");
+    r.git(
+        &up,
+        &with(&[
+            "submodule",
+            "add",
+            "-q",
+            inner_up.to_str().unwrap(),
+            "inner",
+        ]),
+    );
+    r.git(&up, &["commit", "-qm", "add inner"]);
+    let sub = wt.join("sub");
+    r.git(&sub, &["pull", "-q", "origin", "main"]);
+    r.git(
+        &sub,
+        &with(&["submodule", "update", "-q", "--init", "inner"]),
+    );
+    assert!(sub.join("inner/g").exists());
+    // Only the nested commit is unpublished: sub's own commit is pushed.
+    r.commit_in(&sub.join("inner"), "g", "2\n");
+    r.git(&sub, &["commit", "-qam", "bump inner"]);
+    r.git(&sub, &["push", "-q", "origin", "HEAD:refs/heads/keep"]);
+    r.git(&wt, &["commit", "-qam", "bump sub"]);
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(
+        err.contains("submodule sub/inner") && err.contains("commits no remote has"),
+        "{err}"
+    );
+    assert!(wt.join("cache/a").exists(), "links were stripped");
+    r.ok(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(!wt.exists());
+}
+
+#[test]
 fn ship_removes_a_worktree_holding_a_clean_submodule() {
     let (r, wt, _) = worktree_with_submodule("subship");
     r.commit_in(&wt, "thing.txt", "done\n");
