@@ -35,10 +35,16 @@ use std::collections::HashMap;
 /// back. The verdict that ends it is the accept, and that is a queue commit on
 /// the trunk — the row's death belongs in the file, so the ref never records it
 /// and the two can never disagree about whether a task is closed.
+///
+/// A `Land` is not a verdict either: it is the commit a squashed landing closed
+/// the row as reviewed at, when ship rebased the submitted one first (#162).
+/// The squash leaves that commit off the trunk, so the log is what carries it
+/// to a server or CI that checks the close (`lint::is_landing`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Submit,
     Reject,
+    Land,
 }
 
 impl Kind {
@@ -46,6 +52,7 @@ impl Kind {
         match self {
             Kind::Submit => "submit",
             Kind::Reject => "reject",
+            Kind::Land => "land",
         }
     }
 
@@ -53,14 +60,17 @@ impl Kind {
         match s {
             "submit" => Some(Kind::Submit),
             "reject" => Some(Kind::Reject),
+            "land" => Some(Kind::Land),
             _ => None,
         }
     }
 
-    /// The state a row is in once this event is the last one.
+    /// The state a row is in once this event is the last one: a `Land` is
+    /// written as its row closes, so only a close that never committed leaves
+    /// it last, and the submit it rebased still stands.
     pub fn state(self) -> State {
         match self {
-            Kind::Submit => State::Review,
+            Kind::Submit | Kind::Land => State::Review,
             Kind::Reject => State::Open,
         }
     }
@@ -98,6 +108,10 @@ fn message(repo: &Repo, e: &Event) -> String {
     let mut m = match e.kind {
         Kind::Submit => format!("{}: submit #{} for review", repo.cfg.commit_prefix, e.id),
         Kind::Reject => format!("{}: reject #{}", repo.cfg.commit_prefix, e.id),
+        Kind::Land => format!(
+            "{}: land #{} rebased, squashed",
+            repo.cfg.commit_prefix, e.id
+        ),
     };
     m += &format!("\n\nReview: {}\nTask: {}", e.kind.name(), e.id);
     if let Some(b) = &e.branch {
@@ -298,6 +312,7 @@ pub fn apply(events: &HashMap<u64, Event>, tasks: &mut [Task]) {
                 t.submitted = None;
                 t.rework = e.rework.clone();
             }
+            Kind::Land => {}
         }
         if let Some(b) = &e.branch {
             t.branch = Some(b.clone());
@@ -321,9 +336,10 @@ pub fn record(repo: &Repo, e: &Event, prev: Option<&Event>) -> Res<String> {
         None => parents.extend(git::rev(p, &log_ref_name(e.id))),
     }
     // A submit takes the commit it submits as a parent, so the ref carries the
-    // work: one push of the ref and the reviewer has both.
+    // work: one push of the ref and the reviewer has both. A land, the commit
+    // it closed at, for the same reason.
     let tree = match (&e.at, e.kind) {
-        (Some(at), Kind::Submit) => {
+        (Some(at), Kind::Submit | Kind::Land) => {
             if !parents.iter().any(|x| x == at) {
                 parents.push(at.clone());
             }
@@ -349,6 +365,35 @@ pub fn record(repo: &Repo, e: &Event, prev: Option<&Event>) -> Res<String> {
         )
     })?;
     Ok(sha)
+}
+
+/// Put `at` — the rebased commit a squashed landing closed `id` as reviewed at —
+/// on `id`'s review, unless the review already carries it: the squash leaves it
+/// off the trunk, and a check of the close needs it (#162). Written before the
+/// review ends, so the log the close names holds it.
+pub fn carry(repo: &Repo, id: u64, at: &str) -> Res<()> {
+    let p = &repo.primary;
+    if [ref_name(id), log_ref_name(id)]
+        .iter()
+        .any(|r| git::rev(p, r).is_some() && git::is_ancestor(p, at, r))
+    {
+        return Ok(());
+    }
+    let prev = last(repo, id);
+    record(
+        repo,
+        &Event {
+            kind: Kind::Land,
+            id,
+            branch: prev.as_ref().and_then(|e| e.branch.clone()),
+            at: Some(at.to_string()),
+            rework: None,
+            time: 0,
+            commit: String::new(),
+        },
+        prev.as_ref(),
+    )
+    .map(|_| ())
 }
 
 /// End the review of `id`: its chain becomes the task's log and the live ref is

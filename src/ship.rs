@@ -629,7 +629,15 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     if let (true, Some(id)) = (folded, closing) {
         // The close is in the landing: nothing to commit after it. The review
         // ref ends here rather than inside the accept, because until the
-        // fast-forward above it was still in flight.
+        // fast-forward above it was still in flight. After a rebase the close
+        // records the rebased tip, which the squash leaves off the trunk: the
+        // review carries it first, or nothing can check the close (#162).
+        if let Err(e) = crate::review::carry(repo, id, &tip) {
+            eprintln!(
+                "warning: #{id}'s review does not carry {} ({e}); a check of the close fails until it does",
+                short(&tip)
+            );
+        }
         crate::tasks::end_review_after_landing(repo, id);
         println!(
             "  #{id} accepted at {} — closed in the landing",

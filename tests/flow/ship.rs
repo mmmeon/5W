@@ -1155,6 +1155,63 @@ fn a_fold_reaches_a_hooked_server_once_its_review_is_pushed() {
     assert!(ok, "{err}");
 }
 
+/// A queue commit after the submit makes ship rebase before it squashes, so
+/// the close records the rebased tip as reviewed — a commit the squash leaves
+/// off the trunk. The task's log has to carry it, or `ci` on the push, in a
+/// clone that fetched heads and refs/5w/*, cannot check the close (#162).
+#[test]
+fn a_fold_after_a_rebase_passes_ci_on_a_clone_of_its_push() {
+    let r = Repo::new("foldrebase");
+    let forge = r.root.join("forge.git");
+    let fp = forge.to_str().unwrap();
+    r.git(
+        &r.root,
+        &["clone", "-q", "--bare", r.main.to_str().unwrap(), fp],
+    );
+    r.git(&r.main, &["remote", "add", "origin", fp]);
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "feat/x"]);
+    let wt = r.wt("feat/x");
+    r.commit_in(&wt, "f", "a\n");
+    r.commit_in(&wt, "f", "a\nb\n");
+    r.ok(&wt, &["submit", "1", "feat/x"]);
+    r.ok(&r.main, &["add", "two"]);
+    let before = r.git(&r.main, &["rev-parse", "main"]);
+    r.git(&r.main, &["push", "-q", "origin", "main"]);
+
+    let out = r.ok(&r.main, &["ship", "--squash", "feat/x"]);
+    assert!(
+        out.contains("rebased since; same change") && out.contains("closed in the landing"),
+        "{out}"
+    );
+    r.git(&r.main, &["push", "-q", "origin", "refs/5w/log/1", "main"]);
+
+    let ci = r.root.join("ci");
+    r.git(&r.root, &["clone", "-q", fp, ci.to_str().unwrap()]);
+    r.git(
+        &ci,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/5w/*:refs/5w/*",
+        ],
+    );
+    r.git(&ci, &["fetch", "-q", "origin"]);
+    r.ok(
+        &ci,
+        &[
+            "ci",
+            "--ref",
+            "refs/heads/main",
+            "--base",
+            &before,
+            "--head",
+            "origin/main",
+        ],
+    );
+}
+
 /// A close folded into code has to be of the change its own row submitted: a
 /// peer's row closed `via:review` beside code it never submitted is refused,
 /// whether `reviewed:` names a stand-in commit with the landing's tree or
