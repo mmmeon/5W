@@ -81,7 +81,8 @@
 #
 # - Create a pipeline schedule on the default branch (every few minutes).
 # - FIVEW_QUEUE_TOKEN: a project access token with `api` and `write_repository`,
-#   allowed to push the trunk, as a protected variable scoped to the `5w-queue`
+#   allowed to push the trunk (and with it the review refs, refs/5w/review/* and
+#   refs/5w/log/*), as a protected variable scoped to the `5w-queue`
 #   environment, and make that a protected environment only maintainers deploy
 #   to. No other job references the environment, so no other job can read it.
 # - Turn on "Remove all approvals when commits are added": GitLab records who
@@ -167,6 +168,8 @@
         export GIT_CONFIG_VALUE_0
         git push -q "$CI_SERVER_URL/$CI_PROJECT_PATH.git" "$@"
       )
+      # The review refs, sha and name: what the events wrote is the difference.
+      reviews() { git for-each-ref --format='%(objectname) %(refname)' refs/5w/review/ refs/5w/log/; }
       # ISO 8601 times as epoch seconds, fractions and offsets allowed.
       epoch='sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601'
       status=0
@@ -214,13 +217,33 @@
         [ "$(git rev-parse refs/5w/change-request)" = "$head" ] || { echo "!$mr moved; the next run decides"; continue; }
         ok=
         for _ in 1 2 3; do
-          git fetch -q origin "+refs/heads/$trunk:refs/heads/$trunk"
+          # The trunk and the review refs as origin has them now, dropping whatever a
+          # try before this one wrote: submit chains onto the review ref, and accept
+          # reads it (the last submit or reject) and moves it to refs/5w/log/<id>.
+          # Not all of refs/5w/: refs/5w/change-request is this job's own.
+          git fetch -q --prune origin "+refs/heads/$trunk:refs/heads/$trunk" \
+            '+refs/5w/review/*:refs/5w/review/*' '+refs/5w/log/*:refs/5w/log/*'
+          base=$(git rev-parse "refs/heads/$trunk"); before=$(reviews)
           5w ci --event submit --branch "$branch" --head "$head" || break
           if [ -n "$approver" ]; then
             5w ci --event accept --branch "$branch" --head "$head" --at "$head" || break
           fi
-          if [ "$(git rev-parse "refs/heads/$trunk")" = "$(git rev-parse "origin/$trunk")" ] \
-            || push "refs/heads/$trunk:refs/heads/$trunk"; then ok=1; break; fi
+          # 5w never pushes. A review ref an event created or moved goes first: a
+          # server's pre-receive sees only refs already there, and checks a close
+          # against it. A close's move to refs/5w/log/<id> goes with the trunk, in one
+          # atomic push, so a refused trunk leaves the review live rather than ended.
+          first=; with=
+          for spec in $( { printf '%s\n' "$before" | sed 's/^/- /'; reviews | sed 's/^/+ /'; } | awk '
+              $1 == "-" && NF == 3 { old[$3] = $2 }
+              $1 == "+" { if (old[$3] != $2) print $3 ":" $3; seen[$3] = 1 }
+              END { for (r in old) if (!(r in seen)) print ":" r }'); do
+            case $spec in refs/5w/review/*) first="$first $spec" ;; *) with="$with $spec" ;; esac
+          done
+          [ "$(git rev-parse "refs/heads/$trunk")" = "$base" ] || with="$with refs/heads/$trunk:refs/heads/$trunk"
+          # shellcheck disable=SC2086 # refspecs: ref names hold no spaces
+          if { [ -z "$first" ] || push --atomic $first; } && { [ -z "$with" ] || push --atomic $with; }; then
+            ok=1; break
+          fi
         done
         [ -n "$ok" ] || status=1
       done
