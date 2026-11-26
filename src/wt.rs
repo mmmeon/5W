@@ -866,6 +866,11 @@ fn submodule_blocker(dir: &Path, subs: &[String]) -> Res<Option<(String, &'stati
         if !git::only_here(&sub)?.is_empty() {
             return Ok(Some((path.clone(), "commits no remote has")));
         }
+        // Removing the worktree takes the nested submodules' git dirs with it.
+        let nested = git::populated_submodules(&sub)?;
+        if let Some((inner, why)) = submodule_blocker(&sub, &nested)? {
+            return Ok(Some((format!("{path}/{inner}"), why)));
+        }
     }
     Ok(None)
 }

@@ -1035,7 +1035,7 @@ gitignored: refusing would block a worktree for a missing ignore rule, while the
 set `worktrees.install` to run a real install per worktree.
 
 `wt rm` (and the removal at the end of `ship`, and `wt prune`) takes a worktree holding checked-out submodules, which
-git itself refuses to remove: it checks first that each submodule has no uncommitted or untracked
+git itself refuses to remove: it checks first, recursively into nested submodules (named `sub/inner`), that each submodule has no uncommitted or untracked
 files and no commit that no remote-tracking ref holds (the gitlink the branch records does not count,
 since the branch outlives the worktree), then deinits them, drops the worktree's copy of their git
 directories and removes it. Otherwise it refuses in one line naming the submodule, with the links
