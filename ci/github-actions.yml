@@ -30,6 +30,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: fetch review refs
+        # checkout fetches branches and tags, not refs/5w/*; 5w ci checks a closing
+        # task against its review there.
+        run: git fetch -q origin '+refs/5w/*:refs/5w/*'
       - name: install 5w (the version .5w.toml requires)
         run: |
           set -eu
