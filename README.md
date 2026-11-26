@@ -715,9 +715,13 @@ A job maps its forge's events onto two generic transitions:
 
 The task is the one unclosed row naming the branch; `--task <id>` names one when no row does, and is
 refused when that row names another branch. Each event is the ordinary `submit` or `accept`, with
-every check. A submit writes `refs/5w/review/<id>`; an accept commits to `refs/heads/<trunk>`. So
-the job fetches the trunk as a local branch first (`git fetch origin +main:main`), fetches the
-review refs with it, and **pushes back itself** what the event wrote: 5w never pushes.
+every check. A submit writes `refs/5w/review/<id>`; an accept commits to `refs/heads/<trunk>` and
+moves the review to `refs/5w/log/<id>`. So the job fetches the trunk as a local branch first (`git
+fetch origin +main:main`), fetches the review refs with it, and **pushes back itself** what the
+event wrote: 5w never pushes. The templates push a review ref the events created or moved before
+the trunk, since a server's pre-receive sees only refs already there, and an ended review (the log,
+and the live ref's deletion) in one `--atomic` push with the trunk, so a refused trunk leaves the
+review live rather than ended.
 
 ```bash
 5w init                            # sets +refs/5w/*:refs/5w/* on every remote that lacks it

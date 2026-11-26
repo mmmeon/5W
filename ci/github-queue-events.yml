@@ -18,12 +18,13 @@
 #   requested" blocks it. So does a commit whose author or committer is no GitHub
 #   account (no login to compare), or a change request of 250 commits or more (the
 #   API lists no more): accept those by hand.
-# - The trunk is pushed with FIVEW_PUSH_TOKEN — a GitHub App token or fine-grained
-#   token allowed to push the trunk — stored as a secret of the `5w-queue`
-#   environment, whose deployment branches are the default branch only. Never
-#   grant GITHUB_TOKEN push to the trunk: every writer's workflow would hold it.
-#   Git reads with the read-only GITHUB_TOKEN; each token is handed to the one git
-#   command that needs it, never stored in the clone.
+# - The trunk and the review refs (refs/5w/review/*, refs/5w/log/*) are pushed
+#   with FIVEW_PUSH_TOKEN — a GitHub App token or fine-grained token allowed to
+#   push the trunk — stored as a secret of the `5w-queue` environment, whose
+#   deployment branches are the default branch only. Never grant GITHUB_TOKEN
+#   push to the trunk: every writer's workflow would hold it. Git reads with the
+#   read-only GITHUB_TOKEN; each token is handed to the one git command that
+#   needs it, never stored in the clone.
 # - Change requests from forks are left alone: submit and accept those by hand.
 #
 # Queue commits from here are unsigned unless you give the job a signing key.
@@ -149,19 +150,41 @@ jobs:
           git config user.name "5w queue events"
           git config user.email "5w-queue@users.noreply.github.com"
           git checkout -q --detach
+          # The review refs, sha and name: what the events wrote is the difference.
+          reviews() { git for-each-ref --format='%(objectname) %(refname)' refs/5w/review/ refs/5w/log/; }
           for try in 1 2 3; do
-            git_as "$GH_TOKEN" fetch -q origin "+refs/heads/$TRUNK:refs/heads/$TRUNK"
+            # The trunk and the review refs as origin has them now, dropping whatever a
+            # try before this one wrote: submit chains onto the review ref, and accept
+            # reads it (the last submit or reject) and moves it to refs/5w/log/<id>.
+            # Not all of refs/5w/: refs/5w/change-request is this job's own.
+            git_as "$GH_TOKEN" fetch -q --prune origin "+refs/heads/$TRUNK:refs/heads/$TRUNK" \
+              '+refs/5w/review/*:refs/5w/review/*' '+refs/5w/log/*:refs/5w/log/*'
+            base=$(git rev-parse "refs/heads/$TRUNK"); before=$(reviews)
             5w ci --event submit --branch "$branch" --head "$head"
             if [ -n "$approver" ]; then
               echo "approved by $approver at $head"
               5w ci --event accept --branch "$branch" --head "$head" --at "$head"
             fi
-            [ "$(git rev-parse "refs/heads/$TRUNK")" = "$(git rev-parse "origin/$TRUNK")" ] && exit 0
-            if git_as "$FIVEW_PUSH_TOKEN" push -q origin "refs/heads/$TRUNK:refs/heads/$TRUNK"; then
+            # 5w never pushes. A review ref an event created or moved goes first: a
+            # server's pre-receive sees only refs already there, and checks a close
+            # against it. A close's move to refs/5w/log/<id> goes with the trunk, in one
+            # atomic push, so a refused trunk leaves the review live rather than ended.
+            first=; with=
+            for spec in $( { printf '%s\n' "$before" | sed 's/^/- /'; reviews | sed 's/^/+ /'; } | awk '
+                $1 == "-" && NF == 3 { old[$3] = $2 }
+                $1 == "+" { if (old[$3] != $2) print $3 ":" $3; seen[$3] = 1 }
+                END { for (r in old) if (!(r in seen)) print ":" r }'); do
+              case $spec in refs/5w/review/*) first="$first $spec" ;; *) with="$with $spec" ;; esac
+            done
+            [ "$(git rev-parse "refs/heads/$TRUNK")" = "$base" ] || with="$with refs/heads/$TRUNK:refs/heads/$TRUNK"
+            [ -n "$first$with" ] || exit 0
+            # shellcheck disable=SC2086 # refspecs: ref names hold no spaces
+            if { [ -z "$first" ] || git_as "$FIVEW_PUSH_TOKEN" push -q --atomic origin $first; } \
+              && { [ -z "$with" ] || git_as "$FIVEW_PUSH_TOKEN" push -q --atomic origin $with; }; then
               # The check is red until accepted: run it again against the new queue.
               [ -z "$approver" ] || gh api -X POST "repos/$REPO/actions/runs/$CHECK_RUN/rerun" >/dev/null || true
               exit 0
             fi
-            echo "the trunk moved (try $try); fetching and re-running"
+            echo "the trunk or a review ref moved (try $try); fetching and re-running"
           done
           exit 1
