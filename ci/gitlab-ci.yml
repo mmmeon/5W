@@ -56,6 +56,9 @@
       echo "install-5w: $("$dest/5w" --version) → $dest/5w" >&2
   script:
     - |
+      # The clone fetches branches and tags, not refs/5w/*; 5w ci checks a closing
+      # task against its review there.
+      git fetch -q origin '+refs/5w/*:refs/5w/*'
       if [ -n "$CI_MERGE_REQUEST_IID" ]; then
         # The queue and policy are read at the default branch, never at the target
         # branch: its author picks that, and can retarget after this ran.
