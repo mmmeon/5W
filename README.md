@@ -458,7 +458,8 @@ And `reviewed:` has to be what the row's own review submitted (or that change re
 `refs/5w/review/<id>` or the `refs/5w/log/<id>` ship ends it into: otherwise a row could close
 beside any commit with the right tree. The squash leaves the reviewed commit off the trunk, so a
 server's pre-receive (or a clone fetching only the trunk) can check the fold only with that log,
-which carries the reviewed commit too. `ship` prints the push — `git push <remote>
+which carries the reviewed commit too — after a rebase, the rebased commit the close records, on a
+`land` event ship writes before the review ends (#162). `ship` prints the push — `git push <remote>
 refs/5w/log/<id> && git push <remote> <trunk>`, the log first, since a hook sees only refs
 already there — and a push without it is refused naming the ref. `<remote>` is the trunk's
 `branch.<trunk>.remote`, else `remote.pushDefault`, else the only remote with a url (a remote

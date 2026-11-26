@@ -59,13 +59,17 @@ A task's review lives on `refs/5w/review/<id>`, one commit per event, each one t
 event before it. The trunk keeps a row's birth and its death; what happens in between is here, so a
 submit, a rejection and a re-submit move no branch and cost no queue commit.
 
-- The commit's message is a subject a person reads, then a line per field: `Review: submit|reject`,
+- The commit's message is a subject a person reads, then a line per field: `Review: submit|reject|land`,
   `Task: <id>`, `Branch: <name>`, `At: <sha>` (a submit's tip), and last `Rework: <why>`, read to
   the end of the message. A commit under the namespace that carries no `Review:` line says nothing
   and is ignored.
 - A submit takes the commit it submits as a parent — the second where it chains onto an earlier
   event, the only one where it opens the chain — and that commit's tree as its own, so one push of
   the ref carries the work under review with it.
+- `Review: land` (`At:` the commit) is written by a squashed landing that rebased the submitted
+  commit first: the close records the rebased commit as `reviewed:`, the squash leaves it off the
+  trunk, so the event takes it as a parent, as a submit does, and the log carries it to whoever
+  checks the close. It is no verdict and changes no state.
 - **A review ends.** Whatever settles the row — an accept, a close without review, or a reopen
   taking a closed row back — moves the chain to `refs/5w/log/<id>` and deletes `refs/5w/review/<id>`,
   in that order, because from there the row is the record. A new review opens on the log's tip, so a
