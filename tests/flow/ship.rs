@@ -1087,6 +1087,39 @@ fn lint_staged_passes_a_real_fold_and_refuses_one_that_moves_another_field() {
     assert!(out.contains("a queue edit is its own commit"), "{out}");
 }
 
+/// A remote with no url (a bare `remote.<name>.push` from a global config) sorts
+/// ahead of the real one in `git remote`, and is no push target: the hints on
+/// submit and ship name the remote that has a url (#158).
+#[test]
+fn push_hints_skip_a_remote_without_a_url() {
+    let r = Repo::new("pushhint");
+    let _server = server_of(&r);
+    r.git(&r.main, &["config", "remote.aaa.push", "refs/heads/*"]);
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "feat/x"]);
+    let wt = r.wt("feat/x");
+    r.commit_in(&wt, "f", "a\n");
+    let sub = r.ok(&wt, &["submit", "1", "feat/x"]);
+    assert!(sub.contains("git push origin refs/5w/review/1"), "{sub}");
+    assert!(!sub.contains("git push aaa"), "{sub}");
+    let out = r.ok(&r.main, &["ship", "--squash", "feat/x"]);
+    assert!(out.contains("git push origin refs/5w/log/1"), "{out}");
+    assert!(!out.contains("git push aaa"), "{out}");
+}
+
+/// With only a url-less remote there is nowhere to push: no hint (#158).
+#[test]
+fn push_hint_is_absent_when_no_remote_has_a_url() {
+    let r = Repo::new("pushnone");
+    r.git(&r.main, &["config", "remote.aaa.push", "refs/heads/*"]);
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "feat/x"]);
+    let wt = r.wt("feat/x");
+    r.commit_in(&wt, "f", "a\n");
+    let sub = r.ok(&wt, &["submit", "1", "feat/x"]);
+    assert!(!sub.contains("git push"), "{sub}");
+}
+
 /// A squash leaves the reviewed commit off the trunk, so a server's hook can
 /// only check a fold against the task's review: `ship` names the push that
 /// takes it there, a push without it is refused naming it, and with it the

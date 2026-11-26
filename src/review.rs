@@ -401,11 +401,7 @@ fn reason(e: &Event) -> String {
 /// What to say once an event is on its ref: the ref is the record, and a record
 /// only this clone holds is no record at all.
 pub fn push_hint(repo: &Repo, id: u64) -> Option<String> {
-    let remote = git::remotes(&repo.primary)
-        .unwrap_or_default()
-        .lines()
-        .next()
-        .map(str::to_string)?;
+    let remote = git::push_remote(&repo.primary, &repo.trunk)?;
     Some(format!(
         "  push the review so it is not this clone's alone: git push {remote} {}",
         ref_name(id)

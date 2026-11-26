@@ -1367,6 +1367,26 @@ pub fn remotes(dir: &Path) -> Option<String> {
     opt(dir, &["remote"])
 }
 
+/// The remote a push hint names: the trunk's own (`branch.<trunk>.remote`), then
+/// `remote.pushDefault`, then the only remote that has a url. A remote without
+/// a url (a bare `remote.<name>.push` from a global config) is never a target.
+pub fn push_remote(dir: &Path, trunk: &str) -> Option<String> {
+    let all = remotes(dir)?;
+    let known = |r: &str| all.lines().any(|l| l == r);
+    let cfg = |k: &str| opt(dir, &["config", "--get", k]).filter(|v| !v.is_empty());
+    if let Some(r) = cfg(&format!("branch.{trunk}.remote")).filter(|r| known(r)) {
+        return Some(r);
+    }
+    if let Some(r) = cfg("remote.pushDefault").filter(|r| known(r)) {
+        return Some(r);
+    }
+    let mut with_url = all
+        .lines()
+        .filter(|r| cfg(&format!("remote.{r}.url")).is_some());
+    let first = with_url.next()?;
+    with_url.next().is_none().then(|| first.to_string())
+}
+
 /// The commits of `span`, oldest first, with what the trunk already holds cut
 /// away when `not` names it.
 pub fn rev_list_reverse_not(dir: &Path, span: &str, not: Option<&str>) -> Res<String> {
