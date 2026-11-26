@@ -1034,12 +1034,13 @@ gitignored: refusing would block a worktree for a missing ignore rule, while the
 `submit` already stops the commit, and the warning arrives when the mistake becomes likely. `node_modules` is never linked;
 set `worktrees.install` to run a real install per worktree.
 
-`wt rm` (and the removal at the end of `ship`) takes a worktree holding checked-out submodules, which
+`wt rm` (and the removal at the end of `ship`, and `wt prune`) takes a worktree holding checked-out submodules, which
 git itself refuses to remove: it checks first that each submodule has no uncommitted or untracked
 files and no commit that no remote-tracking ref holds (the gitlink the branch records does not count,
 since the branch outlives the worktree), then deinits them, drops the worktree's copy of their git
 directories and removes it. Otherwise it refuses in one line naming the submodule, with the links
-still in place. `--force` discards both the files and those commits (they stay in the object store
+still in place; `wt prune` instead lists such a worktree as kept, naming the submodule, and removes
+the rest. `--force` discards both the files and those commits (they stay in the object store
 until git prunes them, but nothing names them). A worktree that only needs a submodule's files can
 skip the checkout: have `worktrees.install` export them, e.g.
 `git --git-dir=<common>/modules/<name> archive <sha> | tar -x -C <path>`.

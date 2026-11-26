@@ -1104,3 +1104,41 @@ fn doctor_notes_a_shared_id_only_where_a_task_cites_it() {
         "{out}"
     );
 }
+
+#[test]
+fn wt_prune_removes_a_worktree_holding_clean_submodules_and_keeps_one_that_would_lose_work() {
+    let r = Repo::new("wt-prune-sub");
+    let up = r.root.join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    r.git(&up, &["init", "-q", "-b", "main"]);
+    r.commit_in(&up, "f", "1\n");
+    let add = ["-c", "protocol.file.allow=always", "submodule"];
+    let mut a = add.to_vec();
+    a.extend(["add", "-q", up.to_str().unwrap(), "sub"]);
+    r.git(&r.main, &a);
+    r.git(&r.main, &["commit", "-qm", "add submodule"]);
+    for b in ["t/clean", "t/unpushed"] {
+        r.ok(&r.main, &["wt", "new", b]);
+        let mut u = add.to_vec();
+        u.extend(["update", "-q", "--init", "sub"]);
+        r.git(&r.wt(b), &u);
+    }
+    // A commit on a branch of the submodule that no remote has, with its HEAD back
+    // where the gitlink records: the superproject stays clean, the submodule loses work.
+    let sub = r.wt("t/unpushed").join("sub");
+    r.git(&sub, &["checkout", "-q", "-b", "local"]);
+    r.commit_in(&sub, "f", "2\n");
+    r.git(&sub, &["checkout", "-q", "--detach", "HEAD~1"]);
+
+    let clean = r.wt("t/clean");
+    let dry = r.ok(&r.main, &["wt", "prune"]);
+    assert!(dry.contains("remove t/clean"), "{dry}");
+    assert!(
+        dry.contains("kept t/unpushed") && dry.contains("submodule sub"),
+        "{dry}"
+    );
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(out.contains("removed t/clean"), "{out}");
+    assert!(!clean.exists());
+    assert!(r.wt("t/unpushed").join("sub/f").exists());
+}
