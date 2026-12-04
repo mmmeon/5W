@@ -70,6 +70,20 @@ A decision answered in part is closed with what was decided, and the open part i
 `from:#n` the closed one, rather than held in a partial state. `from:` is the link: `5w add <text> from:#n`
 or `5w set <id> from #n` (`-` clears it); lint checks the id is in the queue or the archive.
 
+**Splitting a task.** A task too big for one review is split into rows, not into a row that stays open
+over its pieces. Each piece is `from:#n` the original, so `show` traces the split, and `needs:` only
+where one must land first; `5w batch` files them as one commit, so a signing key is touched once. The
+original is not kept as an umbrella, for the reason a decision answered in part is not held in a partial
+state: an open row that is half done reads as work waiting, and nothing says when it ends. Either the
+finished part ships under it and the rest are new rows, or it becomes the first piece (`5w set` changes
+its fields and body; a title that no longer fits is changed by hand, as a Retitle edit). When the code of
+a later piece builds on an earlier one, its branch is stacked (`5w wt new <branch>
+--from <parent>`), so each piece is reviewed as its own diff and ships parents first. A worker does not
+file the split: that is the owner's call on where the seams are. It submits the part that holds together
+and reports what is left, or asks with `5w ask` when it cannot tell where to cut. Each piece's
+complexity level (`!1`–`!4`) follows the decisions in it, not its lines: a large mechanical change is
+a `!1`, and a small one that settles a design is not, since the level decides who is trusted to do it.
+
 **Asking the owner mid-task.** `5w ask <from-id> <text> [--rec <text>]` files the question on the first
 lane of kind `decision` in the config (refused with a line naming the fix if there is none), `from:#<from-id>`
 the task that raised it (and its `@area`, so area filters keep the question), the recommendation in the body. It is `add <text> >owner from:#n --body …` with
