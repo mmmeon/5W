@@ -737,6 +737,7 @@ fn a_refusal_anywhere_in_a_batch_commits_nothing() {
         ("accept 1\nadd \"open\n", "batch line 2: unclosed \""),
         ("add x --body -\n", "give --body its text inline"),
         ("set 1 body -\n", "give the body its text inline"),
+        ("set 1 body --append -\n", "give the body its text inline"),
         ("\n", "usage: 5w batch"),
     ] {
         let (ok, out) = r.batch(input);

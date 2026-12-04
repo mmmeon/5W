@@ -641,6 +641,15 @@ impl Doc {
         Ok(())
     }
 
+    /// Add `body`, whose lines are already indented, after task `id`'s body.
+    pub fn append_body(&mut self, id: u64, body: &[String]) -> Res<()> {
+        let Some((at, len)) = self.block(id) else {
+            bail!("no task #{id}")
+        };
+        self.lines.splice(at + len..at + len, body.iter().cloned());
+        Ok(())
+    }
+
     /// Remove and return the blocks of every task matching `pick`.
     pub fn take(&mut self, pick: impl Fn(&Task) -> bool) -> Vec<Vec<String>> {
         let text = self.text();
