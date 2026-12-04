@@ -57,8 +57,9 @@ Never:
 
 - Each piece is its own row, `from:#n` the task it came from, and `needs:#a` where order matters.
   File the pieces in one commit with `5w batch`.
-- Do not keep the original open as an umbrella. Ship the finished part under it, or rewrite it
-  (`5w set`) as the first piece; the rest are new rows.
+- Do not keep the original open as an umbrella. Ship the finished part under it, or make it
+  the first piece: `5w set` changes its fields and body, and a title that no longer fits is changed by
+  hand as a Retitle edit. The rest are new rows.
 - Stack the branches (`5w wt new <branch> --from <parent>`) when the code depends on an earlier piece.
 - A worker submits the part that holds together and reports what is left, or asks with `5w ask`;
   the split is the owner's to file.

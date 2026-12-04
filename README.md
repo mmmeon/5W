@@ -75,8 +75,9 @@ over its pieces. Each piece is `from:#n` the original, so `show` traces the spli
 where one must land first; `5w batch` files them as one commit, so a signing key is touched once. The
 original is not kept as an umbrella, for the reason a decision answered in part is not held in a partial
 state: an open row that is half done reads as work waiting, and nothing says when it ends. Either the
-finished part ships under it and the rest are new rows, or it is rewritten (`5w set`) as the first piece.
-When the code of a later piece builds on an earlier one, its branch is stacked (`5w wt new <branch>
+finished part ships under it and the rest are new rows, or it becomes the first piece (`5w set` changes
+its fields and body; a title that no longer fits is changed by hand, as a Retitle edit). When the code of
+a later piece builds on an earlier one, its branch is stacked (`5w wt new <branch>
 --from <parent>`), so each piece is reviewed as its own diff and ships parents first. A worker does not
 file the split: that is the owner's call on where the seams are. It submits the part that holds together
 and reports what is left, or asks with `5w ask` when it cannot tell where to cut. Each piece's
