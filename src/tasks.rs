@@ -27,7 +27,7 @@ read
 write (a queue edit commits itself to the trunk, and only itself)
   add <text> [fields] [--body <text>|-]   over-long text is split into title + body
   ask <from-id> <text> [--rec <text>]   worker: file an owner question linked to the task that raised it
-  set <id> <area|level|lane|needs|from|branch|body> <value|->
+  set <id> <area|level|lane|needs|from|branch|body> <value|->   body also --append <text|-> | --clear
   submit <id> [branch]    worker: hand it back (writes the review ref, not a commit)
   accept <id>... [--at <rev>] [--force]   several ids: one commit; a refusal accepts none
   reject <id> <reason>    send it back (writes the review ref, not a commit)
@@ -1731,10 +1731,21 @@ fn ask(repo: &Repo, args: &[String]) -> Res<()> {
 }
 
 fn set(repo: &Repo, args: &[String]) -> Res<()> {
-    let usage = "usage: 5w set <id> <area|level|lane|needs|from|branch|body> <value|->";
+    let usage = "usage: 5w set <id> <area|level|lane|needs|from|branch|body> <value|->, or body --append <text|-> | --clear";
     let id = parse_id(args.first().ok_or(usage)?)?;
     let field = args.get(1).ok_or(usage)?.as_str();
     let value = args.get(2).ok_or(usage)?.as_str();
+    // One value per form: a word past it would otherwise be dropped unseen, as
+    // an unquoted `--append two words` once kept only `two`. `--clear` takes
+    // none, `--append` one text after it.
+    let takes = if field == "body" && value == "--append" {
+        4
+    } else {
+        3
+    };
+    if args.len() > takes {
+        bail!("{usage} — quote a value that has spaces");
+    }
     let q = Q::load(repo)?;
     let t = q.get(id)?;
     // A closed task's fields are its record; its branch is what ship keys on.
@@ -1742,8 +1753,13 @@ fn set(repo: &Repo, args: &[String]) -> Res<()> {
         bail!("#{id} is closed; `{} open {id}` first", repo.cfg.cmd_tasks);
     }
     if field == "body" {
+        let edit = match value {
+            "--clear" => BodyEdit::Clear,
+            "--append" => BodyEdit::Append(args.get(3).ok_or(usage)?),
+            v => BodyEdit::Replace(v),
+        };
         let long = queue::split_title(&t.text, repo.cfg.title_max).is_some();
-        return set_body(repo, id, long, value, t.area.as_deref());
+        return set_body(repo, id, long, edit, t.area.as_deref());
     }
     let ids: HashSet<u64> = q.tasks.iter().chain(&q.archived).map(|t| t.id).collect();
     let (kind, v) = match field {
@@ -2261,10 +2277,22 @@ pub fn accept_one(
     Ok(None)
 }
 
+/// What `5w set <id> body` does to the body.
+enum BodyEdit<'a> {
+    /// `<text|->`: rewrite it whole.
+    Replace(&'a str),
+    /// `--append <text|->`: add lines after it, with no read of it first.
+    Append(&'a str),
+    /// `--clear`: leave the row with none.
+    Clear,
+}
+
 /// `5w set <id> body <text|->`: the body, rewritten whole. `-` reads stdin, as
-/// `add --body` does, so a brief written into a file lands without quoting; an
-/// empty text leaves the row with none.
-fn set_body(repo: &Repo, id: u64, long_title: bool, value: &str, area: Option<&str>) -> Res<()> {
+/// `add --body` does, so a brief written into a file lands without quoting.
+/// `--append` adds to it; `--clear` empties it. An empty or blank text is
+/// refused rather than read as a clear: it is what a failed read upstream hands
+/// over, and taking it would wipe the body that read was for.
+fn set_body(repo: &Repo, id: u64, long_title: bool, edit: BodyEdit, area: Option<&str>) -> Res<()> {
     let tasks = repo.cfg.cmd_tasks.clone();
     // `split` owns where a title ends: while one is still over-long its
     // remainder belongs at the top of the body, and rewriting the body first
@@ -2275,16 +2303,27 @@ fn set_body(repo: &Repo, id: u64, long_title: bool, value: &str, area: Option<&s
             repo.cfg.title_max
         );
     }
+    let (value, append) = match edit {
+        BodyEdit::Replace(v) => (Some(v), false),
+        BodyEdit::Append(v) => (Some(v), true),
+        BodyEdit::Clear => (None, false),
+    };
     let text = match value {
-        "-" => {
+        Some("-") => {
             let mut s = String::new();
             std::io::stdin()
                 .read_to_string(&mut s)
                 .map_err(|e| e.to_string())?;
             s
         }
-        v => v.to_string(),
+        Some(v) => v.to_string(),
+        None => String::new(),
     };
+    if value.is_some() && text.trim().is_empty() {
+        bail!(
+            "an empty body is refused — give it text, or clear it with `{tasks} set {id} body --clear`"
+        );
+    }
     // Lines inside a fence are never rows: one opened here would hide every row
     // below it from the parser, and from lint.
     if text.lines().any(|l| l.trim_start().starts_with("```")) {
@@ -2292,19 +2331,27 @@ fn set_body(repo: &Repo, id: u64, long_title: bool, value: &str, area: Option<&s
     }
     let body = queue::body_lines(&text, usize::MAX);
     let n = body.len();
-    let msg = format!(
-        "{}: set #{id} body ({n} line{})",
-        repo.cfg.commit_prefix,
-        if n == 1 { "" } else { "s" }
-    );
+    let lines = |n: usize| format!("{n} line{}", if n == 1 { "" } else { "s" });
+    let what = if append {
+        format!("+{}", lines(n))
+    } else {
+        lines(n)
+    };
+    let msg = format!("{}: set #{id} body ({what})", repo.cfg.commit_prefix);
     store::transact(
         repo,
         |_| msg.clone(),
         &[id],
         |c| open_only(c, id, &tasks),
-        |f, _| f.queue.set_body(id, &body),
+        |f, _| {
+            if append {
+                f.queue.append_body(id, &body)
+            } else {
+                f.queue.set_body(id, &body)
+            }
+        },
     )?;
-    println!("  #{id} body: {n} line{}", if n == 1 { "" } else { "s" });
+    println!("  #{id} body: {what}");
     warn_unresolved(repo, area, &body.join(" "));
     Ok(())
 }
@@ -2690,8 +2737,12 @@ fn batch(repo: &Repo, args: &[String]) -> Res<()> {
             );
         }
         // `batch` is holding stdin, so a line that would read its value from
-        // there gets EOF — an empty body, committed over the real one. Both
-        // spellings that take `-` are refused before anything runs.
+        // there gets EOF — an empty body. Every spelling that takes `-` is
+        // refused before anything runs.
+        let body_value = match words.get(3).map(String::as_str) {
+            Some("--append") => words.get(4),
+            _ => words.get(3),
+        };
         let from_stdin = words
             .windows(2)
             .any(|w| w[0] == "--body" && w[1] == "-")
@@ -2699,7 +2750,7 @@ fn batch(repo: &Repo, args: &[String]) -> Res<()> {
             .or_else(|| {
                 (cmd == "set"
                     && words.get(2).is_some_and(|f| f == "body")
-                    && words.get(3).is_some_and(|v| v == "-"))
+                    && body_value.is_some_and(|v| v == "-"))
                 .then_some("the body")
             });
         if let Some(what) = from_stdin {

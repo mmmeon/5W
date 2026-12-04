@@ -478,11 +478,11 @@ fn set_body_rewrites_a_task_body_in_one_commit() {
         r.tasks()
     );
 
-    // An empty text clears it; setting it to what it already says commits nothing.
-    r.ok(&r.main, &["set", "1", "body", ""]);
+    // `--clear` clears it; clearing what is already clear commits nothing.
+    r.ok(&r.main, &["set", "1", "body", "--clear"]);
     assert!(!r.tasks().contains("first line"), "{}", r.tasks());
     assert!(
-        r.ok(&r.main, &["set", "1", "body", ""])
+        r.ok(&r.main, &["set", "1", "body", "--clear"])
             .contains("nothing to commit"),
         "{}",
         r.tasks()
@@ -499,6 +499,108 @@ fn set_body_rewrites_a_task_body_in_one_commit() {
         r.fails(&r.main, &["set", "1", "body", "late"])
             .contains("closed")
     );
+    r.lint_history();
+}
+
+/// `--append` adds lines after the body the row has now, so adding a sentence
+/// needs no read of it — the read is what an agent once lost, and wrote back
+/// empty. Inline or from stdin, to a row with a body or without one.
+#[test]
+fn set_body_append_adds_lines_without_reading_the_body() {
+    let r = Repo::new("setbodyappend");
+    r.ok(&r.main, &["add", "keep me", "--body", "the first line"]);
+    r.ok(&r.main, &["add", "bare"]);
+
+    let out = r.ok(&r.main, &["set", "1", "body", "--append", "a second"]);
+    assert!(out.contains("body"), "{out}");
+    assert!(
+        r.tasks().contains("\n  the first line\n  a second\n"),
+        "{}",
+        r.tasks()
+    );
+    let s = r.git(&r.main, &["log", "-1", "--format=%s"]);
+    assert!(s.starts_with("chore(tasks): set #1 body"), "{s}");
+
+    let (ok, out) = r.with_stdin(&["set", "1", "body", "--append", "-"], "third\nfourth\n");
+    assert!(ok, "{out}");
+    assert!(
+        r.tasks()
+            .contains("\n  the first line\n  a second\n  third\n  fourth\n"),
+        "{}",
+        r.tasks()
+    );
+
+    r.ok(&r.main, &["set", "2", "body", "--append", "now it has one"]);
+    assert!(
+        r.tasks().contains("#2 bare\n  now it has one\n"),
+        "{}",
+        r.tasks()
+    );
+
+    // The same refusals as a rewrite: a fence, and a value to append.
+    assert!(
+        r.fails(&r.main, &["set", "1", "body", "--append", "```"])
+            .contains("fence")
+    );
+    assert!(
+        r.fails(&r.main, &["set", "1", "body", "--append"])
+            .contains("usage")
+    );
+    r.lint_history();
+}
+
+/// An empty body is what a failed read upstream hands `set`, so it is refused,
+/// inline or from stdin, rewrite or append, and the row keeps its text. Clearing
+/// has its own spelling, which the refusal names.
+#[test]
+fn set_body_refuses_an_empty_text_and_names_clear() {
+    let r = Repo::new("setbodyempty");
+    r.ok(
+        &r.main,
+        &["add", "keep me", "--body", "a body worth keeping"],
+    );
+    let before = r.tasks();
+
+    for v in ["", "  \t "] {
+        for args in [
+            vec!["set", "1", "body", v],
+            vec!["set", "1", "body", "--append", v],
+        ] {
+            let err = r.fails(&r.main, &args);
+            assert!(err.contains("--clear"), "{args:?}: {err}");
+            assert_eq!(r.tasks(), before);
+        }
+    }
+    for input in ["", "\n  \n"] {
+        for args in [
+            vec!["set", "1", "body", "-"],
+            vec!["set", "1", "body", "--append", "-"],
+        ] {
+            let (ok, out) = r.with_stdin(&args, input);
+            assert!(!ok && out.contains("--clear"), "{args:?} {input:?}: {out}");
+            assert_eq!(r.tasks(), before);
+        }
+    }
+
+    // Each form takes one value (`--clear` none): a word past it is refused,
+    // not dropped, inline or in a batch.
+    for args in [
+        vec!["set", "1", "body", "--clear", "x"],
+        vec!["set", "1", "body", "--append", "two", "words"],
+        vec!["set", "1", "body", "two", "words"],
+        vec!["set", "1", "area", "a", "b"],
+    ] {
+        let err = r.fails(&r.main, &args);
+        assert!(err.contains("usage"), "{args:?}: {err}");
+        assert_eq!(r.tasks(), before);
+    }
+    let (ok, out) = r.batch("set 1 body --append two words\n");
+    assert!(!ok && out.contains("usage"), "{out}");
+    assert_eq!(r.tasks(), before);
+
+    // `--clear` clears a row that has a body.
+    r.ok(&r.main, &["set", "1", "body", "--clear"]);
+    assert!(!r.tasks().contains("worth keeping"), "{}", r.tasks());
     r.lint_history();
 }
 
@@ -534,9 +636,14 @@ fn a_batch_line_cannot_take_a_body_from_stdin() {
     );
     let before = r.tasks();
 
-    let (ok, out) = r.batch("set 1 body -\n");
-    assert!(!ok && out.contains("stdin holds the batch"), "{out}");
-    assert_eq!(r.tasks(), before);
+    for input in ["set 1 body -\n", "set 1 body --append -\n"] {
+        let (ok, out) = r.batch(input);
+        assert!(
+            !ok && out.contains("stdin holds the batch"),
+            "{input:?}: {out}"
+        );
+        assert_eq!(r.tasks(), before);
+    }
 
     // Inline, the same edit is an ordinary batch line.
     let (ok, out) = r.batch("set 1 body 'a body worth having'\n");

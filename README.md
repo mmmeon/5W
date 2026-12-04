@@ -850,9 +850,20 @@ The queue is read by agents, so every read is priced in tokens.
 - **Titles are short; detail is body.** Text over `title_max` (120) is split at the first sentence
   into a title and an indented body, by `add` and, for existing rows, by `5w split`. Lists print
   titles; `show`, `next` and `delegate` print bodies. `5w set <id> body <text|->` rewrites one whole
-  — `-` reads stdin as `add --body` does, an empty text leaves none — in a commit like any other
-  re-field, refusing a closed row. Inside `5w batch`, which is itself reading stdin, both `-`
-  spellings are refused while the batch is still being read: give the text inline there. While a title is still over `title_max` it refuses and names
+  — `-` reads stdin as `add --body` does — in a commit like any other re-field, refusing a closed
+  row. `5w set <id> body --append <text|->` adds lines after the body the row has, so adding a
+  sentence needs no read of it first: an agent that read a body with `show --json`, rebuilt it in
+  the shell and wrote it back once got an empty value from a failed read and wiped the text. It is
+  a spelling of `set` rather than a separate `note` command because it is the same edit of the same
+  field — the same commit, the same refusals, the same place in `batch` — and one more verb would be
+  one more thing to learn. For the same reason an empty or whitespace-only body, inline or from
+  stdin, is refused and names `5w set <id> body --clear`, the one way to empty a body; `--clear` on
+  a row with none commits nothing, as setting any field to what it already says does. A body whose
+  whole text is `--clear` or `--append` comes from stdin, and a word past a form's one value is
+  refused rather than dropped: quote a value that has spaces. Inside `5w
+  batch`, which is itself reading stdin, every `-` spelling (`add --body -`, `set <id> body -`,
+  `set <id> body --append -`) is refused while the batch is still being read: give the text inline
+  there. While a title is still over `title_max` it refuses and names
   `split`, whose job the tail of that title is: otherwise the two would disagree about where the
   title ends, and `split` would prepend the old tail to the body that replaced it.
 - **Output is compact off a terminal**, or with `FIVEW_AGENT=1`: one line per task
