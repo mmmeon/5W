@@ -582,11 +582,23 @@ fn set_body_refuses_an_empty_text_and_names_clear() {
         }
     }
 
-    // `--clear` takes no text, and clears a row that has a body.
-    assert!(
-        r.fails(&r.main, &["set", "1", "body", "--clear", "x"])
-            .contains("usage")
-    );
+    // Each form takes one value (`--clear` none): a word past it is refused,
+    // not dropped, inline or in a batch.
+    for args in [
+        vec!["set", "1", "body", "--clear", "x"],
+        vec!["set", "1", "body", "--append", "two", "words"],
+        vec!["set", "1", "body", "two", "words"],
+        vec!["set", "1", "area", "a", "b"],
+    ] {
+        let err = r.fails(&r.main, &args);
+        assert!(err.contains("usage"), "{args:?}: {err}");
+        assert_eq!(r.tasks(), before);
+    }
+    let (ok, out) = r.batch("set 1 body --append two words\n");
+    assert!(!ok && out.contains("usage"), "{out}");
+    assert_eq!(r.tasks(), before);
+
+    // `--clear` clears a row that has a body.
     r.ok(&r.main, &["set", "1", "body", "--clear"]);
     assert!(!r.tasks().contains("worth keeping"), "{}", r.tasks());
     r.lint_history();

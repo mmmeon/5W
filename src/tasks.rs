@@ -1735,6 +1735,17 @@ fn set(repo: &Repo, args: &[String]) -> Res<()> {
     let id = parse_id(args.first().ok_or(usage)?)?;
     let field = args.get(1).ok_or(usage)?.as_str();
     let value = args.get(2).ok_or(usage)?.as_str();
+    // One value per form: a word past it would otherwise be dropped unseen, as
+    // an unquoted `--append two words` once kept only `two`. `--clear` takes
+    // none, `--append` one text after it.
+    let takes = if field == "body" && value == "--append" {
+        4
+    } else {
+        3
+    };
+    if args.len() > takes {
+        bail!("{usage} — quote a value that has spaces");
+    }
     let q = Q::load(repo)?;
     let t = q.get(id)?;
     // A closed task's fields are its record; its branch is what ship keys on.
@@ -1743,8 +1754,7 @@ fn set(repo: &Repo, args: &[String]) -> Res<()> {
     }
     if field == "body" {
         let edit = match value {
-            "--clear" if args.len() == 3 => BodyEdit::Clear,
-            "--clear" => bail!("{usage}"),
+            "--clear" => BodyEdit::Clear,
             "--append" => BodyEdit::Append(args.get(3).ok_or(usage)?),
             v => BodyEdit::Replace(v),
         };
@@ -2311,7 +2321,7 @@ fn set_body(repo: &Repo, id: u64, long_title: bool, edit: BodyEdit, area: Option
     };
     if value.is_some() && text.trim().is_empty() {
         bail!(
-            "an empty body would wipe #{id}'s text — give it some, or clear it with `{tasks} set {id} body --clear`"
+            "an empty body is refused — give it text, or clear it with `{tasks} set {id} body --clear`"
         );
     }
     // Lines inside a fence are never rows: one opened here would hide every row

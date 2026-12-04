@@ -858,7 +858,9 @@ The queue is read by agents, so every read is priced in tokens.
   field — the same commit, the same refusals, the same place in `batch` — and one more verb would be
   one more thing to learn. For the same reason an empty or whitespace-only body, inline or from
   stdin, is refused and names `5w set <id> body --clear`, the one way to empty a body; `--clear` on
-  a row with none commits nothing, as setting any field to what it already says does. Inside `5w
+  a row with none commits nothing, as setting any field to what it already says does. A body whose
+  whole text is `--clear` or `--append` comes from stdin, and a word past a form's one value is
+  refused rather than dropped: quote a value that has spaces. Inside `5w
   batch`, which is itself reading stdin, every `-` spelling (`add --body -`, `set <id> body -`,
   `set <id> body --append -`) is refused while the batch is still being read: give the text inline
   there. While a title is still over `title_max` it refuses and names
