@@ -1077,6 +1077,9 @@ until git prunes them, but nothing names them). A worktree that only needs a sub
 skip the checkout: have `worktrees.install` export them, e.g.
 `git --git-dir=<common>/modules/<name> archive <sha> | tar -x -C <path>`.
 
+A worktree that a running agent's sandbox has mounted cannot be deleted until that agent ends:
+`wt rm`, `wt prune` and `ship` say so in one line instead of git's "Device or resource busy".
+
 Stacking records the parent in git-town's own config keys, so `git town sync` and friends work on
 these branches when git-town is installed, and nothing requires it when it is not. `5w wt setup`
 configures both. `wt new` records the branch checked out where you run it, so stack from inside the
