@@ -1094,6 +1094,13 @@ branch itself, not an ancestor of the branch, or stacked on the branch (a cycle)
 branch. `wt add` and `wt prune` do not notice such a parent: the branch's own tip says nothing about
 which parent was meant, so the fix stays a deliberate command.
 
+A sandbox can mount `.git/config` read-only (Claude Code's does, and others do on purpose, so an
+agent cannot set `core.hooksPath`). There the lineage is best-effort: `wt new` still makes the
+branch and its worktree, and `ship` still lands and deletes the branch (with `update-ref -d`, since
+`git branch -D` rewrites the config too). Each prints one note naming the `5w wt reparent` that
+records the missing parent; run it where the file can be written. `wt reparent` and `wt setup`
+exist only to write the config, so there they refuse, in one line naming the same fix.
+
 `5w wt prune` lists the branches safe to drop, with their worktrees: no commits past the recorded
 parent (the trunk when none is recorded), no task in the queue or archive naming the branch — nor
 suggesting it: a task not closed keeps any `<area>/task-<id>`, which a worker creates long before

@@ -714,15 +714,28 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             if let Some((key, val)) = line.split_once(' ')
                 && val == branch
             {
-                git::config_set(p, key, trunk)?;
                 let child = key
                     .trim_start_matches("git-town-branch.")
                     .trim_end_matches(".parent");
-                println!("ship: {child} now stacks on {trunk}");
+                // Best-effort: a read-only `.git/config` must not undo a landing.
+                match git::config_set(p, key, trunk) {
+                    Ok(()) => println!("ship: {child} now stacks on {trunk}"),
+                    Err(_) => println!(
+                        "ship: {}",
+                        wt::config_unwritable(
+                            repo,
+                            &format!("{child}'s parent"),
+                            &format!("reparent {child} {trunk}")
+                        )
+                    ),
+                }
             }
         }
     }
-    git::delete_branch(p, &branch)?;
+    // Not `git branch -D`: that also rewrites `.git/config`, which may be read-only.
+    git::delete_branch_at(p, &branch, &tip).map_err(|e| {
+        format!("{branch} landed on {trunk}, but its branch was not deleted ({e}); `git branch -D {branch}`")
+    })?;
     git::config_remove_section(p, &format!("git-town-branch.{branch}"));
     println!(
         "\nship: {branch} is on {trunk} ({}..{})",

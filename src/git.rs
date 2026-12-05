@@ -1329,11 +1329,6 @@ pub fn subject_opt(dir: &Path, commit: &str) -> Option<String> {
     opt(dir, &["log", "-1", "--format=%s", commit])
 }
 
-/// Delete `branch`, merged or not.
-pub fn delete_branch(dir: &Path, branch: &str) -> Res<()> {
-    git(dir, &["branch", "-D", branch]).map(|_| ())
-}
-
 /// Whether this clone's history is cut at a boundary.
 pub fn is_shallow(dir: &Path) -> bool {
     opt(dir, &["rev-parse", "--is-shallow-repository"]).as_deref() == Some("true")
