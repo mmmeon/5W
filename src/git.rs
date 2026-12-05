@@ -1017,7 +1017,19 @@ pub fn worktree_remove(dir: &Path, path: &Path, force: bool) -> Res<()> {
         args.push("--force");
     }
     args.push(&p);
-    git(dir, &args).map(|_| ())
+    git(dir, &args).map(|_| ()).map_err(|e| busy(&p, e))
+}
+
+/// A worktree another process has mounted (a running agent's sandbox) cannot be
+/// deleted until it lets go: say that, in one line, instead of git's raw error.
+fn busy(path: &str, e: String) -> String {
+    if e.contains("Device or resource busy") {
+        format!(
+            "{path} is in use (Device or resource busy), probably by a running agent's sandbox; retry once it ends"
+        )
+    } else {
+        e
+    }
 }
 
 /// The paths of the submodules checked out in the worktree at `dir`.
@@ -1589,4 +1601,23 @@ pub fn version() -> String {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|| "git unknown".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::busy;
+    #[test]
+    fn a_busy_worktree_is_named_in_one_line() {
+        let raw =
+            "git worktree remove /w/a: error: failed to delete '/w/a': Device or resource busy"
+                .to_string();
+        let one = busy("/w/a", raw);
+        assert!(
+            one.contains("running agent") && one.contains("retry"),
+            "{one}"
+        );
+        assert!(!one.contains('\n'));
+        let other = "git worktree remove /w/a: fatal: not a working tree".to_string();
+        assert_eq!(busy("/w/a", other.clone()), other);
+    }
 }
