@@ -28,6 +28,8 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
 - [ ] #169 wt rm fails with cannot change to a missing directory when the branch's worktree folder was deleted (git lists it @wt !2
   prunable)
   Seen 2026-12-04 in another repo: a Claude Code agent worktree under .claude/worktrees was cleaned up, git worktree list still showed it with prunable gitdir file points to non-existent location, and 5w wt rm <branch> ran git status in the missing folder: 5w: git status --porcelain: fatal: cannot change to '<dir>': No such file or directory. remove (src/wt.rs ~907) takes worktree_of's path and calls git::dirty without checking it exists. Fix: when the folder is gone, drop only that branch's stale worktree record (nothing to lose, no other worktree touched) and print one line saying so, branch kept as usual; prune already skips prunable entries and should agree. Acceptance: a test that deletes a worktree's folder, then wt rm succeeds, git no longer lists it, and the branch remains.
+- [ ] #170 Decide: should 5w's uncommitted-files check ignore the sandbox's empty read-only stub files at a repo root? >owner from:#168
+  Split from #168 part (b), still open. The sandbox mounts empty read-only stubs at a repo root (.mcp.json .bashrc .zshrc .profile .bash_profile .zprofile .gitconfig .gitmodules .ripgreprc .vscode .idea); submit and ship count them as uncommitted. #168 recommended a global gitignore with 5w unchanged, but claudejail can't see the host git config, so that does not cover it there. Options: a global gitignore (Claude Code sandbox only); a per-repo .gitignore entry; or 5w ignoring empty, unwritable untracked files at the root.
 
 ## Done
 
