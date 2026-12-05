@@ -196,28 +196,48 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     crate::lint::say_note();
     // Branch off the parent's tip and record the lineage git-town reads. Not
     // `git town append`: that moves the current worktree onto the child.
+    // The lineage is best-effort: where `.git/config` is read-only the branch and
+    // worktree are still made, and a note names the command that records it.
     git::create_branch(&repo.primary, &branch, &parent)?;
-    git::config_set(
+    let lineage = git::config_set(
         &repo.primary,
         &format!("git-town-branch.{branch}.parent"),
         &parent,
-    )?;
-    git::config_set(
-        &repo.primary,
-        &format!("git-town-branch.{branch}.branchtype"),
-        "feature",
-    )?;
+    )
+    .and_then(|_| {
+        git::config_set(
+            &repo.primary,
+            &format!("git-town-branch.{branch}.branchtype"),
+            "feature",
+        )
+    });
     fs::create_dir_all(repo.wt_root()).map_err(|e| e.to_string())?;
     git::worktree_add(&repo.primary, &dir, &branch)?;
     link(repo, &dir)?;
     if seen.iter().any(|s| s == "--install") {
         install(repo, &dir)?;
     }
+    if lineage.is_err() {
+        let what = format!("{branch}'s parent");
+        println!(
+            "wt: {}",
+            config_unwritable(repo, &what, &format!("reparent {branch} {parent}"))
+        );
+    }
     println!(
         "\nwt: {branch} (child of {parent})\n    cd {}",
         dir.display()
     );
     Ok(())
+}
+
+/// The one line for a setting `.git/config` would not take, which a sandbox can mount
+/// read-only: the `wt` command that records it, run where the file can be written.
+pub fn config_unwritable(repo: &Repo, what: &str, cmd: &str) -> String {
+    format!(
+        "{what} not recorded: .git/config could not be written; run `{} {cmd}` where it can be",
+        repo.cfg.cmd_wt
+    )
 }
 
 /// Record `parent` as the parent of `branch`: the one lineage edit wt allows after the fact.
@@ -257,7 +277,10 @@ fn reparent(repo: &Repo, branch: &str, parent: &str) -> Res<()> {
         println!("wt: {branch} already has {parent} as its parent");
         return Ok(());
     }
-    git::config_set(p, &format!("git-town-branch.{branch}.parent"), parent)?;
+    git::config_set(p, &format!("git-town-branch.{branch}.parent"), parent).map_err(|_| {
+        let what = format!("{branch}'s parent");
+        config_unwritable(repo, &what, &format!("reparent {branch} {parent}"))
+    })?;
     println!(
         "wt: {branch} (child of {parent}, was {})",
         was.as_deref().unwrap_or("unrecorded")
@@ -1224,16 +1247,16 @@ fn setup(repo: &Repo) -> Res<()> {
     if let Err(e) = crate::lint::hook(repo, &["install".to_string()]) {
         println!("wt: pre-commit hook not installed: {e}");
     }
+    // Writing these is setup's whole job, so a read-only `.git/config` refuses it.
+    let set = |k: &str, v: &str| {
+        git::config_set(p, k, v).map_err(|_| config_unwritable(repo, "git settings", "setup"))
+    };
     // Keeps a stack consistent even when rebasing by hand.
-    git::config_set(p, "rebase.updateRefs", "true")?;
+    set("rebase.updateRefs", "true")?;
     if git::has_git_town() {
-        git::config_set(p, "git-town.main-branch", &repo.trunk)?;
+        set("git-town.main-branch", &repo.trunk)?;
         if !repo.cfg.perennial.is_empty() {
-            git::config_set(
-                p,
-                "git-town.perennial-branches",
-                &repo.cfg.perennial.join(" "),
-            )?;
+            set("git-town.perennial-branches", &repo.cfg.perennial.join(" "))?;
         }
         for (k, v) in [
             ("git-town.sync-feature-strategy", "rebase"),
@@ -1242,7 +1265,7 @@ fn setup(repo: &Repo) -> Res<()> {
             ("git-town.share-new-branches", "no"),
             ("git-town.unknown-branch-type", "feature"),
         ] {
-            git::config_set(p, k, v)?;
+            set(k, v)?;
         }
         println!("wt: git and git-town configured (trunk {})", repo.trunk);
     } else {

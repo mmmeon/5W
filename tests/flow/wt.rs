@@ -24,6 +24,46 @@ fn stacks_ship_bottom_first_and_children_reparent() {
     assert!(r.main.join("b").exists());
 }
 
+/// A sandbox may mount `.git/config` read-only. A directory where git takes its lock
+/// makes every config write fail the same way, while reads still work.
+fn lock_config(r: &Repo) {
+    std::fs::create_dir(r.main.join(".git/config.lock")).unwrap();
+}
+
+#[test]
+fn wt_new_and_ship_carry_on_when_git_config_cannot_be_written() {
+    let r = Repo::new("roconfig");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.commit_in(&r.wt("s/a"), "a", "a\n");
+    r.ok(&r.main, &["wt", "new", "s/b", "--from", "s/a"]);
+    lock_config(&r);
+
+    // The branch and its worktree are made; only the lineage is missing, and the note
+    // names the command that records it.
+    let out = r.ok(&r.main, &["wt", "new", "s/c", "--from", "s/a"]);
+    assert!(out.contains("`5w wt reparent s/c s/a`"), "{out}");
+    assert!(r.wt("s/c").join("README").exists());
+
+    // Landing goes through; re-parenting s/b is noted, not fatal; s/a's branch goes.
+    let out = r.ok(&r.main, &["ship", "s/a"]);
+    assert!(out.contains("`5w wt reparent s/b main`"), "{out}");
+    assert!(r.main.join("a").exists());
+    assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
+    assert!(!out.contains("warning"), "{out}");
+
+    // Recording the lineage is all reparent and setup do: they refuse, in one line.
+    let err = r.refuses(&r.main, &["wt", "reparent", "s/c", "main"]);
+    assert!(
+        err.contains(".git/config") && err.contains("where"),
+        "{err}"
+    );
+    let err = r.refuses(&r.main, &["wt", "setup"]);
+    assert!(
+        err.contains(".git/config") && err.contains("5w wt setup"),
+        "{err}"
+    );
+}
+
 #[test]
 fn reparent_fixes_a_stale_parent_and_refuses_what_is_not_a_lineage() {
     let r = Repo::new("reparent");
