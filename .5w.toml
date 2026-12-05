@@ -49,7 +49,7 @@ footer = """
 steps:
   {setup}
   cd "$({wt} path {branch})"
-  work; cargo fmt, cargo clippy --all-targets and cargo test clean; commit (signed), then:
+  work; cargo fmt, cargo clippy --all-targets and cargo test clean; commit, then:
   {tasks} submit {id} {branch}
 rules: do not ship or close it. A fix starts as a test that fails without it. Docs that describe
 the change (README.md, PROTOCOL.md and templates/PROTOCOL.md) change with it. If 5w refuses, the
@@ -63,7 +63,7 @@ checklist = [
   "README.md, PROTOCOL.md and templates/PROTOCOL.md describe the change; the two protocols differ only by the stamp line",
   "No dependency added, and nothing project-specific (a lane name, a game, a forge) built into behaviour",
   "Refusals stay one line naming the fix; output stays compact off a terminal",
-  "Commits are signed as mmmeon <si@mmmeon.com>",
+  "Commits are by mmmeon <si@mmmeon.com>",
 ]
 
 [commands]

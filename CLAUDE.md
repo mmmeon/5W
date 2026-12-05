@@ -12,11 +12,10 @@ user's view; [PROTOCOL.md](PROTOCOL.md) the queue's rules. This repository manag
   `5w submit <id>` and stop — never accept, close or ship work you were handed. `require_task` is on:
   a branch no task names does not ship.
 - **Use the binary this repository builds** when the change you need is not released yet
-  (`cargo build --release`, then `target/release/5w`). Queue commits must be signed, and only 5w
-  0.1.3 or later signs them.
-- **Identity and signing:** every commit and tag is `mmmeon <si@mmmeon.com>`, signed with subkey
-  `3491A839212CC7DB` (`commit.gpgsign` and `user.signingkey` are set in this repository). History
-  was rewritten once to remove another identity; do not reintroduce it.
+  (`cargo build --release`, then `target/release/5w`).
+- **Identity:** every commit and tag is `mmmeon <si@mmmeon.com>`. Commits need not be signed;
+  release tags are (see *Releasing*), with subkey `3491A839212CC7DB`. History was rewritten once to
+  remove another identity; do not reintroduce it.
 
 ## Code
 
