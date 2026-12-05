@@ -1077,6 +1077,11 @@ until git prunes them, but nothing names them). A worktree that only needs a sub
 skip the checkout: have `worktrees.install` export them, e.g.
 `git --git-dir=<common>/modules/<name> archive <sha> | tar -x -C <path>`.
 
+The checks for uncommitted or untracked files (`submit`, `ship`, `wt rm`, `wt prune`) skip an
+untracked device, FIFO or socket: git can never record one. A sandbox mounts `/dev/null` over stub
+paths (`.mcp.json`, `.bashrc`, `.vscode`, …) for the life of a command, and git lists each as an
+untracked file.
+
 Stacking records the parent in git-town's own config keys, so `git town sync` and friends work on
 these branches when git-town is installed, and nothing requires it when it is not. `5w wt setup`
 configures both. `wt new` records the branch checked out where you run it, so stack from inside the
