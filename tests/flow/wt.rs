@@ -72,7 +72,7 @@ fn worktrees_read_only(r: &Repo) -> ReadOnly {
 
 fn is_read_only_refusal(err: &str) {
     assert!(
-        err.contains(".git/worktrees") && err.contains("outside the sandbox"),
+        err.contains(".git/worktrees") && err.contains("where it can be"),
         "{err}"
     );
 }
@@ -145,6 +145,130 @@ fn ship_refuses_before_landing_a_branch_whose_worktree_cannot_be_removed() {
     drop(ro);
     r.ok(&r.main, &["ship", "s/a", "--sync"]);
     assert!(r.main.join("a").exists());
+}
+
+/// What would not touch a worktree is not refused: a branch with none needs only refs.
+#[test]
+fn wt_prune_removes_branches_without_a_worktree_when_git_worktrees_is_read_only() {
+    let r = Repo::new("rowtprunebare");
+    // A worktree that stays, with work on it, keeps `.git/worktrees` in being.
+    r.ok(&r.main, &["wt", "new", "s/keep"]);
+    r.commit_in(&r.wt("s/keep"), "k", "k\n");
+    r.ok(&r.main, &["wt", "new", "s/old"]);
+    r.ok(&r.main, &["wt", "rm", "s/old"]);
+    let _ro = worktrees_read_only(&r);
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(out.contains("removed s/old (no worktree)"), "{out}");
+    assert_eq!(r.git(&r.main, &["branch", "--list", "s/old"]), "");
+}
+
+#[test]
+fn ship_accepted_with_nothing_accepted_runs_when_git_worktrees_is_read_only() {
+    let r = Repo::new("rowtshipnone");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let _ro = worktrees_read_only(&r);
+    let out = r.ok(&r.main, &["ship", "--accepted"]);
+    assert!(out.contains("no accepted branch"), "{out}");
+}
+
+/// `--accepted` lands each branch whole, worktree and branch removed, and stops before
+/// landing the first whose worktree could not be: nothing is left half done.
+#[test]
+fn ship_accepted_stops_before_landing_a_branch_whose_worktree_cannot_be_removed() {
+    let r = Repo::new("rowtshipacc");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    for (id, b, f) in [("1", "s/a", "a"), ("2", "s/b", "b")] {
+        r.ok(&r.main, &["wt", "new", b]);
+        let w = r.wt(b);
+        r.commit_in(&w, f, &format!("{f}\n"));
+        r.ok(&w, &["submit", id]);
+    }
+    r.ok(&r.main, &["accept", "1", "2"]);
+    let b = r.wt("s/b");
+    let tip = r.git(&r.main, &["rev-parse", "s/b"]);
+    // Only s/b's own directory under .git/worktrees, as a sandbox mounts one.
+    let ro = ReadOnly::new(r.main.join(".git/worktrees/s-b"));
+    let err = r.fails(&r.main, &["ship", "--accepted", "--sync"]);
+    assert!(
+        err.contains("stopped at s/b") && err.contains("shipped s/a"),
+        "{err}"
+    );
+    assert!(err.contains("where it can be"), "{err}");
+    assert!(r.main.join("a").exists() && !r.main.join("b").exists());
+    assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
+    assert_eq!(r.git(&r.main, &["rev-parse", "s/b"]), tip);
+    assert!(b.join("b").exists());
+    drop(ro);
+    r.ok(&r.main, &["ship", "--accepted", "--sync"]);
+    assert!(r.main.join("b").exists() && !b.exists());
+}
+
+/// Each command makes its own refusals first: a usage error or an ineligible target
+/// is not reported as a directory it would never have written.
+#[test]
+fn a_read_only_git_dir_does_not_mask_a_commands_own_refusal() {
+    let r = Repo::new("rowtmask");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace("require_task = false", "require_task = true"),
+    )
+    .unwrap();
+    r.git(&r.main, &["commit", "-qam", "require a task"]);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.commit_in(&r.wt("s/a"), "a", "a\n");
+    let _ro = worktrees_read_only(&r);
+    for (args, own) in [
+        (&["wt", "new"][..], "usage: 5w wt new"),
+        (&["wt", "new", "--bogus", "x"][..], "unknown flag --bogus"),
+        (&["wt", "new", "bad..name"][..], "not a valid branch name"),
+        (&["wt", "rm", "s/none"][..], "no worktree for s/none"),
+        (&["ship", "s/a"][..], "no task names branch:s/a"),
+    ] {
+        let err = r.refuses(&r.main, args);
+        assert!(err.contains(own), "{args:?}: {err}");
+    }
+}
+
+/// `-m` takes the next argument as the message, `--help` included: that is no reason
+/// to skip the check, and nothing lands.
+#[test]
+fn a_message_that_reads_as_help_does_not_skip_the_check() {
+    let r = Repo::new("rowthelp");
+    r.ok(&r.main, &["wt", "new", "s/x"]);
+    let w = r.wt("s/x");
+    r.commit_in(&w, "x", "x\n");
+    r.commit_in(&w, "y", "y\n");
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let _ro = worktrees_read_only(&r);
+    is_read_only_refusal(&r.refuses(&r.main, &["ship", "s/x", "--force", "-m", "--help"]));
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    assert!(w.join("x").exists() && w.join("y").exists());
+}
+
+/// The worktree root takes a new worktree's directory and gives up a removed one's.
+#[test]
+fn wt_new_and_rm_refuse_before_changing_anything_when_the_worktree_root_is_read_only() {
+    let r = Repo::new("rowtroot");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let a = r.wt("s/a");
+    let root = a.parent().unwrap().to_path_buf();
+    let ro = ReadOnly::new(root.clone());
+    let root_named = |err: &str| {
+        assert!(
+            err.contains(&root.display().to_string()) && err.contains("where it can be"),
+            "{err}"
+        )
+    };
+    root_named(&r.refuses(&r.main, &["wt", "new", "s/b"]));
+    assert_eq!(r.git(&r.main, &["branch", "--list", "s/b"]), "");
+    root_named(&r.refuses(&r.main, &["wt", "rm", "s/a"]));
+    assert!(a.join("README").exists());
+    assert_eq!(r.git(&a, &["status", "--porcelain"]), "");
+    drop(ro);
+    r.ok(&r.main, &["wt", "new", "s/b"]);
+    r.ok(&r.main, &["wt", "rm", "s/a"]);
 }
 
 #[test]

@@ -1,8 +1,9 @@
 //! Whether this process can write the parts of the git directory a command
-//! needs, asked before the command changes anything. A sandbox can mount parts
-//! of `.git` read-only; a command that found out halfway would leave a branch
-//! made and no worktree, or a branch landed and its worktree still there.
-//! Every probe here asks the kernel and writes nothing.
+//! needs, asked by the command once it has parsed its arguments and made its
+//! own checks, and before its first write. A sandbox can mount parts of `.git`
+//! read-only; a command that found out halfway would leave a branch made and
+//! no worktree, or a branch landed and its worktree still there. Every probe
+//! here asks the kernel and writes nothing.
 
 use crate::git;
 use crate::store::Repo;
@@ -10,25 +11,24 @@ use crate::util::Res;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// A part of the git directory a command writes.
+/// A part of the repository a command writes.
 pub enum Part {
     /// `.git/config`, which git replaces through `config.lock`.
     Config,
-    /// The hooks directory: a hook is made or removed there.
-    Hooks,
-    /// One hook file, rewritten in place (made in the hooks directory if absent).
-    Hook(PathBuf),
-    /// `.git/worktrees`, where git makes each worktree's own directory.
-    Worktrees,
-    /// The worktree at this path, whose directory under `.git/worktrees` git removes.
+    /// A file or directory written, or made: itself when it exists, else the
+    /// nearest directory above it, where its making starts.
+    Path(PathBuf),
+    /// The removal of the worktree at this path: its directory, the directory
+    /// holding it, and its own directory under `.git/worktrees`.
     Removal(PathBuf),
 }
 
-/// The first of `parts` this process cannot write, as the reason: `None` when
-/// every one can be. A sandbox that confines 5w shows here, so `None` over
-/// every part is also how to tell that 5w is not confined.
+/// What of `parts` this process cannot change, as a clause naming the path:
+/// `None` when every one can be. Not a test of confinement: whoever owns
+/// `.git` can make a path here unwritable (`read_only_mount` is that test).
 pub fn unwritable(repo: &Repo, parts: &[Part]) -> Option<String> {
     let common = &repo.common;
+    let not = |p: &Path| Some(format!("{} cannot be written", p.display()));
     parts.iter().find_map(|part| match part {
         Part::Config => {
             // Git writes the lock beside the file and renames it over: the
@@ -37,158 +37,85 @@ pub fn unwritable(repo: &Repo, parts: &[Part]) -> Option<String> {
             // A file mounted read-only refuses the rename.
             let cfg = common.join("config");
             let lock = common.join("config.lock");
+            let real = fs::canonicalize(&cfg).unwrap_or(cfg.clone());
             if !can_write(common) {
-                Some(common.display().to_string())
-            } else if lock.symlink_metadata().is_ok_and(|m| !m.is_file()) || read_only_fs(&cfg) {
-                Some(cfg.display().to_string())
+                not(common)
+            } else if lock.symlink_metadata().is_ok_and(|m| !m.is_file()) || read_only_mount(&real)
+            {
+                not(&cfg)
             } else {
                 None
             }
         }
-        Part::Hooks => {
-            let dir = PathBuf::from(git::hooks_dir(&repo.primary)?);
-            (!can_write(existing(&dir))).then(|| dir.display().to_string())
-        }
-        Part::Hook(file) => {
-            let at = if file.exists() { file } else { existing(file) };
-            (!can_write(at)).then(|| file.display().to_string())
-        }
-        Part::Worktrees => {
-            let dir = common.join("worktrees");
-            (!can_write(existing(&dir))).then(|| dir.display().to_string())
-        }
+        Part::Path(p) => match existing(p) {
+            at if can_write(at) => None,
+            at => not(at),
+        },
         Part::Removal(wt) => {
-            let dir = common.join("worktrees");
-            if !can_write(&dir) {
-                return Some(dir.display().to_string());
+            let dirs = common.join("worktrees");
+            if !can_write(&dirs) {
+                return not(&dirs);
             }
-            let own = PathBuf::from(git::worktree_git_dir(wt).ok()?);
-            if !can_write(&own) {
-                Some(own.display().to_string())
-            } else if mount_point(&own) {
-                Some(format!("{} (a mount point)", own.display()))
-            } else {
-                None
+            // Git deletes the worktree's files, then its directory, then its
+            // own directory under `.git/worktrees`.
+            let own = git::worktree_git_dir(wt).ok().map(PathBuf::from);
+            let parent = wt.parent().unwrap_or(wt);
+            let mut need = vec![wt.as_path(), parent];
+            need.extend(own.as_deref());
+            if let Some(d) = need.iter().find(|d| !can_write(d)) {
+                return not(d);
             }
+            let mut under = vec![wt.as_path()];
+            under.extend(own.as_deref());
+            mount_under(&under)
+                .map(|m| format!("{} cannot be removed: it is a mount point", m.display()))
         }
     })
 }
 
-/// Refuse `cmd` up front when the git directory will not take what it writes.
-pub fn check(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
-    if rest.iter().any(|a| a == "-h" || a == "--help") {
-        return Ok(());
-    }
-    let (shown, parts) = match cmd {
-        "wt" => (
-            format!("{} {}", repo.cfg.cmd_wt, rest.first().map_or("", |s| s)),
-            wt_parts(repo, rest)?,
-        ),
-        "ship" => (repo.cfg.cmd_ship.clone(), ship_parts(repo, rest)?),
-        "update-files" => (
-            format!("{} update-files", repo.cfg.cmd_tasks),
-            stale_hooks(repo)?,
-        ),
-        "hook" => (
-            format!("{} hook", repo.cfg.cmd_tasks),
-            hook_parts(repo, rest)?,
-        ),
-        _ => return Ok(()),
-    };
-    match unwritable(repo, &parts) {
+/// Refuse, in one line, when `parts` cannot all be changed: `rerun` is the
+/// command as run, to run again where they can be.
+pub fn require(repo: &Repo, parts: &[Part], rerun: &str) -> Res<()> {
+    match unwritable(repo, parts) {
         None => Ok(()),
-        Some(what) => Err(format!(
-            "{what} cannot be changed here, and `{}` changes it; run it outside the sandbox",
-            shown.trim_end()
-        )),
+        Some(what) => Err(format!("{what}; run `{rerun}` where it can be")),
     }
 }
 
-fn wt_parts(repo: &Repo, rest: &[String]) -> Res<Vec<Part>> {
-    let args: Vec<&String> = rest.iter().skip(1).collect();
-    Ok(match rest.first().map(String::as_str) {
-        Some("new" | "add") => vec![Part::Worktrees],
-        Some("rm" | "remove") => {
-            let named = args.iter().find(|a| !a.starts_with("--"));
-            match named {
-                Some(b) => removal(repo, b)?.into_iter().collect(),
-                None => vec![],
-            }
-        }
-        Some("prune") if args.iter().any(|a| *a == "--yes") => vec![Part::Worktrees],
-        // `reparent` writes one key, and refuses alone when it cannot; `setup`
-        // installs the hook first, so it is stopped before that.
-        Some("setup") => vec![Part::Config],
-        _ => vec![],
-    })
-}
-
-/// `ship` removes the shipped branch's worktree once it has landed: asked about
-/// before it lands. `--accepted` may ship any branch with a worktree.
-fn ship_parts(repo: &Repo, rest: &[String]) -> Res<Vec<Part>> {
-    if rest.iter().any(|a| a == "--accepted") {
-        let linked = git::worktrees(&repo.primary)?
-            .into_iter()
-            .any(|w| w.path != repo.primary);
-        return Ok(if linked {
-            vec![Part::Worktrees]
-        } else {
-            vec![]
-        });
-    }
-    let mut named = None;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "-m" | "--message" => i += 1,
-            a if a.starts_with('-') => {}
-            a => named = named.or(Some(a.to_string())),
-        }
-        i += 1;
-    }
-    match named.or_else(|| git::current_branch(&repo.cwd)) {
-        Some(b) => Ok(removal(repo, &b)?.into_iter().collect()),
-        None => Ok(vec![]),
-    }
-}
-
-/// The removal of `branch`'s worktree, if it has one other than the primary.
-fn removal(repo: &Repo, branch: &str) -> Res<Option<Part>> {
-    Ok(git::worktree_of(&repo.primary, branch)?
-        .filter(|w| *w != repo.primary)
-        .map(Part::Removal))
-}
-
-/// The hooks `update-files` would rewrite: ours, from another version.
-fn stale_hooks(repo: &Repo) -> Res<Vec<Part>> {
-    let mut out = Vec::new();
-    for kind in ["pre-commit", "pre-receive"] {
-        let path = crate::upkeep::hook_path(repo, kind)?;
-        if let Ok(t) = fs::read_to_string(&path)
-            && t.contains(crate::upkeep::HOOK_MARK)
-            && t != crate::upkeep::hook_script(repo, kind)
-        {
-            out.push(Part::Hook(path));
+/// `base` and `args` as one command line to run again, an argument quoted
+/// where a shell would split or expand it.
+pub fn command_line(base: &str, args: &[String]) -> String {
+    let safe = |a: &str| {
+        !a.is_empty()
+            && a.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"/._-=:@+,".contains(&c))
+    };
+    let mut out = base.to_string();
+    for a in args {
+        out.push(' ');
+        match safe(a) {
+            true => out.push_str(a),
+            false => out.push_str(&format!("'{}'", a.replace('\'', r"'\''"))),
         }
     }
-    Ok(out)
+    out
 }
 
-/// `hook install` writes the hook unless it is current; `uninstall` removes it.
-fn hook_parts(repo: &Repo, rest: &[String]) -> Res<Vec<Part>> {
-    let kind = rest.get(1).map_or("pre-commit", |s| s.as_str());
-    if !matches!(kind, "pre-commit" | "pre-receive") {
-        return Ok(vec![]);
+/// Whether `path` is on a read-only mount: asking to write it fails with a
+/// read-only-filesystem error (EROFS), and the path is its own real path, no
+/// symlink in it. This is the test for "5w is confined", which `unwritable`
+/// is not: whoever owns `.git` can take the write bit off a path or put a
+/// directory where a lock goes, and both fail here with a permission error
+/// or not at all; a mount cannot outlive the namespace of whoever made it, so
+/// a caller cannot leave one behind for a 5w run outside it. The safe error
+/// is `false`: a path reached through a symlink, a probe that cannot be
+/// made, or one the permission bits deny before the mount is asked all read
+/// as not confined. A repository on read-only media reads as confined.
+pub fn read_only_mount(path: &Path) -> bool {
+    if fs::canonicalize(path).ok().as_deref() != Some(path) {
+        return false;
     }
-    let path = crate::upkeep::hook_path(repo, kind)?;
-    let have = fs::read_to_string(&path).ok();
-    Ok(match rest.first().map(String::as_str) {
-        Some("install") if have.as_deref() != Some(&crate::upkeep::hook_script(repo, kind)) => {
-            vec![Part::Hook(path)]
-        }
-        Some("uninstall") if have.is_some() => vec![Part::Hooks],
-        _ => vec![],
-    })
+    access_w(path).is_err_and(|e| e.kind() == std::io::ErrorKind::ReadOnlyFilesystem)
 }
 
 /// `path`, or the nearest directory above it that exists: where its making starts.
@@ -201,7 +128,8 @@ unsafe extern "C" {
     fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
 }
 
-/// `access(path, W_OK)`: permission bits and a read-only mount both count.
+/// `access(path, W_OK)`: permission bits and a read-only mount both count, and
+/// a read-only mount fails with EROFS once the bits allow the write.
 #[cfg(unix)]
 fn access_w(path: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
@@ -225,45 +153,139 @@ fn can_write(path: &Path) -> bool {
     access_w(path).is_ok()
 }
 
-/// On a read-only mount, rather than merely without the write bit.
-fn read_only_fs(path: &Path) -> bool {
-    access_w(path).is_err_and(|e| e.kind() == std::io::ErrorKind::ReadOnlyFilesystem)
+/// The first mount point at or under any of `dirs`, which no one can remove: a
+/// sandbox mounts a worktree's own git directory writable inside a read-only
+/// one, and stub files over a project's root.
+fn mount_under(dirs: &[&Path]) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|d| fs::canonicalize(d).ok())
+        .collect();
+    let table = fs::read("/proc/self/mountinfo").ok()?;
+    mount_points(&table).find(|m| dirs.iter().any(|d| m.starts_with(d)))
 }
 
-/// Whether `dir` is itself a mount point, which no one can remove: a sandbox
-/// mounts a worktree's own git directory writable inside a read-only one.
-fn mount_point(dir: &Path) -> bool {
-    let Ok(dir) = fs::canonicalize(dir) else {
-        return false;
-    };
-    let Ok(table) = fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
+/// The mount points `/proc/self/mountinfo` lists: its fifth field.
+fn mount_points(table: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
     table
-        .lines()
-        .filter_map(|l| l.split(' ').nth(4))
-        .any(|m| Path::new(&unescape(m)) == dir)
+        .split(|&b| b == b'\n')
+        .filter_map(|l| l.split(|&b| b == b' ').nth(4))
+        .map(|m| path_of(unescape(m)))
 }
 
-/// A mountinfo path, whose space, tab, newline and backslash are written in octal.
-fn unescape(s: &str) -> String {
-    let b = s.as_bytes();
+#[cfg(unix)]
+fn path_of(bytes: Vec<u8>) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_of(bytes: Vec<u8>) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A mountinfo path, whose space, tab, newline and backslash are written as
+/// `\` and three octal digits; anything else is kept as it is.
+fn unescape(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        let oct = b
+        let byte = b
             .get(i + 1..i + 4)
-            .filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
-        match (b[i], oct) {
-            (b'\\', Some(d)) => {
-                out.push((d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0'));
+            .filter(|d| b[i] == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)))
+            .map(|d| d.iter().fold(0u16, |n, c| n * 8 + u16::from(c - b'0')))
+            .and_then(|n| u8::try_from(n).ok());
+        match byte {
+            Some(c) => {
+                out.push(c);
                 i += 4;
             }
-            (c, _) => {
-                out.push(c);
+            None => {
+                out.push(b[i]);
                 i += 1;
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mountinfo_paths_decode_whole_bytes() {
+        assert_eq!(unescape(br"/a\040b"), b"/a b");
+        assert_eq!(unescape(br"/a\134b"), br"/a\b");
+        // Beyond a byte: kept as written, not a panic.
+        assert_eq!(unescape(br"/a\477"), br"/a\477");
+        assert_eq!(unescape(br"/a\04"), br"/a\04");
+        // Not UTF-8, and still the path it names.
+        let line = b"1 2 0:1 / /x/\\377y rw - tmpfs t rw\n";
+        let got: Vec<_> = mount_points(line).collect();
+        assert_eq!(got, vec![path_of(b"/x/\xffy".to_vec())]);
+        // At or under: the root is a mount point, a scratch directory holds none.
+        if fs::metadata("/proc/self/mountinfo").is_ok() {
+            assert!(mount_under(&[Path::new("/")]).is_some());
+            let fresh = std::env::temp_dir().join(format!("5w-unit-mnt-{}", std::process::id()));
+            fs::create_dir_all(&fresh).unwrap();
+            assert_eq!(mount_under(&[&fresh]), None);
+            let _ = fs::remove_dir(&fresh);
+        }
+    }
+
+    /// A mode set until dropped, restored even when the test fails.
+    struct Mode(PathBuf, u32);
+    impl Mode {
+        fn new(p: &Path, mode: u32) -> Mode {
+            use std::os::unix::fs::PermissionsExt;
+            let was = fs::metadata(p).unwrap().permissions().mode();
+            fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+            Mode(p.to_path_buf(), was)
+        }
+    }
+    impl Drop for Mode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    /// What a caller who owns `.git` can do to it does not read as a read-only mount.
+    #[test]
+    fn a_forged_read_only_git_dir_is_not_a_read_only_mount() {
+        let root = std::env::temp_dir().join(format!("5w-unit-rom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let git = root.join(".git");
+        fs::create_dir_all(git.join("config.lock")).unwrap();
+        fs::write(git.join("config"), "").unwrap();
+        let git = fs::canonicalize(&git).unwrap();
+        let cfg = git.join("config");
+        {
+            let _ro = (Mode::new(&cfg, 0o444), Mode::new(&git, 0o555));
+            assert!(!read_only_mount(&cfg));
+            assert!(!read_only_mount(&git));
+            assert!(!read_only_mount(&git.join("config.lock")));
+        }
+        // A read-only mount, where this system has one, reads as one; but not
+        // through a symlink a caller could plant.
+        let table = fs::read("/proc/self/mountinfo").unwrap_or_default();
+        let ro = table.split(|&b| b == b'\n').find_map(|l| {
+            let f: Vec<&[u8]> = l.split(|&b| b == b' ').collect();
+            let p = path_of(unescape(f.get(4)?));
+            let opts = std::str::from_utf8(f.get(5)?).ok()?;
+            (opts.split(',').any(|o| o == "ro")
+                && p.is_dir()
+                && fs::canonicalize(&p).ok().as_deref() == Some(p.as_path())
+                && access_w(&p).is_err_and(|e| e.kind() == std::io::ErrorKind::ReadOnlyFilesystem))
+            .then_some(p)
+        });
+        if let Some(p) = ro {
+            assert!(read_only_mount(&p), "{}", p.display());
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&p, &link).unwrap();
+            assert!(!read_only_mount(&link));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }

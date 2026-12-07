@@ -158,7 +158,7 @@ fn update_files_refuses_before_writing_when_a_stale_hook_is_read_only() {
     );
     let err = r.refuses(&r.main, &["update-files", "--pin"]);
     assert!(
-        err.contains("pre-commit") && err.contains("outside the sandbox"),
+        err.contains("pre-commit") && err.contains("`5w update-files --pin` where it can be"),
         "{err}"
     );
     assert_eq!(
@@ -177,6 +177,18 @@ fn update_files_refuses_before_writing_when_a_stale_hook_is_read_only() {
         ReadOnly::new(hook.parent().unwrap().into()),
     );
     r.ok(&r.main, &["update-files"]);
+}
+
+/// A hook 5w did not install is refused as such, whether or not the directory takes
+/// a write: uninstalling it was never going to write there.
+#[test]
+fn hook_uninstall_of_a_foreign_hook_says_so_when_the_hooks_directory_is_read_only() {
+    let r = Repo::new("rohookforeign");
+    let hooks = r.main.join(".git/hooks");
+    std::fs::write(hooks.join("pre-commit"), "#!/bin/sh\nexit 0\n").unwrap();
+    let _ro = ReadOnly::new(hooks.clone());
+    let err = r.refuses(&r.main, &["hook", "uninstall"]);
+    assert!(err.contains("is not ours"), "{err}");
 }
 
 #[test]
