@@ -214,6 +214,26 @@ fn wt_link_warns_about_a_linked_path_nothing_ignores() {
     );
 }
 
+#[test]
+fn wt_new_reads_a_worktree_inside_the_checkout_as_its_own() {
+    let r = Repo::new("linkinside");
+    std::fs::write(r.main.join(".worktree-links"), ".cache\n").unwrap();
+    std::fs::write(r.main.join(".cache"), "x\n").unwrap();
+    // The worktree root inside the checkout, which the checkout ignores: asked
+    // of the checkout, everything in a worktree there is ignored.
+    std::fs::write(r.main.join(".git/info/exclude"), "/inside/\n").unwrap();
+    let mut c = Command::new(bin5w());
+    c.args(["wt", "new", "core/thing"]).current_dir(&r.main);
+    env(&mut c, &r.root);
+    let o = c
+        .env("FIVEW_WT_ROOT", r.main.join("inside"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(err.contains("not gitignored: .cache"), "{err}");
+}
+
 /// A repository whose trunk has a submodule `sub`, a worktree `core/thing` with it
 /// checked out and a linked `cache/a`.
 fn worktree_with_submodule(name: &str) -> (Repo, std::path::PathBuf, std::path::PathBuf) {
@@ -318,6 +338,92 @@ fn ship_removes_a_worktree_holding_a_clean_submodule() {
     r.commit_in(&wt, "thing.txt", "done\n");
     r.ok(&r.main, &["ship", "--ff", "core/thing"]);
     assert!(r.main.join("thing.txt").exists());
+    assert!(!wt.exists());
+}
+
+#[test]
+fn submit_and_ship_refuse_uncommitted_files_inside_a_submodule_before_anything_lands() {
+    let (r, wt, _) = worktree_with_submodule("subdirtyship");
+    r.ok(&r.main, &["add", "thing"]);
+    r.commit_in(&wt, "thing.txt", "done\n");
+    let sub = wt.join("sub");
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let edited = |on: bool| std::fs::write(sub.join("f"), if on { "2\n" } else { "1\n" }).unwrap();
+    let staged = |on: bool| {
+        if on {
+            std::fs::write(sub.join("g"), "x\n").unwrap();
+            r.git(&sub, &["add", "g"]);
+        } else {
+            r.git(&sub, &["rm", "-q", "-f", "--cached", "g"]);
+            std::fs::remove_file(sub.join("g")).unwrap();
+        }
+    };
+    let untracked = |on: bool| {
+        if on {
+            std::fs::write(sub.join("u"), "x\n").unwrap();
+        } else {
+            std::fs::remove_file(sub.join("u")).unwrap();
+        }
+    };
+    let cases: [(&str, &dyn Fn(bool)); 3] = [
+        ("edited", &edited),
+        ("staged", &staged),
+        ("untracked", &untracked),
+    ];
+    for (what, set) in cases {
+        set(true);
+        for args in [
+            &["submit", "1", "core/thing"][..],
+            &["ship", "--force", "core/thing"],
+        ] {
+            let err = r.refuses(&r.main, args);
+            assert!(
+                err.contains("has uncommitted files in"),
+                "{what}, 5w {args:?}: {err}"
+            );
+            assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk, "{what}");
+        }
+        assert_eq!(
+            r.git(&r.main, &["for-each-ref", "refs/5w/review"]),
+            "",
+            "{what}: submitted"
+        );
+        set(false);
+    }
+    r.ok(&r.main, &["submit", "1", "core/thing"]);
+}
+
+#[test]
+fn a_submodule_with_its_history_in_the_worktree_is_refused_naming_absorbgitdirs() {
+    let (r, wt, up) = worktree_with_submodule("subgitdir");
+    // Its history in a `.git` directory of its own: --force would delete it.
+    let sub = wt.join("sub");
+    std::fs::remove_dir_all(&sub).unwrap();
+    r.git(&wt, &["clone", "-q", up.to_str().unwrap(), "sub"]);
+    assert!(sub.join(".git").is_dir());
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(
+        err.contains("submodule sub")
+            && err.contains("submodule absorbgitdirs")
+            && !err.contains("--force"),
+        "{err}"
+    );
+    assert!(sub.join(".git/HEAD").exists() && wt.join("cache/a").exists());
+}
+
+#[test]
+fn wt_rm_refuses_a_locked_worktree_before_touching_its_submodules_or_links() {
+    let (r, wt, _) = worktree_with_submodule("sublocked");
+    r.git(&r.main, &["worktree", "lock", wt.to_str().unwrap()]);
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(
+        err.contains("is locked") && err.contains("git worktree unlock"),
+        "{err}"
+    );
+    assert!(wt.join("sub/.git").exists() && wt.join("sub/f").exists());
+    assert!(wt.join("cache/a").exists(), "links were stripped");
+    r.git(&r.main, &["worktree", "unlock", wt.to_str().unwrap()]);
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
     assert!(!wt.exists());
 }
 
@@ -444,7 +550,10 @@ fn a_worktree_symlinked_outside_the_repository_is_never_its_work_tree() {
         assert_eq!(r.git(&r.main, &["rev-parse", "core/b"]), b, "{err}");
     }
     let err = r.refuses(&r.main, &["wt", "rm", "core/b"]);
-    assert!(err.contains("leads through a symlink"), "{err}");
+    assert!(
+        err.contains("leads through a symlink; `git worktree repair` if you moved it"),
+        "{err}"
+    );
 }
 
 #[test]

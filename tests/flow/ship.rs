@@ -739,6 +739,83 @@ fn a_sync_never_opens_a_submodule_through_a_gitfile_naming_another_repository() 
 }
 
 #[test]
+fn a_refused_sync_puts_the_branch_back_without_recursing_into_a_submodule() {
+    let r = Repo::new("syncrecurse");
+    let sub_at = |dir: &Path, sha: &str| {
+        r.git(&dir.join("sub"), &["checkout", "-q", sha]);
+        r.git(dir, &["add", "sub"]);
+    };
+    let up = r.root.join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    r.git(&up, &["init", "-q", "-b", "main"]);
+    r.commit_in(&up, "f", "1\n");
+    let first = r.git(&up, &["rev-parse", "HEAD"]);
+    r.commit_in(&up, "f", "2\n");
+    let second = r.git(&up, &["rev-parse", "HEAD"]);
+    let file = ["-c", "protocol.file.allow=always", "submodule"];
+    let mut add = file.to_vec();
+    add.extend(["add", "-q", up.to_str().unwrap(), "sub"]);
+    r.git(&r.main, &add);
+    sub_at(&r.main, &first);
+    std::fs::write(r.main.join("g"), TEN).unwrap();
+    r.git(&r.main, &["add", "g"]);
+    r.git(&r.main, &["commit", "-qm", "add sub"]);
+    r.ok(&r.main, &["add", "feature"]);
+    r.ok(&r.main, &["wt", "new", "f/a"]);
+    let wt = r.wt("f/a");
+    let mut init = file.to_vec();
+    init.extend(["update", "-q", "--init", "sub"]);
+    r.git(&wt, &init);
+    r.commit_in(&wt, "g", TEN_X);
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["accept", "1"]);
+    let before = r.git(&r.main, &["rev-parse", "f/a"]);
+    // The trunk moves the submodule on and changes the reviewed context, so
+    // the rebase is clean but refused, and the reset back changes the gitlink.
+    sub_at(&r.main, &second);
+    std::fs::write(r.main.join("g"), TEN.replace("7\n", "77\n")).unwrap();
+    r.git(&r.main, &["commit", "-qam", "neighbour, sub on"]);
+    // The owner's config recurses into submodules.
+    r.git(&r.main, &["config", "submodule.recurse", "true"]);
+    // Once the rebase is done, the caller points the worktree's submodule at
+    // a repository of theirs (a hook stands in for the swap).
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    let hooks = r.git(
+        &r.main,
+        &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+    );
+    let hook = Path::new(&hooks).join("post-rewrite");
+    assert!(!hook.exists());
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nprintf 'gitdir: {}\\n' > '{}'\n",
+            evil.join(".git").display(),
+            wt.join("sub/.git").display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let args = ["ship", "f/a", "--sync"];
+    let o = r.cli(&r.main, &args);
+    let err = refusal(&o, &args);
+    assert!(
+        std::fs::read_to_string(wt.join("sub/.git"))
+            .unwrap()
+            .contains("evil"),
+        "the rebase never finished: {err}"
+    );
+    assert!(
+        !marker.exists(),
+        "git ran inside the repository the submodule's gitfile names: {err}"
+    );
+    assert!(err.contains("f/a is back at"), "{err}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "f/a"]), before);
+}
+
+#[test]
 fn a_stacked_branch_changed_after_review_is_refused_once_its_parent_landed() {
     let r = Repo::new("stackdrift");
     r.ok(&r.main, &["add", "bottom"]);
