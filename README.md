@@ -38,6 +38,23 @@ a server) removes the hooks. Also left behind: worktrees under `worktrees.root` 
 `../<repo>-wt`), and git config from `5w wt setup` (`rebase.updateRefs`, `git-town.*` when git-town
 is present) and per branch (`git-town-branch.<b>.parent` / `.branchtype`).
 
+**Which repository 5w runs in.** Git finds a repository through files — a `.git` directory or
+gitfile in the directory it runs in or any above it — that whoever writes the checkout can write: a
+worktree's gitfile pointed at another repository with `core.fsmonitor` set would have every
+`git status` there run that repository's command. So 5w lets git discover a repository once, to
+name it, and every git call after that names its git directory and work tree outright. A linked
+worktree's git directory is the `<common>/worktrees/<id>` whose `gitdir` file links back to the
+worktree's path, never the one the worktree's own `.git` names; a submodule is read through the git
+directory git keeps for it under its worktree's (`modules/<name>`), never the one its `.git` names.
+A main git directory holding a `commondir` file, which has git read another repository's config, is
+refused. Where 5w runs for a caller you do not trust with your account (an agent let out of its
+sandbox for this one command), keep an allowlist in `~/.config/5w/repos` (`$XDG_CONFIG_HOME/5w/repos`
+where that is set): one repository a line, its directory or its git directory, absolute or under
+`~/`, `#` for comments. While the file exists 5w runs only in the repositories it names, and refuses
+any other in one line naming the file — so a `.git` planted in a directory the caller runs it from,
+or a gitfile naming one, is refused rather than used. Without the file every repository is allowed,
+as before. Write it by hand: no 5w command writes it, `init` included.
+
 ## The file
 
 ```
@@ -1069,8 +1086,13 @@ set `worktrees.install` to run a real install per worktree.
 `wt rm` (and the removal at the end of `ship`, and `wt prune`) takes a worktree holding checked-out submodules, which
 git itself refuses to remove: it checks first, recursively into nested submodules (named `sub/inner`), that each submodule has no uncommitted or untracked
 files and no commit that no remote-tracking ref holds (the gitlink the branch records does not count,
-since the branch outlives the worktree), then deinits them, drops the worktree's copy of their git
-directories and removes it. Otherwise it refuses in one line naming the submodule, with the links
+since the branch outlives the worktree), then removes each one's `.git`, drops the worktree's copy of their git
+directories and removes it. Each is read through the git directory git keeps for it under the
+worktree's (`modules/<name>`), never the one its own `.git` names, and not with `git submodule deinit`,
+which runs git inside each submodule wherever that `.git` points; a submodule whose history sits in a
+`.git` directory inside the worktree is not read at all, and refuses like one with work in it.
+For the same reason a worktree's own status (`submit`, `ship`, `wt rm`) counts a submodule by the commit it has
+checked out, not by uncommitted files inside it. Otherwise it refuses in one line naming the submodule, with the links
 still in place; `wt prune` instead lists such a worktree as kept, naming the submodule, and removes
 the rest. `--force` discards both the files and those commits (they stay in the object store
 until git prunes them, but nothing names them). A worktree that only needs a submodule's files can

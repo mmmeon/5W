@@ -320,3 +320,62 @@ fn ship_removes_a_worktree_holding_a_clean_submodule() {
     assert!(r.main.join("thing.txt").exists());
     assert!(!wt.exists());
 }
+
+/// Point the `.git` gitfile at `dir` at another repository, as anyone who can
+/// write the checkout can.
+fn repoint(dir: &std::path::Path, to: &std::path::Path) {
+    std::fs::write(
+        dir.join(".git"),
+        format!("gitdir: {}\n", to.join(".git").display()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_worktree_gitfile_naming_another_repository_is_never_followed() {
+    let r = Repo::new("gitfile");
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    r.commit_in(&wt, "thing.txt", "1\n");
+    r.ok(&r.main, &["wt", "new", "core/gone"]);
+    let gone = r.wt("core/gone");
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    repoint(&wt, &evil);
+    repoint(&gone, &evil);
+    for args in [
+        &["submit", "1", "core/thing"][..],
+        &["doctor"],
+        &["wt", "ls"],
+        &["wt", "prune", "--yes"],
+        &["wt", "rm", "core/gone"],
+        &["ship", "--force", "core/thing"],
+    ] {
+        let o = r.cli(&r.main, args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_ne!(o.status.code(), Some(101), "5w {args:?} panicked: {err}");
+        assert!(
+            !marker.exists(),
+            "5w {args:?} ran git in the repository a gitfile names: {err}"
+        );
+    }
+}
+
+#[test]
+fn wt_rm_never_runs_git_in_the_repository_a_submodule_gitfile_names() {
+    let (r, wt, _) = worktree_with_submodule("subgitfile");
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    repoint(&wt.join("sub"), &evil);
+    let o = r.cli(&r.main, &["wt", "rm", "core/thing"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!marker.exists(), "{err}");
+    r.ok(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(!marker.exists());
+    assert!(!wt.exists());
+    assert!(
+        evil.join("evil").exists(),
+        "the other repository's files were touched"
+    );
+}

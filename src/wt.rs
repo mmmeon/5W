@@ -610,7 +610,7 @@ fn worktree_blocker(repo: &Repo, dir: &Path) -> Option<String> {
     if git::dirty(dir).unwrap_or(true) {
         return Some(format!("uncommitted or untracked files in {}", tilde(dir)));
     }
-    match git::populated_submodules(dir).and_then(|s| submodule_blocker(dir, &s)) {
+    match git::submodules(dir).and_then(|s| submodule_blocker(&s)) {
         Err(e) => return Some(e),
         Ok(Some((path, why))) => return Some(format!("submodule {path} has {why}")),
         Ok(None) => {}
@@ -857,42 +857,54 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
 }
 
 /// The first submodule with uncommitted or untracked files or commits no remote has, with the reason.
-fn submodule_blocker(dir: &Path, subs: &[String]) -> Res<Option<(String, &'static str)>> {
-    for path in subs {
-        let sub = dir.join(path);
-        if git::dirty(&sub)? {
-            return Ok(Some((path.clone(), "uncommitted or untracked files")));
+/// Each is read through the git directory git keeps for it under the worktree's
+/// own, never the one its `.git` names; one with its history inside the
+/// worktree is not read at all.
+fn submodule_blocker(subs: &[git::Sub]) -> Res<Option<(String, &'static str)>> {
+    for sub in subs {
+        if !sub.has_git_dir() {
+            return Ok(Some((
+                sub.path.clone(),
+                "its git directory inside the worktree",
+            )));
         }
-        if !git::only_here(&sub)?.is_empty() {
-            return Ok(Some((path.clone(), "commits no remote has")));
+        if git::sub_dirty(sub)? {
+            return Ok(Some((sub.path.clone(), "uncommitted or untracked files")));
+        }
+        if git::sub_only_here(sub)? {
+            return Ok(Some((sub.path.clone(), "commits no remote has")));
         }
         // Removing the worktree takes the nested submodules' git dirs with it.
-        let nested = git::populated_submodules(&sub)?;
-        if let Some((inner, why)) = submodule_blocker(&sub, &nested)? {
-            return Ok(Some((format!("{path}/{inner}"), why)));
+        if let Some(found) = submodule_blocker(&git::nested(sub)?)? {
+            return Ok(Some(found));
         }
     }
     Ok(None)
 }
 
-/// Deinit the submodules checked out in `dir` and drop the worktree's copies of
-/// them. Unless `force`, a submodule with uncommitted or untracked files, or with
-/// commits no remote-tracking ref holds, refuses the lot.
+/// Take the submodules checked out in `dir` out of it and drop the worktree's
+/// copies of their histories. Unless `force`, a submodule with uncommitted or
+/// untracked files, or with commits no remote-tracking ref holds, refuses the lot.
 /// Force discards both: the submodule's working files and any such commits (they
 /// stay in the object store until git prunes them, but no ref names them).
+///
+/// Not `git submodule deinit`: it runs git inside each submodule, in whatever
+/// repository that submodule's `.git` names.
 fn drop_submodules(dir: &Path, branch: &str, force: bool) -> Res<()> {
-    let subs = git::populated_submodules(dir)?;
+    let subs = git::submodules(dir)?;
     if subs.is_empty() {
         return Ok(());
     }
-    if !force && let Some((path, why)) = submodule_blocker(dir, &subs)? {
+    if !force && let Some((path, why)) = submodule_blocker(&subs)? {
         bail!(
             "submodule {path} in {} has {why}; push or clean them, or `5w wt rm {branch} --force` to discard them",
             dir.display()
         );
     }
-    git::submodule_deinit_all(dir, force)?;
-    let modules = Path::new(&git::worktree_git_dir(dir)?).join("modules");
+    for sub in &subs {
+        git::unpopulate(sub)?;
+    }
+    let modules = git::worktree_git_dir(dir)?.join("modules");
     if modules.exists() {
         std::fs::remove_dir_all(&modules).map_err(|e| format!("{}: {e}", modules.display()))?;
     }

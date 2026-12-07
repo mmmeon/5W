@@ -676,3 +676,24 @@ fn audit_counts_a_default_ships_folded_landing_as_5ws_own() {
     let out = r.ok(&r.main, &["audit"]);
     assert!(out.contains("outside 0 queue commits"), "{out}");
 }
+
+#[test]
+fn audit_reads_the_queue_as_committed_not_through_a_textconv_driver() {
+    let r = Repo::new("audittextconv");
+    r.ok(&r.main, &["add", "a task"]);
+    // A driver the repository's config defines, which a committed
+    // .gitattributes can select for the queue.
+    let marker = r.root.join("textconv-ran");
+    r.git(
+        &r.main,
+        &[
+            "config",
+            "diff.fake.textconv",
+            &format!("touch '{}'; cat", marker.display()),
+        ],
+    );
+    attributes(&r, "TASKS.md diff=fake\n");
+    r.ok(&r.main, &["add", "another task"]);
+    let out = r.ok(&r.main, &["audit"]);
+    assert!(!marker.exists(), "{out}");
+}
