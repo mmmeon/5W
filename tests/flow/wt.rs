@@ -518,6 +518,23 @@ fn wt_rm_removes_a_worktree_holding_clean_submodules() {
 }
 
 #[test]
+fn wt_rm_drops_the_record_of_a_worktree_whose_folder_is_gone() {
+    let r = Repo::new("gonewt");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.ok(&r.main, &["wt", "new", "s/b"]);
+    let (a, b) = (r.wt("s/a"), r.wt("s/b"));
+    std::fs::remove_dir_all(&a).unwrap();
+    std::fs::remove_dir_all(&b).unwrap();
+    let out = r.ok(&r.main, &["wt", "rm", "s/a"]);
+    assert!(out.contains("already gone"), "{out}");
+    let list = r.git(&r.main, &["worktree", "list"]);
+    assert!(!list.contains(&*a.to_string_lossy()), "{list}");
+    // Only that branch's record: the other stale one stays for its own rm.
+    assert!(list.contains(&*b.to_string_lossy()), "{list}");
+    assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "  s/a");
+}
+
+#[test]
 fn wt_rm_refuses_a_submodule_commit_no_remote_has() {
     let (r, wt, _) = worktree_with_submodule("subunpushed");
     r.commit_in(&wt.join("sub"), "f", "2\n");

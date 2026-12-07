@@ -1080,6 +1080,11 @@ skip the checkout: have `worktrees.install` export them, e.g.
 A worktree that a running agent's sandbox has mounted cannot be deleted until that agent ends:
 `wt rm`, `wt prune` and `ship` say so in one line instead of git's "Device or resource busy".
 
+A worktree whose folder was deleted without git (an agent's worktree cleaned up when the agent
+ended) is still listed by git as prunable. `wt rm <branch>` drops just that branch's record, says so,
+and keeps the branch; `git worktree prune` would drop every stale record at once. `wt prune` leaves
+such a worktree alone.
+
 Stacking records the parent in git-town's own config keys, so `git town sync` and friends work on
 these branches when git-town is installed, and nothing requires it when it is not. `5w wt setup`
 configures both. `wt new` records the branch checked out where you run it, so stack from inside the

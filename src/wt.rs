@@ -973,6 +973,16 @@ pub fn remove(repo: &Repo, branch: &str, force: bool) -> Res<()> {
     if dir == repo.primary {
         bail!("{branch} is checked out in the primary worktree");
     }
+    // Its folder deleted without git (an agent's worktree cleaned up): nothing in it to
+    // lose, so drop just this record; `git worktree prune` would drop every stale one.
+    if !dir.exists() {
+        git::worktree_remove(&repo.primary, &dir, false)?;
+        println!(
+            "wt: {} was already gone; dropped its record (branch {branch} kept)",
+            dir.display()
+        );
+        return Ok(());
+    }
     // Ask before stripping links: a refused removal must leave a usable worktree.
     if !force && git::dirty(&dir)? {
         bail!(
