@@ -39,7 +39,7 @@ pub fn dir() -> Option<PathBuf> {
 
 /// Refuse a symlink in place of `d` or its reports directory: a report written,
 /// read or removed through one lands wherever it points.
-fn refuse_linked(d: &Path) -> Res<()> {
+pub(crate) fn refuse_linked(d: &Path) -> Res<()> {
     crate::util::refuse_link(d)?;
     crate::util::refuse_link(&d.join("reports"))
 }
@@ -206,7 +206,7 @@ pub fn run(args: &[String]) -> Res<()> {
                 println!("(no reports)");
             }
             for (i, p) in all.iter().enumerate() {
-                let text = fs::read_to_string(p).unwrap_or_default();
+                let text = crate::util::read_nofollow(p).unwrap_or_default();
                 let sent = if text.contains("\nSent: ") {
                     " (sent)"
                 } else {
@@ -219,7 +219,7 @@ pub fn run(args: &[String]) -> Res<()> {
         Some("show") => {
             print!(
                 "{}",
-                fs::read_to_string(pick(&d, args.get(1))?).map_err(|e| e.to_string())?
+                crate::util::read_nofollow(&pick(&d, args.get(1))?).map_err(|e| e.to_string())?
             );
             Ok(())
         }
@@ -261,7 +261,8 @@ fn create(d: &Path, args: &[String]) -> Res<()> {
         body += &format!("\n## Expected\n\n{e}\n");
     }
     let last = d.join("last-failure.md");
-    if attach_last && let Ok(l) = fs::read_to_string(&last) {
+    // Never through a symlink: the record would quote what it points at.
+    if attach_last && let Ok(l) = crate::util::read_nofollow(&last) {
         body += &format!("\n## Last failure 5w recorded\n\n{l}");
     }
     body += &format!("\n## Environment\n\n{}- reported: {stamp}\n", environment());
@@ -300,7 +301,7 @@ fn create(d: &Path, args: &[String]) -> Res<()> {
 
 fn send(d: &Path, args: &[String]) -> Res<()> {
     let path = pick(d, args.first())?;
-    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = crate::util::read_nofollow(&path).map_err(|e| e.to_string())?;
     let repo = std::env::var("FIVEW_ISSUES").unwrap_or_else(|_| DEFAULT_REPO.to_string());
     let title = title_of(&text);
     let body = text
