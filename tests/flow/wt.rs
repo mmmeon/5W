@@ -712,6 +712,220 @@ fn wt_rm_refuses_a_locked_worktree_before_touching_its_submodules_or_links() {
     assert!(!wt.exists());
 }
 
+/// `5w submit` of a worktree with a change of its own, a submodule being
+/// whatever the caller made of it first.
+fn submit_with(name: &str, setup: &dyn Fn(&Repo, &std::path::Path)) -> Result<String, String> {
+    let (r, wt, _) = worktree_with_submodule(name);
+    r.ok(&r.main, &["add", "thing"]);
+    r.commit_in(&wt, "thing.txt", "done\n");
+    setup(&r, &wt);
+    let o = r.cli(&r.main, &["submit", "1", "core/thing"]);
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    if o.status.success() {
+        Ok(out)
+    } else {
+        Err(out)
+    }
+}
+
+#[test]
+fn submit_honours_a_submodules_ignore_setting() {
+    // (where it is set, key, value, what is done in the submodule, submits)
+    let cases: [(&str, &str, &str, &str, bool); 8] = [
+        (
+            "config",
+            "submodule.sub.ignore",
+            "untracked",
+            "untracked",
+            true,
+        ),
+        (
+            "config",
+            "submodule.sub.ignore",
+            "untracked",
+            "edited",
+            false,
+        ),
+        ("config", "submodule.sub.ignore", "dirty", "edited", true),
+        ("config", "submodule.sub.ignore", "dirty", "untracked", true),
+        ("config", "submodule.sub.ignore", "all", "edited", true),
+        (
+            "gitmodules",
+            "submodule.sub.ignore",
+            "untracked",
+            "untracked",
+            true,
+        ),
+        ("config", "diff.ignoreSubmodules", "all", "edited", true),
+        ("config", "submodule.sub.ignore", "none", "untracked", false),
+    ];
+    for (i, (place, key, value, what, submits)) in cases.into_iter().enumerate() {
+        let got = submit_with(&format!("subignore{i}"), &|r, wt| {
+            if place == "gitmodules" {
+                r.git(wt, &["config", "-f", ".gitmodules", key, value]);
+                r.git(wt, &["commit", "-qam", "ignore"]);
+            } else {
+                r.git(wt, &["config", key, value]);
+            }
+            let sub = wt.join("sub");
+            if what == "edited" {
+                std::fs::write(sub.join("f"), "2\n").unwrap();
+            } else {
+                std::fs::write(sub.join("build.o"), "x\n").unwrap();
+            }
+        });
+        match (got, submits) {
+            (Ok(_), true) => {}
+            (Err(e), false) => assert!(e.contains("has uncommitted files in"), "{i}: {e}"),
+            (Ok(o), false) => panic!("case {i} ({place} {key}={value}, {what}) submitted: {o}"),
+            (Err(e), true) => panic!("case {i} ({place} {key}={value}, {what}) refused: {e}"),
+        }
+    }
+}
+
+#[test]
+fn an_untracked_socket_in_a_submodule_blocks_nothing() {
+    let (r, wt, _) = worktree_with_submodule("subsocket");
+    // A device bind-mounted over a stub path reads the same: untracked, and
+    // never recordable.
+    let sock = wt.join("sub/s.sock");
+    let Ok(_l) = std::os::unix::net::UnixListener::bind(&sock) else {
+        eprintln!("skipped: this environment forbids creating a socket");
+        return;
+    };
+    assert!(
+        r.git(&wt.join("sub"), &["status", "--porcelain"])
+            .contains("s.sock")
+    );
+    r.ok(&r.main, &["add", "thing"]);
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&r.main, &["submit", "1", "core/thing"]);
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
+}
+
+/// The submodule `sub` of `wt` with its history in a `.git` directory of its
+/// own; the git directory git kept for it is left or taken away.
+fn in_tree_history(
+    name: &str,
+    keep_modules: bool,
+) -> (Repo, std::path::PathBuf, std::path::PathBuf) {
+    let (r, wt, up) = worktree_with_submodule(name);
+    let sub = wt.join("sub");
+    std::fs::remove_dir_all(&sub).unwrap();
+    r.git(&wt, &["clone", "-q", up.to_str().unwrap(), "sub"]);
+    assert!(sub.join(".git").is_dir());
+    let gd = r.git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    let modules = std::path::PathBuf::from(gd).join("modules/sub");
+    assert!(modules.is_dir());
+    if !keep_modules {
+        std::fs::remove_dir_all(&modules).unwrap();
+    }
+    (r, wt, modules)
+}
+
+#[test]
+fn wt_rm_force_never_deletes_a_history_kept_inside_the_worktree() {
+    for keep_modules in [true, false] {
+        let (r, wt, _) = in_tree_history(&format!("subforce{keep_modules}"), keep_modules);
+        let sub = wt.join("sub");
+        std::fs::write(sub.join("unpushed"), "x\n").unwrap();
+        for args in [
+            &["wt", "rm", "core/thing", "--force"][..],
+            &["wt", "rm", "core/thing"],
+        ] {
+            let err = r.refuses(&r.main, args);
+            assert!(
+                err.contains("submodule sub") && err.contains("absorbgitdirs"),
+                "{keep_modules}: {err}"
+            );
+            assert!(
+                sub.join(".git/HEAD").exists() && wt.join("cache/a").exists(),
+                "{keep_modules}: {args:?} deleted the history or stripped links"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_absorbgitdirs_advice_fits_each_state_and_works() {
+    // The git directory git kept is still there: absorbgitdirs would refuse.
+    let (r, wt, modules) = in_tree_history("absorbtaken", true);
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(
+        err.contains("already exists") && err.contains(&*modules.to_string_lossy()),
+        "{err}"
+    );
+    let moved = modules.with_file_name("stale");
+    std::fs::rename(&modules, &moved).unwrap();
+    r.git(&wt, &["submodule", "absorbgitdirs"]);
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
+    // Nothing kept: the plain advice, which works.
+    let (r, wt, _) = in_tree_history("absorbfree", false);
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(
+        err.contains("absorbgitdirs` first") && !err.contains("already exists"),
+        "{err}"
+    );
+    r.git(&wt, &["submodule", "absorbgitdirs"]);
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
+}
+
+#[test]
+fn a_gitfile_with_no_kept_directory_is_named_and_its_fix_works() {
+    let (r, wt, _) = worktree_with_submodule("gitfilebare");
+    let gd = r.git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    std::fs::remove_dir_all(std::path::Path::new(&gd).join("modules")).unwrap();
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(
+        err.contains("submodule sub")
+            && err.contains("gitfile")
+            && err.contains("submodule update --init")
+            && !err.contains("a .git directory"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(wt.join("sub")).unwrap();
+    r.git(
+        &wt,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "-q",
+            "--init",
+            "sub",
+        ],
+    );
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
+}
+
+#[test]
+fn ship_refuses_a_locked_worktree_before_the_trunk_moves() {
+    let r = Repo::new("shiplocked");
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.git(&r.main, &["worktree", "lock", wt.to_str().unwrap()]);
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let err = r.refuses(&r.main, &["ship", "core/thing"]);
+    assert!(
+        err.contains("is locked") && err.contains("git worktree unlock"),
+        "{err}"
+    );
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    assert!(!r.main.join("thing.txt").exists());
+}
+
 /// Point the `.git` gitfile at `dir` at another repository, as anyone who can
 /// write the checkout can.
 fn repoint(dir: &std::path::Path, to: &std::path::Path) {

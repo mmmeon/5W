@@ -981,6 +981,12 @@ pub fn dirty(dir: &Path) -> Res<bool> {
             no_sub_status(dir),
         ],
     )?;
+    Ok(recordable_change(&out, dir))
+}
+
+/// Whether `status --porcelain -z --untracked-files=all` output, for the work
+/// tree `dir`, lists a change git can record.
+fn recordable_change(out: &str, dir: &Path) -> bool {
     let mut entries = out.split('\0').filter(|e| !e.is_empty());
     while let Some(e) = entries.next() {
         let (code, path) = e.split_at(e.len().min(3));
@@ -988,10 +994,10 @@ pub fn dirty(dir: &Path) -> Res<bool> {
             entries.next(); // the path it was renamed or copied from
         }
         if !(code == "?? " && unrecordable(&dir.join(path))) {
-            return Ok(true);
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
 /// A device, FIFO or socket, not followed through a symlink.
@@ -1757,6 +1763,11 @@ pub struct Sub {
     /// `None` when git keeps none there: its `.git` is a directory of its own
     /// inside the worktree, which nothing here reads.
     git_dir: Option<PathBuf>,
+    /// Where git would keep it, whether or not anything is there.
+    kept: Option<PathBuf>,
+    /// The `ignore` the repository asks of it: `submodule.<name>.ignore` in its
+    /// config, else `.gitmodules`, else `diff.ignoreSubmodules`.
+    ignore: Option<String>,
 }
 
 impl Sub {
@@ -1808,6 +1819,15 @@ fn subs_in(root: &Path, top: &Path, git_dir: &Path, prefix: &str) -> Res<Vec<Sub
     }
     let names = module_names(&at, top);
     let out = String::from_utf8_lossy(&out);
+    let diff_ignore = raw_at(
+        &at,
+        &["config", "--get", "diff.ignoreSubmodules"],
+        &[],
+        None,
+    )
+    .ok()
+    .filter(|(ok, _, _)| *ok)
+    .map(|(_, o, _)| String::from_utf8_lossy(&o).trim().to_string());
     let mut v = Vec::new();
     for path in gitlinks(&out) {
         let work_tree = top.join(path);
@@ -1816,11 +1836,19 @@ fn subs_in(root: &Path, top: &Path, git_dir: &Path, prefix: &str) -> Res<Vec<Sub
         };
         // A `.git` directory holds the submodule's own history and state; the
         // kept one, if any, is not what is checked out there.
+        let kept = kept_git_dir(git_dir, &names, path);
+        let name = names
+            .iter()
+            .find(|(_, p)| p == path)
+            .map_or(path, |(n, _)| n.as_str());
+        let ignore = module_ignore(&at, top, name).or_else(|| diff_ignore.clone());
         v.push(Sub {
             path: format!("{prefix}{path}"),
             root: root.to_path_buf(),
             work_tree,
-            git_dir: kept_git_dir(git_dir, &names, path).filter(|k| !m.is_dir() && k.is_dir()),
+            git_dir: kept.clone().filter(|k| !m.is_dir() && k.is_dir()),
+            kept,
+            ignore,
         });
     }
     Ok(v)
@@ -1832,6 +1860,21 @@ fn gitlinks(out: &str) -> impl Iterator<Item = &str> {
         let (meta, path) = e.split_once('\t')?;
         meta.starts_with("160000 ").then_some(path)
     })
+}
+
+/// The `ignore` setting of the submodule `name`: the repository's config, which
+/// overrides `.gitmodules`.
+fn module_ignore(at: &Loc, top: &Path, name: &str) -> Option<String> {
+    let key = format!("submodule.{name}.ignore");
+    let gitmodules = top.join(".gitmodules").to_string_lossy().into_owned();
+    let get = |args: &[&str]| {
+        raw_at(at, args, &[], None)
+            .ok()
+            .filter(|(ok, _, _)| *ok)
+            .map(|(_, o, _)| String::from_utf8_lossy(&o).trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    get(&["config", "--get", &key]).or_else(|| get(&["config", "-f", &gitmodules, "--get", &key]))
 }
 
 /// Each submodule's (name, path) as the work tree's `.gitmodules` gives them.
@@ -1939,31 +1982,57 @@ fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
     Ok(())
 }
 
-/// Whether a submodule has uncommitted or untracked files of its own.
+/// Whether a submodule has uncommitted or untracked files of its own, other
+/// than an untracked device, FIFO or socket (`dirty`).
 pub fn sub_dirty(sub: &Sub) -> Res<bool> {
+    sub_status(sub, true)
+}
+
+fn sub_status(sub: &Sub, untracked: bool) -> Res<bool> {
+    let flag = if untracked {
+        "--untracked-files=all"
+    } else {
+        "--untracked-files=no"
+    };
     let (ok, out, err) = raw_at(
         &sub.at()?,
-        &["status", "--porcelain", "--ignore-submodules=dirty"],
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            flag,
+            "--ignore-submodules=dirty",
+        ],
         &[],
         None,
     )?;
     if !ok {
         return Err(format!("git status in {}: {}", sub.path, err.trim()));
     }
-    Ok(!out.is_empty())
+    Ok(recordable_change(
+        &String::from_utf8_lossy(&out),
+        &sub.work_tree,
+    ))
 }
 
 /// `dirty`, and uncommitted or untracked files inside a submodule checked out
 /// in the worktree at `dir`, nested ones included — each read through the git
 /// directory git keeps for it (`sub_dirty`). One whose history sits in a `.git`
 /// directory inside the worktree is not read at all: refused, naming the fix.
+/// A submodule the repository asks to ignore is looked at as git's own status
+/// would: `all` or `dirty` not at all, `untracked` without its untracked files.
 pub fn dirty_deep(dir: &Path) -> Res<bool> {
     fn any(subs: &[Sub]) -> Res<bool> {
         for sub in subs {
             if !sub.has_git_dir() {
                 return Err(absorb_fix(sub));
             }
-            if sub_dirty(sub)? || any(&nested(sub)?)? {
+            let own = match sub.ignore.as_deref() {
+                Some("all" | "dirty") => continue,
+                Some("untracked") => sub_status(sub, false)?,
+                _ => sub_dirty(sub)?,
+            };
+            if own || any(&nested(sub)?)? {
                 return Ok(true);
             }
         }
@@ -1972,15 +2041,31 @@ pub fn dirty_deep(dir: &Path) -> Res<bool> {
     Ok(dirty(dir)? || any(&submodules(dir)?)?)
 }
 
-/// The refusal for a submodule whose history sits in a `.git` directory inside
-/// its worktree, which 5w does not read: git moves it under the worktree's own.
+/// The refusal for a submodule whose history 5w cannot read through the git
+/// directory git keeps for it: in a `.git` directory inside its worktree, or
+/// behind a gitfile with nothing kept to read. Names the state and the fix.
 pub fn absorb_fix(sub: &Sub) -> String {
-    format!(
-        "submodule {} keeps its history in a .git directory inside {}, which 5w does not read; `git -C {} submodule absorbgitdirs` first",
-        sub.path,
-        sub.root.display(),
-        sub.root.display()
-    )
+    let root = sub.root.display();
+    let kept = sub.kept.as_ref().map(|k| k.display().to_string());
+    let in_tree = sub.work_tree.join(".git").is_dir();
+    match (in_tree, kept) {
+        (true, Some(k)) if Path::new(&k).exists() => format!(
+            "submodule {} keeps its history in a .git directory inside {root}, and {k} already exists, so `git submodule absorbgitdirs` would fail; move one of them away (the stale one), then `git -C {root} submodule absorbgitdirs`",
+            sub.path
+        ),
+        (true, _) => format!(
+            "submodule {} keeps its history in a .git directory inside {root}, which 5w does not read; `git -C {root} submodule absorbgitdirs` first",
+            sub.path
+        ),
+        (false, k) => format!(
+            "submodule {}: its .git is a gitfile but git keeps no directory at {}, so there is nothing to read and `absorbgitdirs` changes nothing; remove {}/{} and `git -C {root} submodule update --init {}`",
+            sub.path,
+            k.as_deref().unwrap_or("modules/<name>"),
+            root,
+            sub.path,
+            sub.path
+        ),
+    }
 }
 
 /// Commits a submodule has that only it has: reachable from HEAD or a local

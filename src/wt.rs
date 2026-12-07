@@ -935,7 +935,7 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
 /// Each is read through the git directory git keeps for it under the worktree's
 /// own, never the one its `.git` names; one with its history inside the
 /// worktree is not read at all, and refused naming the fix rather than
-/// `--force`, which would delete that history.
+/// `--force`, which would delete that history (`kept_history`).
 fn submodule_blocker(subs: &[git::Sub]) -> Res<Option<(String, &'static str)>> {
     for sub in subs {
         if !sub.has_git_dir() {
@@ -955,13 +955,28 @@ fn submodule_blocker(subs: &[git::Sub]) -> Res<Option<(String, &'static str)>> {
     Ok(None)
 }
 
+/// Refuse a submodule, nested ones included, without a git directory kept for it
+/// under the worktree's own: a history in a `.git` directory inside the worktree
+/// may exist nowhere else, so not even `--force` deletes it.
+fn kept_history(subs: &[git::Sub]) -> Res<()> {
+    for sub in subs {
+        if !sub.has_git_dir() {
+            return Err(git::absorb_fix(sub));
+        }
+        kept_history(&git::nested(sub)?)?;
+    }
+    Ok(())
+}
+
 /// The submodules checked out in `dir`, which go before the worktree can. Unless
 /// `force`, a submodule with uncommitted or untracked files, or with commits no
 /// remote-tracking ref holds, refuses the lot. Force discards both: the
 /// submodule's working files and any such commits (they stay in the object store
-/// until git prunes them, but no ref names them).
+/// until git prunes them, but no ref names them) — never a history in a `.git`
+/// directory inside the worktree.
 fn submodules_to_drop(dir: &Path, branch: &str, force: bool) -> Res<Vec<git::Sub>> {
     let subs = git::submodules(dir)?;
+    kept_history(&subs)?;
     if !force && let Some((path, why)) = submodule_blocker(&subs)? {
         bail!(
             "submodule {path} in {} has {why}; push or clean them, or `5w wt rm {branch} --force` to discard them",
@@ -991,6 +1006,19 @@ fn drop_submodules(dir: &Path, subs: &[git::Sub]) -> Res<()> {
     Ok(())
 }
 
+/// Refuse a locked worktree: git does, but only once its submodules are gone,
+/// and after `ship` has landed.
+pub fn refuse_locked(dir: &Path) -> Res<()> {
+    if git::worktree_git_dir(dir)?.join("locked").exists() {
+        bail!(
+            "{} is locked; `git worktree unlock {}` first",
+            dir.display(),
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
 pub fn remove(repo: &Repo, branch: &str, force: bool) -> Res<()> {
     if repo.is_perennial(branch) {
         bail!("{branch} is perennial — its worktree is not ours to remove");
@@ -1013,13 +1041,7 @@ pub fn remove(repo: &Repo, branch: &str, force: bool) -> Res<()> {
     }
     // Ask before stripping links: a refused removal must leave a usable worktree.
     // Git refuses a locked one, but only once its submodules are gone.
-    if git::worktree_git_dir(&dir)?.join("locked").exists() {
-        bail!(
-            "{} is locked; `git worktree unlock {}` first",
-            dir.display(),
-            dir.display()
-        );
-    }
+    refuse_locked(&dir)?;
     if !force && git::dirty(&dir)? {
         bail!(
             "{} has uncommitted or untracked files; commit or clean them, or `5w wt rm {branch} --force` to discard them",

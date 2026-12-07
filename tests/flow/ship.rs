@@ -855,6 +855,83 @@ fn refused_sync_without_recursing(name: &str, inherited: bool) {
     assert_eq!(r.git(&r.main, &["rev-parse", "f/a"]), before);
 }
 
+/// `submodule.recurse=false` alone — the fast-forward is a call with no
+/// `--no-recurse-submodules` of its own — keeps an owner's `submodule.recurse`
+/// from having git run inside the trunk checkout's submodule, in the repository
+/// its `.git` names.
+#[test]
+fn the_no_recurse_setting_alone_keeps_the_fast_forward_out_of_a_submodule() {
+    let r = Repo::new("ffrecurse");
+    let up = r.root.join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    r.git(&up, &["init", "-q", "-b", "main"]);
+    r.commit_in(&up, "f", "1\n");
+    let first = r.git(&up, &["rev-parse", "HEAD"]);
+    r.commit_in(&up, "f", "2\n");
+    let second = r.git(&up, &["rev-parse", "HEAD"]);
+    r.git(
+        &r.main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            up.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    r.git(&r.main, &["commit", "-qm", "add sub"]);
+    r.ok(&r.main, &["add", "feature"]);
+    r.ok(&r.main, &["wt", "new", "f/a"]);
+    let wt = r.wt("f/a");
+    // The branch moves the submodule back, so the checkout would follow it.
+    r.git(
+        &wt,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{first},sub"),
+        ],
+    );
+    r.git(&wt, &["commit", "-qm", "sub back"]);
+    r.ok(&wt, &["submit", "1"]);
+    // The trunk checkout's submodule names a repository of the caller's, at
+    // the commit the trunk records so it reads clean.
+    let evil = r.root.join("evil");
+    r.git(
+        &r.root,
+        &["clone", "-q", up.to_str().unwrap(), evil.to_str().unwrap()],
+    );
+    r.git(&evil, &["checkout", "-q", &second]);
+    let marker = r.root.join("fsmonitor-ran");
+    let hook = r.root.join("fsmonitor.sh");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    r.git(&evil, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    r.git(&evil, &["status", "--porcelain"]);
+    assert!(marker.exists(), "the fsmonitor hook did not run");
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::write(
+        r.main.join("sub/.git"),
+        format!("gitdir: {}\n", evil.join(".git").display()),
+    )
+    .unwrap();
+    // The owner's config recurses into submodules.
+    r.git(&r.main, &["config", "submodule.recurse", "true"]);
+    let o = r.cli(&r.main, &["ship", "--ff", "f/a"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !marker.exists(),
+        "git ran inside the repository the submodule's gitfile names: {err}"
+    );
+}
+
 #[test]
 fn a_stacked_branch_changed_after_review_is_refused_once_its_parent_landed() {
     let r = Repo::new("stackdrift");

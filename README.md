@@ -1129,12 +1129,17 @@ which runs git inside each submodule wherever that `.git` points; a submodule wh
 `.git` directory inside the worktree is not read at all. Otherwise it refuses in one line naming the submodule, with the links
 still in place; `wt prune` instead lists such a worktree as kept, naming the submodule, and removes
 the rest. `--force` discards both the files and those commits (they stay in the object store
-until git prunes them, but nothing names them) — and a history kept in a `.git` directory, so that
-refusal names `git submodule absorbgitdirs` instead, which moves it where git keeps the others.
+until git prunes them, but nothing names them), but never a history kept in a `.git` directory
+inside the worktree, which may exist nowhere else: that refusal, at any depth, names the fix instead
+— `git submodule absorbgitdirs`, which moves it where git keeps the others; when a directory
+already sits there, moving the stale one away first; for a gitfile with nothing kept behind it,
+removing the submodule's directory and `git submodule update --init`.
 Git's own status in a worktree is never asked to look inside a submodule either (it would run git wherever that `.git` points):
 `submit` and `ship` read each one as above, and refuse while one has uncommitted or untracked
-files, before anything lands. A locked worktree is refused before anything is touched
-(`git worktree unlock`). A worktree that only needs a submodule's files can
+files, before anything lands — except one the repository asks git to ignore (`submodule.<name>.ignore`
+in its config or `.gitmodules`, else `diff.ignoreSubmodules`): `all` and `dirty` skip it, `untracked`
+skips its untracked files. A locked worktree is refused before anything is touched, by `wt rm` and
+by `ship` before it lands (`git worktree unlock`). A worktree that only needs a submodule's files can
 skip the checkout: have `worktrees.install` export them, e.g.
 `git --git-dir=<common>/modules/<name> archive <sha> | tar -x -C <path>`.
 
