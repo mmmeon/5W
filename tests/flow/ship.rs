@@ -649,6 +649,96 @@ fn a_parent_that_never_landed_does_not_authorise_its_child_when_it_changed_a_sub
 }
 
 #[test]
+fn a_sync_never_opens_a_submodule_through_a_gitfile_naming_another_repository() {
+    let r = Repo::new("synclazy");
+    let gitlink = |dir: &Path, sha: &str, msg: &str| {
+        r.git(
+            dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sha},sub"),
+            ],
+        );
+        r.git(dir, &["commit", "-qm", msg]);
+    };
+    let src = r.root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    r.git(&src, &["init", "-q", "-b", "main"]);
+    let mut shas = Vec::new();
+    for v in ["a\n", "b\n", "c\n"] {
+        r.commit_in(&src, "f", v);
+        shas.push(r.git(&src, &["rev-parse", "HEAD"]));
+    }
+    // The trunk and the branch each move the submodule on from where they
+    // forked, so a rebase merges the two: git looks inside it for that.
+    std::fs::create_dir(r.main.join("sub")).unwrap();
+    gitlink(&r.main, &shas[0], "chore: add sub");
+    r.ok(&r.main, &["wt", "new", "core/b"]);
+    let wt = r.wt("core/b");
+    gitlink(&wt, &shas[2], "feat: sub to c");
+    gitlink(&r.main, &shas[1], "chore: sub to b");
+    // The worktree's submodule names a repository of the caller's, checked
+    // out at the branch's gitlink so the worktree reads clean, missing the
+    // rest, and set up to fetch what it misses by running a command.
+    let marker = r.root.join("uploadpack-ran");
+    let script = r.root.join("uploadpack.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let evil = r.root.join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    r.git(&evil, &["init", "-q", "-b", "main"]);
+    let commit = r.git(&src, &["cat-file", "commit", &shas[2]]);
+    let mut c = Command::new("git");
+    c.args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .current_dir(&evil)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null());
+    env(&mut c, &r.root);
+    let mut child = c.spawn().unwrap();
+    std::io::Write::write_all(
+        child.stdin.as_mut().unwrap(),
+        format!("{commit}\n").as_bytes(),
+    )
+    .unwrap();
+    assert!(child.wait().unwrap().success());
+    r.git(&evil, &["update-ref", "refs/heads/main", &shas[2]]);
+    let up = r.root.join("up");
+    for (k, v) in [
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.url", up.to_str().unwrap()),
+        ("remote.origin.uploadpack", script.to_str().unwrap()),
+        ("remote.origin.promisor", "true"),
+    ] {
+        r.git(&evil, &["config", k, v]);
+    }
+    std::fs::write(
+        wt.join("sub/.git"),
+        format!("gitdir: {}\n", evil.join(".git").display()),
+    )
+    .unwrap();
+    let (trunk, tip) = (
+        r.git(&r.main, &["rev-parse", "main"]),
+        r.git(&r.main, &["rev-parse", "core/b"]),
+    );
+    let o = r.cli(&r.main, &["ship", "--force", "--sync", "core/b"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !marker.exists(),
+        "git fetched into the caller's repository: {err}"
+    );
+    assert!(err.contains("submodule sub"), "{err}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    assert_eq!(r.git(&r.main, &["rev-parse", "core/b"]), tip);
+}
+
+#[test]
 fn a_stacked_branch_changed_after_review_is_refused_once_its_parent_landed() {
     let r = Repo::new("stackdrift");
     r.ok(&r.main, &["add", "bottom"]);
