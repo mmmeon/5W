@@ -1,4 +1,4 @@
-//! init, finding the trunk, and reading .5w.toml.
+//! init, finding the repository and the trunk, and reading .5w.toml.
 
 use crate::common::*;
 
@@ -431,4 +431,138 @@ fn a_committed_config_value_with_a_control_character_is_read_by_the_last_one_lin
             "{bad}: {err}"
         );
     }
+}
+
+#[test]
+fn with_an_allowlist_only_the_repositories_it_names_run() {
+    let r = Repo::new("allow");
+    let main = std::fs::canonicalize(&r.main).unwrap();
+    allowlist(&r, &["# kept by the owner", "/nowhere"]);
+    let err = r.refuses(&r.main, &["ready"]);
+    assert!(
+        err.contains(&format!("{} is not in", main.display())) && err.contains("config/5w/repos"),
+        "{err}"
+    );
+    // Named by its directory, which its worktrees run under too.
+    allowlist(&r, &[main.to_str().unwrap()]);
+    r.ok(&r.main, &["ready"]);
+    r.ok(&r.main, &["wt", "new", "core/x"]);
+    r.ok(&r.wt("core/x"), &["ready"]);
+    // Or by its git directory.
+    allowlist(&r, &[main.join(".git").to_str().unwrap()]);
+    r.ok(&r.main, &["ready"]);
+    // An empty allowlist names nothing.
+    allowlist(&r, &[]);
+    r.refuses(&r.main, &["ready"]);
+    // `~` alone is the home directory, here the repository's.
+    allowlist(&r, &["~"]);
+    let mut c = Command::new(bin5w());
+    c.arg("ready").current_dir(&r.main);
+    env(&mut c, &r.root);
+    let o = c.env("HOME", &main).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn a_checkout_whose_git_directory_is_kept_elsewhere_is_refused() {
+    let r = Repo::new("sepgit");
+    // Its own .git is where it should be, and 5w runs from inside it too, as
+    // a server's hooks do.
+    r.ok(&r.main.join(".git"), &["ready"]);
+    // `git init --separate-git-dir`: the checkout's .git is a gitfile naming
+    // a git directory elsewhere, whose parent is not the checkout.
+    let w = r.root.join("w");
+    let store = r.root.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    r.git(
+        &r.root,
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            &format!("--separate-git-dir={}", store.join("g.git").display()),
+            w.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(w.join("README"), "hi\n").unwrap();
+    r.git(&w, &["add", "README"]);
+    r.git(&w, &["commit", "-qm", "init"]);
+    let head = r.git(&w, &["rev-parse", "HEAD"]);
+    let err = r.refuses(&w, &["init"]);
+    assert!(
+        err.contains("is not the .git directory of the checkout"),
+        "{err}"
+    );
+    assert_eq!(r.git(&w, &["rev-parse", "HEAD"]), head);
+    assert_eq!(r.git(&w, &["status", "--porcelain"]), "");
+    assert_eq!(
+        std::fs::read_dir(&store).unwrap().count(),
+        1,
+        "5w wrote beside the git directory"
+    );
+    // A submodule's checkout, whose git directory is kept under its
+    // superproject's .git.
+    let up = r.root.join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    r.git(&up, &["init", "-q", "-b", "main"]);
+    r.commit_in(&up, "f", "1\n");
+    r.git(
+        &r.main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            up.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    let err = r.refuses(&r.main.join("sub"), &["init"]);
+    assert!(
+        err.contains("is not the .git directory of the checkout"),
+        "{err}"
+    );
+    assert!(!r.main.join("sub/TASKS.md").exists());
+}
+
+#[test]
+fn with_an_allowlist_a_repository_planted_in_the_checkout_is_refused() {
+    let r = Repo::new("plant");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    let deep = r.main.join("deep");
+    let marker = fsmonitor_repo(&r, &deep);
+    let err = r.refuses(&deep, &["doctor"]);
+    assert!(err.contains("deep is not in"), "{err}");
+    assert!(!marker.exists());
+    // So is one a worktree's gitfile names.
+    r.ok(&r.main, &["wt", "new", "core/x"]);
+    let wt = r.wt("core/x");
+    std::fs::write(
+        wt.join(".git"),
+        format!("gitdir: {}\n", deep.join(".git").display()),
+    )
+    .unwrap();
+    let err = r.refuses(&wt, &["doctor"]);
+    assert!(err.contains("deep is not in"), "{err}");
+    assert!(!marker.exists());
+}
+
+#[test]
+fn a_main_git_directory_that_names_another_common_directory_is_refused() {
+    let r = Repo::new("commondir");
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    std::fs::write(
+        r.main.join(".git/commondir"),
+        format!("{}\n", evil.join(".git").display()),
+    )
+    .unwrap();
+    let err = r.refuses(&r.main, &["doctor"]);
+    assert!(
+        err.contains(".git/commondir") && err.contains("remove it"),
+        "{err}"
+    );
+    assert!(!marker.exists());
 }

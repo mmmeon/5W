@@ -58,7 +58,7 @@ pub fn unwritable(repo: &Repo, parts: &[Part]) -> Option<String> {
             }
             // Git deletes the worktree's files, then its directory, then its
             // own directory under `.git/worktrees`.
-            let own = git::worktree_git_dir(wt).ok().map(PathBuf::from);
+            let own = git::worktree_git_dir(wt).ok();
             let parent = wt.parent().unwrap_or(wt);
             let mut need = vec![wt.as_path(), parent];
             need.extend(own.as_deref());

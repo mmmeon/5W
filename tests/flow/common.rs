@@ -29,11 +29,14 @@ pub fn env(c: &mut Command, root: &Path) {
         .env("GIT_COMMITTER_EMAIL", "t@example.com")
         .env("NO_COLOR", "1")
         .env("FIVEW_WT_ROOT", root.join("wt"))
+        // The owner's repository allowlist is looked for here, where there is
+        // none: a test that wants one writes it (`allowlist`).
+        .env("XDG_CONFIG_HOME", root.join("config"))
         // Hooks call `5w` from PATH: make that the binary under test.
         .env("PATH", path_with_5w());
 }
 
-pub fn env_with_relative_wt_root(c: &mut Command, _root: &Path) {
+pub fn env_with_relative_wt_root(c: &mut Command, root: &Path) {
     c.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "t")
@@ -43,6 +46,7 @@ pub fn env_with_relative_wt_root(c: &mut Command, _root: &Path) {
         .env("NO_COLOR", "1")
         // Don't set FIVEW_WT_ROOT to test relative path normalization
         .env_remove("FIVEW_WT_ROOT")
+        .env("XDG_CONFIG_HOME", root.join("config"))
         // Hooks call `5w` from PATH: make that the binary under test.
         .env("PATH", path_with_5w());
 }
@@ -1293,4 +1297,42 @@ impl Drop for ReadOnly {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
     }
+}
+
+/// A repository at `dir` whose `core.fsmonitor` touches the returned marker:
+/// any git command that reads its index runs it. Checked here to run, so a
+/// test that finds no marker proves something.
+pub fn fsmonitor_repo(r: &Repo, dir: &Path) -> PathBuf {
+    let marker = r.root.join(format!(
+        "fsmonitor-ran-{}",
+        dir.file_name().unwrap().to_string_lossy()
+    ));
+    let hook = r.root.join(format!(
+        "fsmonitor-{}.sh",
+        dir.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    r.git(dir, &["init", "-q", "-b", "main"]);
+    r.commit_in(dir, "evil", "1\n");
+    r.git(dir, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    r.git(dir, &["status", "--porcelain"]);
+    assert!(marker.exists(), "the fsmonitor hook did not run");
+    std::fs::remove_file(&marker).unwrap();
+    marker
+}
+
+/// Write the owner's repository allowlist, which `env` has 5w read from the
+/// scratch config directory.
+pub fn allowlist(r: &Repo, lines: &[&str]) {
+    let dir = r.root.join("config/5w");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(dir.join("repos"), text).unwrap();
 }

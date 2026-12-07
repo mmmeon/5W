@@ -390,7 +390,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // --- preflight ------------------------------------------------------------------
     let branch_wt = git::worktree_of(p, &branch)?;
     if let Some(w) = &branch_wt {
-        if git::dirty(w)? {
+        if git::dirty_deep(w)? {
             bail!(
                 "{branch} has uncommitted files in {}; commit or clean them",
                 w.display()

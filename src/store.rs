@@ -307,8 +307,8 @@ impl Repo {
 
     fn open_with(mode: Broken) -> Res<Repo> {
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        let common =
-            git::common_dir(&cwd).map_err(|_| "not inside a git repository".to_string())?;
+        // Not inside a repository, or one 5w refuses to run in (`git::discover`).
+        let common = git::common_dir(&cwd)?;
         let common = PathBuf::from(common);
         // A bare repository — a git server running the pre-receive hook — has no
         // working tree; the repository directory itself is where git runs.

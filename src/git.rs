@@ -19,6 +19,424 @@ fn raw(dir: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&str>) -> 
     })
 }
 
+// --- which repository a call answers for --------------------------------------
+//
+// Git finds a repository through files: a `.git` directory or gitfile in the
+// directory it runs in or any above it. Those are files whoever writes the
+// checkout can write, and a gitfile naming a repository with `core.fsmonitor`
+// set would have every `git status` here run that command. So no call here
+// lets git discover anything: the common git directory is found once, checked
+// (`~/.config/5w/repos`, when the owner keeps one), and every call names its
+// git directory and work tree outright. A linked worktree's git directory is
+// `<common>/worktrees/<id>`, the id found by the path that directory's own
+// `gitdir` file links back to — never read from the worktree's gitfile.
+
+/// Where one git call runs: the directory it stands in, the git directory it
+/// answers for, and the work tree, if it has one.
+struct Loc {
+    cwd: PathBuf,
+    git_dir: PathBuf,
+    work_tree: Option<PathBuf>,
+}
+
+/// The repository this run answers for.
+struct Ctx {
+    common: PathBuf,
+    bare: bool,
+}
+
+static CTX: std::sync::OnceLock<Result<Ctx, String>> = std::sync::OnceLock::new();
+
+/// A worktree the common directory records: its top, as git recorded it, and
+/// its git directory. `bad` says why no call runs in it: its path leads
+/// through a symlink, its `.git` does not link back, or another records it too.
+struct Tree {
+    top: PathBuf,
+    git_dir: PathBuf,
+    bad: Option<String>,
+}
+
+/// Each worktree of the repository, read from the common directory; read again
+/// when a call names a directory none holds, as after `wt new` adds one.
+static TREES: std::sync::Mutex<Vec<Tree>> = std::sync::Mutex::new(Vec::new());
+
+/// Have the next call read the worktrees again: one was added or removed. A
+/// stale table would have a call in a new worktree inside the main checkout
+/// answer for the main one.
+fn forget_trees() {
+    TREES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn ctx() -> Res<&'static Ctx> {
+    CTX.get_or_init(discover).as_ref().map_err(Clone::clone)
+}
+
+/// The repository the current directory is in, refused when the owner's
+/// allowlist does not name it or its common directory points git at another.
+fn discover() -> Result<Ctx, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    // The one call that finds a repository the way git does — ceilings, the
+    // owner's safe.directory — and only to name it: rev-parse reads config but
+    // runs nothing, and what it names is checked before anything else runs.
+    let run = |dir: &Path, args: &[&str]| {
+        let mut c = git_cmd();
+        c.arg("-C").arg(dir).args(args);
+        for k in SCOPE {
+            c.env_remove(k);
+        }
+        c.env("GIT_NO_LAZY_FETCH", "1");
+        c.stdin(Stdio::null()).stderr(Stdio::null());
+        c.output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let out = run(
+        &cwd,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--absolute-git-dir",
+            "--git-common-dir",
+            "--is-bare-repository",
+            // Where the work tree's top is from here; empty in a bare repository.
+            "--show-cdup",
+        ],
+    )
+    .ok_or("not inside a git repository")?;
+    let mut lines = out.lines();
+    let (Some(git_dir), Some(common), Some(bare)) = (lines.next(), lines.next(), lines.next())
+    else {
+        return Err("not inside a git repository".into());
+    };
+    let cdup = lines.next().unwrap_or("");
+    let canon = |p: &Path| std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()));
+    let (git_dir, common) = (canon(Path::new(git_dir))?, canon(Path::new(common))?);
+    // A git directory holding `commondir` is read by git as a linked
+    // worktree's: config and hooks come from wherever that names. Only one in
+    // `<common>/worktrees` is; a main git directory with one is refused.
+    for d in [&git_dir, &common] {
+        let commondir = d.join("commondir");
+        let linked = d.parent() == Some(common.join("worktrees").as_path());
+        if commondir.symlink_metadata().is_ok() && (d == &common || !linked) {
+            return Err(format!(
+                "{} makes git read another repository's config; remove it",
+                commondir.display()
+            ));
+        }
+    }
+    allowed(&common)?;
+    // A linked worktree of a bare repository is not bare itself; the
+    // repository is, and has no main work tree. Asked only from a linked
+    // worktree: anywhere else rev-parse answered for the common directory.
+    let bare = bare == "true"
+        || (git_dir != common
+            && run(
+                &common,
+                &[
+                    &format!("--git-dir={}", common.display()),
+                    "config",
+                    "--type=bool",
+                    "core.bare",
+                ],
+            )
+            .is_some_and(|v| v.trim() == "true"));
+    // The main work tree is taken to be the common directory's parent, as git's
+    // own `worktree list` takes it. A git directory kept elsewhere
+    // (`--separate-git-dir`, a submodule's under its superproject's .git) has
+    // another, and every call would name the wrong one.
+    // Run inside the git directory itself (as a server's hooks are), git
+    // names no work tree to compare.
+    if !bare && !canon(&cwd)?.starts_with(&git_dir) {
+        let top = canon(&cwd.join(cdup))?;
+        let main = common.parent().filter(|_| common.ends_with(".git"));
+        if main.is_none() || (git_dir == common && main != Some(top.as_path())) {
+            return Err(format!(
+                "{} is not the .git directory of the checkout at {} (a separate git directory, or a submodule's); 5w runs in a checkout that holds its .git",
+                common.display(),
+                top.display()
+            ));
+        }
+    }
+    Ok(Ctx { common, bare })
+}
+
+/// The owner's repository allowlist: `$XDG_CONFIG_HOME/5w/repos`, else
+/// `~/.config/5w/repos`.
+fn allowlist() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".config"))
+        })?;
+    Some(base.join("5w").join("repos"))
+}
+
+/// Without an allowlist every repository is allowed. With one, only those it
+/// names: a line each, the repository's directory or its git directory,
+/// absolute or under `~/`; `#` starts a comment. Kept by hand by the owner.
+fn allowed(common: &Path) -> Res<()> {
+    let Some(file) = allowlist() else {
+        return Ok(());
+    };
+    if file.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let entry = match (line.strip_prefix('~'), &home) {
+            (Some(""), Some(h)) => h.clone(),
+            (Some(rest), Some(h)) if rest.starts_with('/') => h.join(&rest[1..]),
+            _ => PathBuf::from(line),
+        };
+        if !entry.is_absolute() {
+            continue;
+        }
+        let Ok(entry) = std::fs::canonicalize(&entry) else {
+            continue;
+        };
+        if entry == common
+            || std::fs::canonicalize(entry.join(".git")).ok().as_deref() == Some(common)
+        {
+            return Ok(());
+        }
+    }
+    let shown = common
+        .file_name()
+        .is_some_and(|n| n == ".git")
+        .then(|| common.parent())
+        .flatten()
+        .unwrap_or(common);
+    Err(format!(
+        "{} is not in {}; the owner adds it there (a path a line) for 5w to run in it",
+        shown.display(),
+        file.display()
+    ))
+}
+
+/// `p` with `.` and `..` taken out by name, as git writes a relative path.
+fn lexical(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether `p` is a symlink itself — not what it points at.
+fn is_link(p: &Path) -> bool {
+    p.symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Every worktree the common directory records: the main one, unless the
+/// repository is bare, and each `<common>/worktrees/<id>` whose `gitdir` file
+/// names a directory that is there.
+///
+/// A recorded path is the real one (git records it so), and the worktree is
+/// that directory only while it still is: a path that now leads through a
+/// symlink — a worktree directory, or the worktree root, swapped for one —
+/// would have every call run in wherever it points, so such an entry is kept
+/// only to refuse it. The worktree's own `.git` must be a gitfile linking back
+/// to the same git directory: a check, never where the git directory is read
+/// from.
+fn read_trees(c: &Ctx) -> Vec<Tree> {
+    let mut v = Vec::new();
+    if !c.bare
+        && let Some(main) = c.common.parent()
+    {
+        v.push(Tree {
+            top: main.to_path_buf(),
+            git_dir: c.common.clone(),
+            bad: None,
+        });
+    }
+    let Ok(rd) = std::fs::read_dir(c.common.join("worktrees")) else {
+        return v;
+    };
+    for e in rd.flatten() {
+        let gd = e.path();
+        let Ok(link) = std::fs::read_to_string(gd.join("gitdir")) else {
+            continue;
+        };
+        // Absolute, or relative to the worktree's git directory
+        // (`worktree.useRelativePaths`); it names the worktree's `.git`.
+        let link = lexical(&gd.join(link.trim_end_matches(['\n', '\r'])));
+        let Some(top) = link.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        let Ok(real) = std::fs::canonicalize(&top) else {
+            continue; // gone: git calls it prunable
+        };
+        let bad = if real != top {
+            Some(format!(
+                "{} leads through a symlink; `git worktree repair` if you moved it, otherwise remove the symlink and `git worktree prune`",
+                top.display()
+            ))
+        } else if !links_back(&top, &gd) {
+            Some(format!(
+                "{}/.git does not link back to {}; restore it, or remove the worktree by hand",
+                top.display(),
+                gd.display()
+            ))
+        } else {
+            None
+        };
+        v.push(Tree {
+            top,
+            git_dir: gd,
+            bad,
+        });
+    }
+    // Two records of one directory: which git directory a call there answers
+    // for would be a guess.
+    for i in 0..v.len() {
+        if v.iter().filter(|t| t.top == v[i].top).count() > 1 && v[i].git_dir != c.common {
+            v[i].bad = Some(format!(
+                "{} is recorded by two worktrees; remove one by hand",
+                v[i].top.display()
+            ));
+        }
+    }
+    v
+}
+
+/// Whether `<top>/.git` is a gitfile (not a symlink) naming `git_dir`.
+fn links_back(top: &Path, git_dir: &Path) -> bool {
+    let dotgit = top.join(".git");
+    if !dotgit.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Some(named) = std::fs::read_to_string(&dotgit).ok().and_then(|s| {
+        s.strip_prefix("gitdir: ")
+            .map(|p| p.trim_end_matches(['\n', '\r']).to_string())
+    }) else {
+        return false;
+    };
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    real(&top.join(named)).is_some_and(|n| Some(n) == real(git_dir))
+}
+
+/// A symlink on the way to `dir` that whoever writes the checkouts could have
+/// planted: one inside a worktree, or one standing in a directory that holds
+/// worktrees (the worktree root). Followed, it would have a call meant for one
+/// worktree run in another, or outside the repository altogether. Symlinks
+/// elsewhere on the way — the owner's own — are followed.
+fn planted_link(abs: &Path, trees: &[Tree], common: &Path) -> Option<PathBuf> {
+    let roots: Vec<&Path> = trees
+        .iter()
+        .filter(|t| t.git_dir != common)
+        .filter_map(|t| t.top.parent())
+        .collect();
+    let mut ancestors: Vec<&Path> = abs.ancestors().collect();
+    ancestors.reverse();
+    ancestors.into_iter().find_map(|p| {
+        if !is_link(p) {
+            return None;
+        }
+        let parent = std::fs::canonicalize(p.parent()?).ok()?;
+        let guarded =
+            trees.iter().any(|t| parent.starts_with(&t.top)) || roots.iter().any(|r| parent == *r);
+        guarded.then(|| p.to_path_buf())
+    })
+}
+
+/// The worktree holding `p` most closely, a sound one before a refused one
+/// recorded at the same path.
+fn holding<'a>(trees: &'a [Tree], p: &Path) -> Option<&'a Tree> {
+    trees
+        .iter()
+        .filter(|t| p.starts_with(&t.top))
+        .max_by_key(|t| (t.top.components().count(), t.bad.is_none()))
+}
+
+/// The git directory and work tree a call in `dir` answers for: the worktree
+/// whose path holds `dir` most closely, or, inside the common directory, that
+/// directory alone. Refused when `dir` is, or leads through, a worktree that
+/// is not what git recorded (`read_trees`), or a symlink planted where
+/// worktrees are (`planted_link`).
+fn locate(dir: &Path) -> Res<Loc> {
+    let c = ctx()?;
+    let named = lexical(&if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(dir)
+    });
+    let d = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let at = |git_dir: PathBuf, work_tree: Option<PathBuf>| Loc {
+        cwd: dir.to_path_buf(),
+        git_dir,
+        work_tree,
+    };
+    let mut trees = TREES.lock().unwrap_or_else(|e| e.into_inner());
+    for fresh in [false, true] {
+        if fresh || trees.is_empty() {
+            *trees = read_trees(c);
+        }
+        // By the path as named first: one naming a worktree that a symlink
+        // now stands in for is refused, wherever the symlink leads.
+        for p in [&named, &d] {
+            if let Some(Tree { bad: Some(why), .. }) = holding(&trees, p) {
+                return Err(why.clone());
+            }
+        }
+        if let Some(p) = planted_link(&named, &trees, &c.common) {
+            return Err(format!(
+                "{} is a symlink in a worktree or the worktree root, which 5w does not follow; replace it with a directory",
+                p.display()
+            ));
+        }
+        if d.starts_with(&c.common) {
+            return Ok(at(c.common.clone(), None));
+        }
+        if let Some(t) = holding(&trees, &d) {
+            return Ok(at(t.git_dir.clone(), Some(t.top.clone())));
+        }
+    }
+    Err(format!(
+        "{} is in no worktree of {}",
+        dir.display(),
+        c.common.display()
+    ))
+}
+
+/// A call's work tree, checked again just before git runs there: the table of
+/// worktrees is read once a run, and the directories can be swapped meanwhile.
+/// Git is handed the path, and resolves it again itself when it starts — a
+/// directory cannot be handed over pinned — so a swap in the instant between
+/// this check and git's own start still wins.
+fn still_there(at: &Loc) -> Res<()> {
+    let Some(w) = &at.work_tree else {
+        return Ok(());
+    };
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    if real(w).as_ref() != Some(w) || !real(&at.cwd).is_some_and(|d| d.starts_with(w)) {
+        return Err(format!(
+            "{} changed while 5w ran (a symlink now stands in its path); stopped",
+            w.display()
+        ));
+    }
+    Ok(())
+}
+
 /// `raw` with stdin and stdout as bytes, for content that need not be UTF-8:
 /// read lossily, two different invalid bytes would compare equal.
 fn raw_bytes(
@@ -27,16 +445,52 @@ fn raw_bytes(
     env: &[(&str, &str)],
     input: Option<&[u8]>,
 ) -> Res<(bool, Vec<u8>, String)> {
+    raw_at(&locate(dir)?, args, env, input)
+}
+
+/// Every git process 5w starts. `submodule.recurse` off, whatever the owner's
+/// config says: with it on, a checkout, reset or rebase runs git inside each
+/// submodule, in whatever repository that submodule's `.git` names. Set with
+/// `-c`, so git hands it on to what it runs, hooks included.
+fn git_cmd() -> Command {
     let mut c = Command::new("git");
-    c.arg("-C").arg(dir).args(args);
+    c.args(["-c", "submodule.recurse=false"]);
+    c
+}
+
+fn raw_at(
+    at: &Loc,
+    args: &[&str],
+    env: &[(&str, &str)],
+    input: Option<&[u8]>,
+) -> Res<(bool, Vec<u8>, String)> {
+    let mut c = git_cmd();
+    let flag = |name: &str, p: &Path| {
+        let mut s = std::ffi::OsString::from(name);
+        s.push(p);
+        s
+    };
+    c.arg("-C")
+        .arg(&at.cwd)
+        .arg(flag("--git-dir=", &at.git_dir));
+    if let Some(w) = &at.work_tree {
+        c.arg(flag("--work-tree=", w));
+    }
+    c.args(args);
     // Every object is what it is: a replace ref (which can be pushed) must not
     // dress a post-review commit or blob up as the reviewed one, nor a graft
     // rewrite ancestry. The graft file is a path that cannot exist: an existing
     // one, even empty, prints git's deprecation hint on every call.
     c.env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_GRAFT_FILE", "/dev/null/no-grafts");
-    // Every call names its directory, and git answers for the repository found
-    // there — not one the environment names. A hook exports these (git sets
+    // A merge that meets a submodule looks for commits in it, and git opens it
+    // through its `.git`, a file whoever writes the checkout can point at a
+    // repository of theirs; one set up as a partial clone would fetch what it
+    // misses by running its remote's `uploadpack`. Nothing is fetched behind a
+    // call's back here — in this repository's own partial clone either.
+    c.env("GIT_NO_LAZY_FETCH", "1");
+    // Every call names its git directory and work tree, and git answers for
+    // those — not ones the environment names. A hook exports these (git sets
     // GIT_DIR in a linked worktree and GIT_INDEX_FILE for every commit), and
     // inherited by `git -C <another worktree>` they point that call at the
     // hook's gitdir and index: a status reads the wrong index, a checkout kept
@@ -61,6 +515,7 @@ fn raw_bytes(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+    still_there(at)?;
     let mut child = c.spawn().map_err(|e| format!("cannot run git: {e}"))?;
     let writer = input.map(|s| {
         let mut stdin = child.stdin.take().expect("piped stdin");
@@ -192,7 +647,7 @@ pub fn check_env() -> Res<()> {
     // One rev-parse per side: the gitdir, the common dir, and where the
     // worktree's top is from here (empty in a bare repository).
     let probe = |inherit: bool| {
-        let mut c = Command::new("git");
+        let mut c = git_cmd();
         c.args([
             "rev-parse",
             "--path-format=absolute",
@@ -391,11 +846,20 @@ pub fn worktree_of(dir: &Path, branch: &str) -> Res<Option<PathBuf>> {
 /// Any change at all, untracked files included, except an untracked path that is a
 /// device, FIFO or socket: git can never record one. A sandbox mounts `/dev/null`
 /// over stub paths (`.mcp.json`, `.bashrc`, …) for the life of a command; the
-/// directory lists each as a file, so git reports it untracked.
+/// directory lists each as a file, so git reports it untracked. A submodule
+/// counts by the commit it has checked out, not by what is uncommitted in it:
+/// looking inside one has git run itself there, in whatever repository that
+/// `.git` names (`submodules` looks inside them safely).
 pub fn dirty(dir: &Path) -> Res<bool> {
     let out = git(
         dir,
-        &["status", "--porcelain", "-z", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            no_sub_status(dir),
+        ],
     )?;
     let mut entries = out.split('\0').filter(|e| !e.is_empty());
     while let Some(e) = entries.next() {
@@ -416,6 +880,19 @@ fn unrecordable(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| {
         let t = m.file_type();
         t.is_char_device() || t.is_block_device() || t.is_fifo() || t.is_socket()
+    })
+}
+
+/// What keeps git from running itself in a submodule to ask whether its files
+/// changed — which it does in the repository the submodule's `.git` names. On
+/// the command line, since a submodule's `ignore` in `.gitmodules` overrides
+/// config; `all` where the repository asks for it already, which looks at less.
+/// Read once a run: a run answers for one repository.
+fn no_sub_status(dir: &Path) -> &'static str {
+    static FLAG: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FLAG.get_or_init(|| match config(dir, "diff.ignoreSubmodules").as_deref() {
+        Some("all") => "--ignore-submodules=all",
+        _ => "--ignore-submodules=dirty",
     })
 }
 
@@ -718,7 +1195,9 @@ pub fn parent_of(dir: &Path, branch: &str) -> Option<String> {
 }
 
 pub fn has_git_town() -> bool {
-    Command::new("git")
+    // Absent, `git town` is looked up as an alias, in the config of whatever
+    // repository git finds: so it runs where it can find none.
+    outside_any_repository()
         .args(["town", "--version"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -785,11 +1264,9 @@ pub fn commit_tree_parents(
 // it has to add to it, and the compiler says so rather than a convention.
 
 /// The common git directory, absolute: one directory shared by every worktree.
-pub fn common_dir(dir: &Path) -> Res<String> {
-    git(
-        dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
+/// Found once for the run (`discover`), whichever directory asks.
+pub fn common_dir(_dir: &Path) -> Res<String> {
+    Ok(ctx()?.common.to_string_lossy().into_owned())
 }
 
 /// Where this repository's hooks live, absolute — `core.hooksPath` included.
@@ -914,6 +1391,7 @@ pub fn queue_log(dir: &Path, rev: &str, paths: &[&str], patch: bool) -> Res<Stri
         "--no-renames",
         "--no-color",
         "--no-ext-diff",
+        "--no-textconv",
         // A queue with a NUL in it is still text; a binary diff has no lines.
         "--text",
     ];
@@ -1032,18 +1510,23 @@ pub fn create_branch(dir: &Path, branch: &str, from: &str) -> Res<()> {
 
 /// Check `branch` out in a worktree at `path`.
 pub fn worktree_add(dir: &Path, path: &Path, branch: &str) -> Res<()> {
-    git(dir, &["worktree", "add", &path.to_string_lossy(), branch]).map(|_| ())
+    let r = git(dir, &["worktree", "add", &path.to_string_lossy(), branch]).map(|_| ());
+    forget_trees();
+    r
 }
 
-/// Remove the worktree at `path`; `force` takes one with changes in it.
-pub fn worktree_remove(dir: &Path, path: &Path, force: bool) -> Res<()> {
+/// Remove the worktree at `path`, changes and all: the caller checks first
+/// what may not be lost. Always `--force`, because without it git checks the
+/// worktree is clean by running `git status` through the worktree's own `.git`
+/// — a file whoever writes the checkout can point at a repository of theirs.
+/// A locked worktree is still refused: that takes `--force` twice.
+pub fn worktree_remove(dir: &Path, path: &Path) -> Res<()> {
     let p = path.to_string_lossy();
-    let mut args = vec!["worktree", "remove"];
-    if force {
-        args.push("--force");
-    }
-    args.push(&p);
-    git(dir, &args).map(|_| ()).map_err(|e| busy(&p, e))
+    let r = git(dir, &["worktree", "remove", "--force", &p])
+        .map(|_| ())
+        .map_err(|e| busy(&p, e));
+    forget_trees();
+    r
 }
 
 /// A worktree another process has mounted (a running agent's sandbox) cannot be
@@ -1058,44 +1541,289 @@ fn busy(path: &str, e: String) -> String {
     }
 }
 
-/// The paths of the submodules checked out in the worktree at `dir`.
-pub fn populated_submodules(dir: &Path) -> Res<Vec<String>> {
-    let out = git(dir, &["ls-files", "--stage", "-z"])?;
-    Ok(out
-        .split('\0')
-        .filter_map(|e| {
-            let (meta, path) = e.split_once('\t')?;
-            meta.starts_with("160000 ").then(|| path.to_string())
-        })
-        .filter(|p| dir.join(p).join(".git").exists())
-        .collect())
+/// A submodule checked out in a worktree, with the git directory git keeps for
+/// it under that worktree's own: `modules/<name>`. Never the one its `.git`
+/// names — a file anyone who writes the checkout can point anywhere.
+pub struct Sub {
+    /// Its path from the worktree's top, through the submodules it sits in.
+    pub path: String,
+    /// The worktree's top, which removing it starts from.
+    root: PathBuf,
+    work_tree: PathBuf,
+    /// `None` when git keeps none there: its `.git` is a directory of its own
+    /// inside the worktree, which nothing here reads.
+    git_dir: Option<PathBuf>,
 }
 
-/// Commits in the repository at `dir` that only it has: reachable from HEAD or a
-/// local branch, but from no remote-tracking ref. A gitlink recording one does
-/// not make it safe: the superproject's branch outlives the worktree.
-pub fn only_here(dir: &Path) -> Res<String> {
-    git(
-        dir,
-        &["rev-list", "--branches", "HEAD", "--not", "--remotes", "--"],
+impl Sub {
+    pub fn has_git_dir(&self) -> bool {
+        self.git_dir.is_some()
+    }
+
+    fn at(&self) -> Res<Loc> {
+        let g = self.git_dir.clone().ok_or_else(|| {
+            format!(
+                "submodule {} keeps its git directory in the worktree",
+                self.path
+            )
+        })?;
+        Ok(Loc {
+            cwd: self.work_tree.clone(),
+            git_dir: g,
+            work_tree: Some(self.work_tree.clone()),
+        })
+    }
+}
+
+/// The submodules checked out in the worktree at `dir`.
+pub fn submodules(dir: &Path) -> Res<Vec<Sub>> {
+    let at = locate(dir)?;
+    let top = at
+        .work_tree
+        .ok_or_else(|| format!("{} has no work tree", dir.display()))?;
+    subs_in(&top, &top, &at.git_dir, "")
+}
+
+/// The submodules checked out inside `sub`.
+pub fn nested(sub: &Sub) -> Res<Vec<Sub>> {
+    match &sub.git_dir {
+        Some(g) => subs_in(&sub.root, &sub.work_tree, g, &format!("{}/", sub.path)),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn subs_in(root: &Path, top: &Path, git_dir: &Path, prefix: &str) -> Res<Vec<Sub>> {
+    let at = Loc {
+        cwd: top.to_path_buf(),
+        git_dir: git_dir.to_path_buf(),
+        work_tree: Some(top.to_path_buf()),
+    };
+    let (ok, out, err) = raw_at(&at, &["ls-files", "--stage", "-z"], &[], None)?;
+    if !ok {
+        return Err(format!("git ls-files: {}", err.trim()));
+    }
+    let names = module_names(&at, top);
+    let out = String::from_utf8_lossy(&out);
+    let mut v = Vec::new();
+    for path in gitlinks(&out) {
+        let work_tree = top.join(path);
+        let Ok(m) = work_tree.join(".git").symlink_metadata() else {
+            continue;
+        };
+        // A `.git` directory holds the submodule's own history and state; the
+        // kept one, if any, is not what is checked out there.
+        v.push(Sub {
+            path: format!("{prefix}{path}"),
+            root: root.to_path_buf(),
+            work_tree,
+            git_dir: kept_git_dir(git_dir, &names, path).filter(|k| !m.is_dir() && k.is_dir()),
+        });
+    }
+    Ok(v)
+}
+
+/// The paths of the gitlinks in `ls-files --stage -z` or `ls-tree -r -z` output.
+fn gitlinks(out: &str) -> impl Iterator<Item = &str> {
+    out.split('\0').filter_map(|e| {
+        let (meta, path) = e.split_once('\t')?;
+        meta.starts_with("160000 ").then_some(path)
+    })
+}
+
+/// Each submodule's (name, path) as the work tree's `.gitmodules` gives them.
+fn module_names(at: &Loc, top: &Path) -> Vec<(String, String)> {
+    let gitmodules = top.join(".gitmodules");
+    let listed = raw_at(
+        at,
+        &[
+            "config",
+            "-f",
+            &gitmodules.to_string_lossy(),
+            "-z",
+            "--get-regexp",
+            r"^submodule\..*\.path$",
+        ],
+        &[],
+        None,
+    )
+    .map(|(_, o, _)| String::from_utf8_lossy(&o).into_owned())
+    .unwrap_or_default();
+    listed
+        .split('\0')
+        .filter_map(|e| {
+            let (key, path) = e.split_once('\n')?;
+            let name = key.strip_prefix("submodule.")?.strip_suffix(".path")?;
+            Some((name.to_string(), path.to_string()))
+        })
+        .collect()
+}
+
+/// The git directory git keeps for the submodule at `path` under `git_dir`:
+/// `modules/<name>`, the name what `.gitmodules` gives for the path, else the
+/// path. `None` for a name that would lead out of `modules`.
+fn kept_git_dir(git_dir: &Path, names: &[(String, String)], path: &str) -> Option<PathBuf> {
+    let name = names
+        .iter()
+        .find(|(_, p)| p == path)
+        .map_or(path, |(n, _)| n.as_str());
+    let plain = !name.is_empty()
+        && name
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..");
+    plain.then(|| git_dir.join("modules").join(name))
+}
+
+/// Refuse a rebase in the worktree `at` while a submodule there, at a gitlink
+/// the index or `revs` record, has a `.git` other than a gitfile naming the git
+/// directory git keeps for it. A merge meeting the submodule looks inside it
+/// through that `.git`, which whoever writes the checkout can point at a
+/// repository of theirs (whose config git then reads); one that names the kept
+/// directory leads where only git writes.
+fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
+    let Some(top) = &at.work_tree else {
+        return Ok(());
+    };
+    let list = |args: &[&str]| -> Res<String> {
+        let (ok, out, err) = raw_at(at, args, &[], None)?;
+        if !ok {
+            return Err(format!("git {}: {}", args.join(" "), err.trim()));
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    };
+    let mut lists = vec![list(&["ls-files", "--stage", "-z"])?];
+    for rev in revs {
+        lists.push(list(&["ls-tree", "-r", "-z", rev, "--"])?);
+    }
+    let names = module_names(at, top);
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let mut seen = std::collections::BTreeSet::new();
+    for path in lists.iter().flat_map(|l| gitlinks(l)) {
+        if !seen.insert(path) {
+            continue;
+        }
+        let dotgit = top.join(path).join(".git");
+        let Ok(m) = dotgit.symlink_metadata() else {
+            continue; // not checked out: git uses the kept one
+        };
+        let kept = kept_git_dir(&at.git_dir, &names, path);
+        let named = m
+            .is_file()
+            .then(|| std::fs::read_to_string(&dotgit).ok())
+            .flatten()
+            .and_then(|s| {
+                s.strip_prefix("gitdir: ")
+                    .map(|p| top.join(path).join(p.trim_end_matches(['\n', '\r'])))
+            });
+        let sound = match (&named, &kept) {
+            (Some(n), Some(k)) => real(n).is_some_and(|n| Some(n) == real(k)),
+            _ => false,
+        };
+        if !sound {
+            return Err(format!(
+                "submodule {path}: its .git is not a gitfile naming {}; `git submodule absorbgitdirs` it, or remove it, before a rebase",
+                kept.map_or("modules/<name>".into(), |k| k.display().to_string())
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a submodule has uncommitted or untracked files of its own.
+pub fn sub_dirty(sub: &Sub) -> Res<bool> {
+    let (ok, out, err) = raw_at(
+        &sub.at()?,
+        &["status", "--porcelain", "--ignore-submodules=dirty"],
+        &[],
+        None,
+    )?;
+    if !ok {
+        return Err(format!("git status in {}: {}", sub.path, err.trim()));
+    }
+    Ok(!out.is_empty())
+}
+
+/// `dirty`, and uncommitted or untracked files inside a submodule checked out
+/// in the worktree at `dir`, nested ones included — each read through the git
+/// directory git keeps for it (`sub_dirty`). One whose history sits in a `.git`
+/// directory inside the worktree is not read at all: refused, naming the fix.
+pub fn dirty_deep(dir: &Path) -> Res<bool> {
+    fn any(subs: &[Sub]) -> Res<bool> {
+        for sub in subs {
+            if !sub.has_git_dir() {
+                return Err(absorb_fix(sub));
+            }
+            if sub_dirty(sub)? || any(&nested(sub)?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    Ok(dirty(dir)? || any(&submodules(dir)?)?)
+}
+
+/// The refusal for a submodule whose history sits in a `.git` directory inside
+/// its worktree, which 5w does not read: git moves it under the worktree's own.
+pub fn absorb_fix(sub: &Sub) -> String {
+    format!(
+        "submodule {} keeps its history in a .git directory inside {}, which 5w does not read; `git -C {} submodule absorbgitdirs` first",
+        sub.path,
+        sub.root.display(),
+        sub.root.display()
     )
 }
 
-/// The git directory of the worktree at `dir`, absolute.
-pub fn worktree_git_dir(dir: &Path) -> Res<String> {
-    git(dir, &["rev-parse", "--absolute-git-dir"])
+/// Commits a submodule has that only it has: reachable from HEAD or a local
+/// branch, but from no remote-tracking ref. A gitlink recording one does not
+/// make it safe: the superproject's branch outlives the worktree.
+pub fn sub_only_here(sub: &Sub) -> Res<bool> {
+    let (ok, out, err) = raw_at(
+        &sub.at()?,
+        &["rev-list", "--branches", "HEAD", "--not", "--remotes", "--"],
+        &[],
+        None,
+    )?;
+    if !ok {
+        return Err(format!("git rev-list in {}: {}", sub.path, err.trim()));
+    }
+    Ok(!out.is_empty())
 }
 
-/// Unregister every checked-out submodule of the worktree at `dir`; `force`
-/// takes ones with changes. Git still refuses to remove the worktree until its
-/// `modules` directory is gone.
-pub fn submodule_deinit_all(dir: &Path, force: bool) -> Res<()> {
-    let mut args = vec!["submodule", "deinit"];
-    if force {
-        args.push("--force");
+/// Take a submodule out of its worktree as git sees it: its `.git` removed — a
+/// gitfile, or a git directory kept there — so git counts it not checked out
+/// and removes its files with the worktree. Not through a symlink: a path that
+/// leads through one could reach outside the worktree.
+pub fn unpopulate(sub: &Sub) -> Res<()> {
+    let dotgit = sub.work_tree.join(".git");
+    let rel = dotgit
+        .strip_prefix(&sub.root)
+        .map_err(|_| format!("submodule {} is outside its worktree", sub.path))?;
+    let mut p = sub.root.clone();
+    let comps: Vec<_> = rel.components().collect();
+    for (i, c) in comps.iter().enumerate() {
+        p.push(c);
+        let m = p
+            .symlink_metadata()
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+        if m.file_type().is_symlink() || (i + 1 < comps.len() && !m.is_dir()) {
+            return Err(format!(
+                "submodule {}: {} is a symlink; remove it by hand",
+                sub.path,
+                p.display()
+            ));
+        }
     }
-    args.push("--all");
-    git(dir, &args).map(|_| ())
+    let m = dotgit.symlink_metadata().map_err(|e| e.to_string())?;
+    let r = if m.is_dir() {
+        std::fs::remove_dir_all(&dotgit)
+    } else {
+        std::fs::remove_file(&dotgit)
+    };
+    r.map_err(|e| format!("{}: {e}", dotgit.display()))
+}
+
+/// The git directory of the worktree at `dir`, absolute.
+pub fn worktree_git_dir(dir: &Path) -> Res<PathBuf> {
+    Ok(locate(dir)?.git_dir)
 }
 
 /// Delete `branch`, but only while it still points at `tip`.
@@ -1139,6 +1867,7 @@ pub fn raw_diff(dir: &Path, from: &str, to: Option<&str>) -> Res<String> {
         "--no-renames",
         "--full-index",
         "--no-abbrev",
+        no_sub_status(dir),
         from,
     ];
     args.extend(to);
@@ -1152,7 +1881,7 @@ pub fn changed_names_z(dir: &Path, cached: bool) -> Res<String> {
     if cached {
         args.push("--cached");
     }
-    args.extend(["--name-only", "-z", "--no-renames"]);
+    args.extend(["--name-only", "-z", "--no-renames", no_sub_status(dir)]);
     git(dir, &args)
 }
 
@@ -1201,7 +1930,14 @@ pub fn unstage(dir: &Path, paths: &[&str], env: &[(&str, &str)]) -> Res<Out> {
 
 /// Put `paths` back to HEAD, in the index and the working tree both.
 pub fn restore_from_head(dir: &Path, paths: &[&str], env: &[(&str, &str)]) -> Res<Out> {
-    let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
+    let mut args = vec![
+        "restore",
+        "--source=HEAD",
+        "--staged",
+        "--worktree",
+        "--no-recurse-submodules",
+        "--",
+    ];
     args.extend(paths);
     raw(dir, &args, env, None)
 }
@@ -1209,7 +1945,15 @@ pub fn restore_from_head(dir: &Path, paths: &[&str], env: &[(&str, &str)]) -> Re
 /// Tracked changes in a worktree, `git status --porcelain` with untracked
 /// files left out.
 pub fn tracked_changes(dir: &Path) -> Res<String> {
-    git(dir, &["status", "--porcelain", "--untracked-files=no"])
+    git(
+        dir,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            no_sub_status(dir),
+        ],
+    )
 }
 
 /// A worktree's status with every untracked and ignored file listed.
@@ -1221,6 +1965,7 @@ pub fn status_with_ignored(dir: &Path) -> Res<String> {
             "--porcelain",
             "--ignored",
             "--untracked-files=all",
+            no_sub_status(dir),
         ],
     )
 }
@@ -1251,11 +1996,13 @@ pub fn staged_names_from(dir: &Path, rev: &str, env: &[(&str, &str)]) -> Res<Out
 
 /// Replay `branch`'s commits above `upstream` onto `onto`, in `dir`'s worktree.
 pub fn rebase_onto(dir: &Path, onto: &str, upstream: &str) -> Res<Out> {
+    subs_kept(&locate(dir)?, &[onto, "HEAD"])?;
     raw(dir, &["rebase", "--onto", onto, upstream], &[], None)
 }
 
 /// Replay the checked-out branch onto `onto`.
 pub fn rebase(dir: &Path, onto: &str) -> Res<Out> {
+    subs_kept(&locate(dir)?, &[onto, "HEAD"])?;
     raw(dir, &["rebase", onto], &[], None)
 }
 
@@ -1266,7 +2013,12 @@ pub fn rebase_abort(dir: &Path) {
 
 /// Put the checked-out branch, the index and the working tree back to `sha`.
 pub fn reset_hard(dir: &Path, sha: &str) {
-    let _ = raw(dir, &["reset", "--hard", "--quiet", sha], &[], None);
+    let _ = raw(
+        dir,
+        &["reset", "--hard", "--no-recurse-submodules", "--quiet", sha],
+        &[],
+        None,
+    );
 }
 
 /// Fast-forward the checked-out branch to `commit`, or fail saying why.
@@ -1446,8 +2198,24 @@ pub fn body_of(dir: &Path, commit: &str) -> Option<String> {
 }
 
 /// The tree git would make of `a` and `b`, conflicts left in it.
+///
+/// Run in the git directory alone, with no work tree: a merge meeting a
+/// submodule looks inside it, and with a work tree git finds it through the
+/// `.git` there, which whoever writes the checkout can point at a repository
+/// of theirs; without one, git uses the one it keeps under `modules/`.
 pub fn merge_tree(dir: &Path, a: &str, b: &str) -> Res<Out> {
-    raw(dir, &["merge-tree", "--write-tree", a, b], &[], None)
+    let git_dir = locate(dir)?.git_dir;
+    let at = Loc {
+        cwd: git_dir.clone(),
+        git_dir,
+        work_tree: None,
+    };
+    let (ok, stdout, stderr) = raw_at(&at, &["merge-tree", "--write-tree", a, b], &[], None)?;
+    Ok(Out {
+        ok,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr,
+    })
 }
 
 /// Which of the objects named on `input` this repository has, and of what kind.
@@ -1571,7 +2339,7 @@ fn indexed(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Res<String> {
 
 /// Fill the index `env` names from `rev`'s tree.
 pub fn read_tree(dir: &Path, rev: &str, env: &[(&str, &str)]) -> Res<String> {
-    indexed(dir, &["read-tree", rev], env)
+    indexed(dir, &["read-tree", "--no-recurse-submodules", rev], env)
 }
 
 /// Put one entry in that index, as `<mode>,<blob>,<path>`.
@@ -1621,12 +2389,24 @@ pub fn tree_with(dir: &Path, common: &Path, base: &str, files: &[(&str, &str)]) 
 /// The version-control system's own version line, for a bug report; a fixed
 /// string when it cannot be asked. The only operation that needs no repository.
 pub fn version() -> String {
-    Command::new("git")
+    outside_any_repository()
         .arg("--version")
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|| "git unknown".into())
+}
+
+/// Git run from `/`, where no repository is found that whoever writes the
+/// checkout could have put there, with none named by the environment either.
+fn outside_any_repository() -> Command {
+    let mut c = git_cmd();
+    c.current_dir("/");
+    for k in SCOPE {
+        c.env_remove(k);
+    }
+    c.env("GIT_CEILING_DIRECTORIES", "/").stdin(Stdio::null());
+    c
 }
 
 #[cfg(test)]
