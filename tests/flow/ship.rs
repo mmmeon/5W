@@ -855,12 +855,12 @@ fn refused_sync_without_recursing(name: &str, inherited: bool) {
     assert_eq!(r.git(&r.main, &["rev-parse", "f/a"]), before);
 }
 
-/// `submodule.recurse=false` alone — the fast-forward is a call with no
-/// `--no-recurse-submodules` of its own — keeps an owner's `submodule.recurse`
-/// from having git run inside the trunk checkout's submodule, in the repository
-/// its `.git` names.
+/// The `-c submodule.recurse=false` on 5w's own git calls, alone: git hands it
+/// to what it runs, hooks included. A `post-merge` hook of the trunk checkout
+/// runs a plain `git reset --hard`, which recurses into a submodule — in the
+/// repository its `.git` names — unless the setting came down to it.
 #[test]
-fn the_no_recurse_setting_alone_keeps_the_fast_forward_out_of_a_submodule() {
+fn the_no_recurse_setting_reaches_the_hooks_git_runs_for_a_fast_forward() {
     let r = Repo::new("ffrecurse");
     let up = r.root.join("up");
     std::fs::create_dir_all(&up).unwrap();
@@ -924,12 +924,34 @@ fn the_no_recurse_setting_alone_keeps_the_fast_forward_out_of_a_submodule() {
     .unwrap();
     // The owner's config recurses into submodules.
     r.git(&r.main, &["config", "submodule.recurse", "true"]);
+    let hook = r.main.join(".git/hooks/post-merge");
+    std::fs::write(&hook, "#!/bin/sh\ngit reset -q --hard HEAD\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     let o = r.cli(&r.main, &["ship", "--ff", "f/a"]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(
         !marker.exists(),
         "git ran inside the repository the submodule's gitfile names: {err}"
     );
+}
+
+#[test]
+fn ship_refuses_a_locked_worktree_before_the_trunk_moves() {
+    let r = Repo::new("shiplocked");
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.git(&r.main, &["worktree", "lock", wt.to_str().unwrap()]);
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let err = r.refuses(&r.main, &["ship", "core/thing"]);
+    assert!(
+        err.contains("is locked") && err.contains("git worktree unlock"),
+        "{err}"
+    );
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    assert!(!r.main.join("thing.txt").exists());
 }
 
 #[test]

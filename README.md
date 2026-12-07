@@ -54,7 +54,7 @@ is read through the git directory git keeps for it under its worktree's (`module
 the one its `.git` names. Git itself still opens a submodule through its `.git` when a merge meets
 one, so: `merge-tree` runs without a work tree (git then uses `modules/<name>`); `ship --sync`
 refuses to rebase while a checked-out submodule's `.git` is anything but a gitfile naming that
-directory (`git submodule absorbgitdirs` makes it one); and no git call fetches missing objects on
+directory (move the submodule out of the worktree whole and leave an empty directory, as the refusal says: git run inside such a `.git` obeys the config in it); and no git call fetches missing objects on
 its own (`GIT_NO_LAZY_FETCH`), which is what a repository set up as a partial clone would run a
 command for. In a partial clone of your own repository, commands that need objects git has not
 fetched fail until you fetch them (`git backfill`, or `git fetch --refetch` without a filter):
@@ -1130,15 +1130,21 @@ which runs git inside each submodule wherever that `.git` points; a submodule wh
 still in place; `wt prune` instead lists such a worktree as kept, naming the submodule, and removes
 the rest. `--force` discards both the files and those commits (they stay in the object store
 until git prunes them, but nothing names them), but never a history kept in a `.git` directory
-inside the worktree, which may exist nowhere else: that refusal, at any depth, names the fix instead
-— `git submodule absorbgitdirs`, which moves it where git keeps the others; when a directory
-already sits there, moving the stale one away first; for a gitfile with nothing kept behind it,
-removing the submodule's directory and `git submodule update --init`.
+inside the worktree, which may exist nowhere else: that refusal, at any depth, names the fix. The
+fix runs no git inside the submodule, whose config whoever wrote the checkout controls (so not
+`git submodule absorbgitdirs` nor `submodule update`): move the whole submodule out of the worktree
+and leave an empty directory, `mv <worktree>/sub <elsewhere> && mkdir <worktree>/sub`, after which
+`submit`, `ship` and a plain `wt rm` all work; for a `.git` gitfile with no git directory kept
+behind it, `rm -rf` that directory and `mkdir` it (this discards its working files). A directory
+with files in it where a submodule is not checked out (git's status does not look there) refuses a
+plain `wt rm`, `wt prune` and `ship` too, since removing the worktree would delete them; `--force`
+discards them like any uncommitted file.
 Git's own status in a worktree is never asked to look inside a submodule either (it would run git wherever that `.git` points):
 `submit` and `ship` read each one as above, and refuse while one has uncommitted or untracked
 files, before anything lands — except one the repository asks git to ignore (`submodule.<name>.ignore`
 in its config or `.gitmodules`, else `diff.ignoreSubmodules`): `all` and `dirty` skip it, `untracked`
-skips its untracked files. A locked worktree is refused before anything is touched, by `wt rm` and
+skips its untracked files. `ship` also asks, before it lands, what the removal at its end will:
+the same refusals as `wt rm`, whatever the ignore setting. A locked worktree is refused before anything is touched, by `wt rm` and
 by `ship` before it lands (`git worktree unlock`). A worktree that only needs a submodule's files can
 skip the checkout: have `worktrees.install` export them, e.g.
 `git --git-dir=<common>/modules/<name> archive <sha> | tar -x -C <path>`.

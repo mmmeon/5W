@@ -391,9 +391,17 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     let branch_wt = git::worktree_of(p, &branch)?;
     if let Some(w) = &branch_wt {
         wt::refuse_locked(w)?;
-        if git::dirty_deep(w)? {
+        let subs = git::submodules(w)?;
+        if git::dirty_deep(w, &subs)? {
             bail!(
                 "{branch} has uncommitted files in {}; commit or clean them",
+                w.display()
+            );
+        }
+        // What the removal at the end checks, asked while refusing is still free.
+        if let Some((path, why)) = wt::submodule_blocker(&subs, false)? {
+            bail!(
+                "submodule {path} in {} has {why}; push or clean them before shipping",
                 w.display()
             );
         }
