@@ -132,10 +132,17 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     let (judged, note) = crate::lint::under_committed_rules(repo);
     crate::lint::hold_note(note);
     let repo = judged.as_ref().unwrap_or(repo);
+    let named = branch.is_some();
     let res = match accepted {
         true => ship_accepted(repo, o),
         false => match branch.or_else(|| git::current_branch(&repo.cwd)) {
-            Some(b) => ship(repo, &b, &o),
+            Some(b) => {
+                // The branch came from the current directory: the rerun names it.
+                if !named {
+                    o.rerun = crate::writable::command_line(&o.rerun, std::slice::from_ref(&b));
+                }
+                ship(repo, &b, &o)
+            }
             None => Err(format!(
                 "not on a branch: name the one to ship ({} ship --help)",
                 repo.cfg.cmd_tasks
@@ -714,7 +721,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         && let Err(e) = wt::remove(repo, &branch, false)
     {
         bail!(
-            "{branch} landed on {trunk}, but its worktree could not be removed ({e}); `{} rm {branch}` then `git branch -D {branch}`",
+            "{branch} landed on {trunk}, but its worktree could not be removed ({e}); `{} rm {branch}` then `git update-ref -d refs/heads/{branch}`",
             repo.cfg.cmd_wt
         );
     }
@@ -745,7 +752,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     }
     // Not `git branch -D`: that also rewrites `.git/config`, which may be read-only.
     git::delete_branch_at(p, &branch, &tip).map_err(|e| {
-        format!("{branch} landed on {trunk}, but its branch was not deleted ({e}); `git branch -D {branch}`")
+        format!("{branch} landed on {trunk}, but its branch was not deleted ({e}); `git update-ref -d refs/heads/{branch}`")
     })?;
     git::config_remove_section(p, &format!("git-town-branch.{branch}"));
     println!(

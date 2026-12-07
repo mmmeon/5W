@@ -62,6 +62,8 @@ fn wt_new_and_ship_carry_on_when_git_config_cannot_be_written() {
         err.contains(".git/config") && err.contains("5w wt setup"),
         "{err}"
     );
+    // Refused before the hook went in, not after.
+    assert!(!r.main.join(".git/hooks/pre-commit").exists());
 }
 
 /// A sandbox may mount `.git/worktrees` read-only: git keeps there the directory of
@@ -169,6 +171,25 @@ fn ship_accepted_with_nothing_accepted_runs_when_git_worktrees_is_read_only() {
     let _ro = worktrees_read_only(&r);
     let out = r.ok(&r.main, &["ship", "--accepted"]);
     assert!(out.contains("no accepted branch"), "{out}");
+}
+
+/// The command a refusal hands back runs elsewhere: it names what the current
+/// directory decided (the branch shipped, the parent branched from).
+#[test]
+fn read_only_refusals_name_what_the_current_directory_decided() {
+    let r = Repo::new("rorerun");
+    r.ok(&r.main, &["wt", "new", "s/x"]);
+    let x = r.wt("s/x");
+    r.commit_in(&x, "x", "x\n");
+    let ro = worktrees_read_only(&r);
+    let err = r.refuses(&x, &["wt", "new", "s/b"]);
+    assert!(err.contains("`5w wt new s/b --from s/x`"), "{err}");
+    let err = r.refuses(&x, &["ship", "--force"]);
+    assert!(err.contains("`5w ship --force s/x`"), "{err}");
+    // A multi-line message stays on the one line, quoted to paste back.
+    let err = r.refuses(&x, &["ship", "--force", "-m", "subject\n\nbody"]);
+    assert!(err.contains(r"-m $'subject\n\nbody' s/x`"), "{err}");
+    drop(ro);
 }
 
 /// `--accepted` lands each branch whole, worktree and branch removed, and stops before

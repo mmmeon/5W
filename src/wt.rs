@@ -194,7 +194,12 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     if dir.exists() {
         bail!("{} already exists", dir.display());
     }
-    writable::require(repo, &adding(repo), &rerun(repo, "new", rest))?;
+    // The parent may have come from the current directory: the rerun names it.
+    let mut args = rest.to_vec();
+    if !args.iter().any(|a| a == "--from") {
+        args.extend(["--from".to_string(), parent.clone()]);
+    }
+    writable::require(repo, &adding(repo), &rerun(repo, "new", &args))?;
     crate::lint::say_note();
     // Branch off the parent's tip and record the lineage git-town reads. Not
     // `git town append`: that moves the current worktree onto the child.

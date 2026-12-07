@@ -83,19 +83,37 @@ pub fn require(repo: &Repo, parts: &[Part], rerun: &str) -> Res<()> {
 }
 
 /// `base` and `args` as one command line to run again, an argument quoted
-/// where a shell would split or expand it.
+/// where a shell would split or expand it: in single quotes, or, with a
+/// newline or other control character in it, in `$'...'` so the line stays one.
 pub fn command_line(base: &str, args: &[String]) -> String {
-    let safe = |a: &str| {
-        !a.is_empty()
-            && a.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"/._-=:@+,".contains(&c))
-    };
     let mut out = base.to_string();
     for a in args {
         out.push(' ');
-        match safe(a) {
-            true => out.push_str(a),
-            false => out.push_str(&format!("'{}'", a.replace('\'', r"'\''"))),
+        let safe = !a.is_empty()
+            && a.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"/._-=:@+,".contains(&c));
+        if safe {
+            out.push_str(a);
+        } else if a.chars().any(char::is_control) {
+            out.push_str("$'");
+            for c in a.chars() {
+                match c {
+                    '\n' => out.push_str("\\n"),
+                    '\t' => out.push_str("\\t"),
+                    '\\' => out.push_str("\\\\"),
+                    '\'' => out.push_str("\\'"),
+                    c if c.is_control() => {
+                        let mut b = [0; 4];
+                        for byte in c.encode_utf8(&mut b).bytes() {
+                            out.push_str(&format!("\\x{byte:02x}"));
+                        }
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push('\'');
+        } else {
+            out.push_str(&format!("'{}'", a.replace('\'', r"'\''")));
         }
     }
     out
@@ -123,14 +141,12 @@ fn existing(path: &Path) -> &Path {
     path.ancestors().find(|p| p.exists()).unwrap_or(path)
 }
 
-#[cfg(unix)]
 unsafe extern "C" {
     fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
 }
 
 /// `access(path, W_OK)`: permission bits and a read-only mount both count, and
 /// a read-only mount fails with EROFS once the bits allow the write.
-#[cfg(unix)]
 fn access_w(path: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
@@ -138,14 +154,6 @@ fn access_w(path: &Path) -> std::io::Result<()> {
     match unsafe { access(c.as_ptr(), 2) } {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()),
-    }
-}
-
-#[cfg(not(unix))]
-fn access_w(path: &Path) -> std::io::Result<()> {
-    match fs::metadata(path)?.permissions().readonly() {
-        true => Err(std::io::ErrorKind::PermissionDenied.into()),
-        false => Ok(()),
     }
 }
 
@@ -173,15 +181,9 @@ fn mount_points(table: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
         .map(|m| path_of(unescape(m)))
 }
 
-#[cfg(unix)]
 fn path_of(bytes: Vec<u8>) -> PathBuf {
     use std::os::unix::ffi::OsStringExt;
     PathBuf::from(std::ffi::OsString::from_vec(bytes))
-}
-
-#[cfg(not(unix))]
-fn path_of(bytes: Vec<u8>) -> PathBuf {
-    PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// A mountinfo path, whose space, tab, newline and backslash are written as
@@ -232,6 +234,21 @@ mod tests {
             assert_eq!(mount_under(&[&fresh]), None);
             let _ = fs::remove_dir(&fresh);
         }
+    }
+
+    #[test]
+    fn command_lines_quote_for_one_line_and_paste_back() {
+        let l = |a: &str| command_line("5w x", &[a.to_string()]);
+        assert_eq!(l("plain-1.0"), "5w x plain-1.0");
+        assert_eq!(l("a b"), "5w x 'a b'");
+        assert_eq!(l("it's"), r"5w x 'it'\''s'");
+        assert_eq!(l("$HOME"), "5w x '$HOME'");
+        assert_eq!(l(""), "5w x ''");
+        assert_eq!(l("-m"), "5w x -m");
+        assert_eq!(l("a\nb\tc"), r"5w x $'a\nb\tc'");
+        assert_eq!(l("a\x01'\\\n$"), r"5w x $'a\x01\'\\\n$'");
+        assert_eq!(l("\u{7f}é"), "5w x $'\\x7fé'");
+        assert!(!l("s\n\nb").contains('\n'));
     }
 
     /// A mode set until dropped, restored even when the test fails.
