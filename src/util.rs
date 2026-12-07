@@ -87,10 +87,154 @@ pub fn truncate(s: &str, n: usize) -> String {
     }
 }
 
+// --- paths a caller may choose -------------------------------------------------
+//
+// The checkout, the worktrees and `.git/5w` may be written by whoever runs 5w
+// (an agent in a sandbox, say) while 5w itself runs with more reach. So a path
+// read from them names something inside by its text alone, and 5w writes only
+// through real directories, never through a symlink in a file's place.
+
+/// A path from a checkout's root that stays in it by its text: not empty,
+/// relative, with no `..` component.
+pub fn stays_inside(p: &str) -> bool {
+    use std::path::Component;
+    let path = std::path::Path::new(p);
+    !p.is_empty()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+/// Refuse when a directory between `root` and `rel` is a symlink: a write
+/// through one lands wherever it points. A missing directory ends the check (it
+/// is created, not followed); `rel` itself is the caller's to judge.
+pub fn refuse_linked_dirs(root: &std::path::Path, rel: &str) -> Res<()> {
+    let mut at = root.to_path_buf();
+    let mut parts: Vec<_> = std::path::Path::new(rel).components().collect();
+    parts.pop();
+    for c in parts {
+        at.push(c);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => bail!(
+                "{} is a symlink; 5w writes {rel} only through real directories — replace the link with a directory",
+                at.display()
+            ),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// Refuse when `path` is a symlink: what 5w writes there would land wherever
+/// it points.
+pub fn refuse_link(path: &std::path::Path) -> Res<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!(
+            "{} is a symlink; 5w does not write through one — remove it (`rm {}`)",
+            path.display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// `open(2)`'s `O_NOFOLLOW`, which std does not name: opening a symlink fails.
+/// Its value differs by OS and, on Linux, by architecture.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
+))]
+pub const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    ))
+))]
+pub const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+pub const O_NOFOLLOW: i32 = 0x100;
+#[cfg(any(target_os = "illumos", target_os = "solaris"))]
+pub const O_NOFOLLOW: i32 = 0x20000;
+/// Elsewhere unknown: the `refuse_link` check before each open stands alone.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "illumos",
+    target_os = "solaris"
+)))]
+pub const O_NOFOLLOW: i32 = 0;
+
+/// Options that open a file for writing and refuse a symlink in its place.
+pub fn write_options() -> std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).custom_flags(O_NOFOLLOW);
+    o
+}
+
+/// `fs::write`, refusing a symlink in `path`'s place rather than writing where
+/// it points.
+pub fn write_file(path: &std::path::Path, contents: impl AsRef<[u8]>) -> Res<()> {
+    use std::io::Write;
+    refuse_link(path)?;
+    write_options()
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(contents.as_ref()))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Sty, colour, one_line};
     use std::ffi::OsStr;
+
+    #[test]
+    fn o_nofollow_refuses_a_symlink_on_this_target() {
+        let d = std::env::temp_dir().join(format!("5w-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("real"), "keep\n").unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("link")).unwrap();
+        assert!(super::write_options().open(d.join("link")).is_err());
+        assert!(super::write_options().open(d.join("real")).is_ok());
+        assert_eq!(std::fs::read_to_string(d.join("real")).unwrap(), "keep\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stays_inside_takes_relative_paths_without_dot_dot() {
+        for ok in ["TASKS.md", "docs/CLOSED.md", "./a", "docs/"] {
+            assert!(super::stays_inside(ok), "{ok}");
+        }
+        for bad in ["", "/etc/passwd", "../x", "a/../b", "a/.."] {
+            assert!(!super::stays_inside(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn colour_is_off_for_dumb_terminals_and_no_color() {

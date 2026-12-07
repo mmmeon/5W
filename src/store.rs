@@ -715,10 +715,9 @@ struct Lock(#[allow(dead_code)] fs::File);
 
 fn lock(repo: &Repo) -> Res<Lock> {
     let path = repo.common.join("5w.lock");
-    let f = fs::OpenOptions::new()
+    let f = crate::util::write_options()
         .create(true)
         .truncate(false)
-        .write(true)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     f.lock()
@@ -830,6 +829,7 @@ fn begin(repo: &Repo) -> Res<(Lock, String, Option<PathBuf>, Copies, Copies)> {
     for name in [&repo.cfg.file, &repo.cfg.archive] {
         refuse_link(repo, checkout.as_deref(), &old, name)?;
         if let Some(w) = checkout.as_deref() {
+            crate::util::refuse_linked_dirs(w, name)?;
             refuse_working_link(repo, w, &old, name)?;
         }
     }
@@ -1057,7 +1057,7 @@ fn record_missed(repo: &Repo, old: &str, new: &str) {
         .ok()
         .and_then(|t| t.split_whitespace().next().map(String::from))
         .filter(|f| f.bytes().all(|b| b.is_ascii_hexdigit()) && !f.is_empty());
-    let _ = fs::write(
+    let _ = crate::util::write_file(
         &path,
         format!("{} {new}\n", first.as_deref().unwrap_or(old)),
     );
@@ -1907,7 +1907,10 @@ impl Pending {
                     c.name
                 )
             };
-            let target = resolve(&w.join(&c.name));
+            // Never through a symlink: `begin` refused one in the file's place,
+            // and a directory on the way is refused here, where it is written.
+            crate::util::refuse_linked_dirs(w, &c.name)?;
+            let target = w.join(&c.name);
             if target.is_dir() {
                 bail!("{}", fail(&"a directory is in its place"));
             }
@@ -1943,7 +1946,7 @@ impl Pending {
                 file,
                 name: c.name.clone(),
             });
-            fs::write(&at, nw).map_err(|e| fail(&e))?;
+            write_new(&at, nw.as_bytes()).map_err(|e| fail(&e))?;
             if let Some(mode) = mode {
                 fs::set_permissions(&at, mode).map_err(|e| fail(&e))?;
             }
@@ -1984,7 +1987,8 @@ impl Tmp {
                 if let Some(dir) = self.beside.parent() {
                     remove_stale(dir, &format!(".{}.{TMP}", self.file), "", 2);
                 }
-                let r = fs::copy(&self.at, &self.beside)
+                let r = fs::read(&self.at)
+                    .and_then(|b| write_new(&self.beside, &b))
                     .and_then(|_| rename(&self.beside, &self.target));
                 if r.is_err() {
                     let _ = fs::remove_file(&self.beside);
@@ -2023,17 +2027,14 @@ impl Drop for Pending {
     }
 }
 
-/// Where a write to `path` lands: through a symlink, dangling or not, to the
-/// file it names, as a plain write would go.
-fn resolve(path: &Path) -> PathBuf {
-    let mut p = path.to_path_buf();
-    for _ in 0..40 {
-        match fs::read_link(&p) {
-            Ok(to) => p = p.parent().map_or(to.clone(), |d| d.join(&to)),
-            Err(_) => break,
-        }
-    }
-    p
+/// Write a temporary file that must not be there yet: never through a symlink
+/// someone left in its place.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    crate::util::write_options()
+        .create_new(true)
+        .open(path)?
+        .write_all(bytes)
 }
 
 /// Remove the temporary files a killed run left in `dir`: exactly

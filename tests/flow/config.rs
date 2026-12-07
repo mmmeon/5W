@@ -354,6 +354,65 @@ fn a_config_value_with_a_control_character_is_a_one_line_refusal_naming_its_key(
 }
 
 #[test]
+fn a_file_archive_trunk_or_doc_outside_the_checkout_or_read_as_an_option_is_refused() {
+    let r = Repo::new("config-names");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let at = |line: &str| cfg.lines().position(|l| l == line).unwrap() + 1;
+    let docs = "area_docs = [\"README.md\", \"DESIGN.md\"]";
+    for (line, bad, key) in [
+        ("file = \"TASKS.md\"", "file = \"/tmp/TASKS.md\"", "file"),
+        ("file = \"TASKS.md\"", "file = \"../TASKS.md\"", "file"),
+        ("file = \"TASKS.md\"", "file = \"q/../../TASKS.md\"", "file"),
+        ("file = \"TASKS.md\"", "file = \"-TASKS.md\"", "file"),
+        (
+            "archive = \"DONE.md\"",
+            "archive = \"/tmp/DONE.md\"",
+            "archive",
+        ),
+        (
+            "archive = \"DONE.md\"",
+            "archive = \"../DONE.md\"",
+            "archive",
+        ),
+        (
+            "archive = \"DONE.md\"",
+            "archive = \"--output=DONE.md\"",
+            "archive",
+        ),
+        ("trunk = \"main\"", "trunk = \"-main\"", "trunk"),
+        ("trunk = \"main\"", "trunk = \"--upload-pack=x\"", "trunk"),
+        ("trunk = \"main\"", "trunk = \"ma..in\"", "trunk"),
+        ("trunk = \"main\"", "trunk = \"ma in\"", "trunk"),
+        (
+            "context = []",
+            "context = [\"../outside.md\"]",
+            "delegate.context",
+        ),
+        ("context = []", "context = [\"/etc/\"]", "delegate.context"),
+        (
+            docs,
+            "area_docs = [\"README.md\", \"../x.md\"]",
+            "delegate.area_docs",
+        ),
+    ] {
+        std::fs::write(r.main.join(".5w.toml"), cfg.replace(line, bad)).unwrap();
+        let want = format!("config line {}: {key} must ", at(line));
+        for cmd in [&["ready"][..], &["doctor"], &["add", "x"]] {
+            let err = r.refuses(&r.main, cmd);
+            assert!(err.contains(&want), "{bad} {cmd:?}: {want:?} in {err:?}");
+        }
+    }
+    // Inside the checkout, a directory included, they read as before.
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace("archive = \"DONE.md\"", "archive = \"./docs/DONE.md\"")
+            .replace("context = []", "context = [\"plan/\", \"./x.md\"]"),
+    )
+    .unwrap();
+    r.ok(&r.main, &["ready"]);
+}
+
+#[test]
 fn a_committed_config_value_with_a_control_character_is_read_by_the_last_one_line_value() {
     // The last: every config since the rename is broken too (a key this 5w does
     // not know), so the last that reads still says TASKS.md.

@@ -987,6 +987,17 @@ fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
         .find(|f| root.join(f).is_file())
 }
 
+/// Whether a brief may cite `rel` in `root`: a path inside it by its text and,
+/// where it exists, where it leads, so no brief reads or names a file outside.
+fn inside(root: &Path, rel: &str) -> bool {
+    crate::util::stays_inside(rel)
+        && match (root.join(rel).canonicalize(), root.canonicalize()) {
+            (Ok(p), Ok(r)) => p.starts_with(r),
+            (Err(_), _) => true,
+            (Ok(_), Err(_)) => false,
+        }
+}
+
 /// The docs a brief for a task in `area` cites whole, resolved against `root`:
 /// `delegate.context`, then the area's `area_docs` that exist.
 fn cited_docs(root: &Path, cfg: &crate::config::Config, area: Option<&str>) -> Vec<String> {
@@ -994,11 +1005,12 @@ fn cited_docs(root: &Path, cfg: &crate::config::Config, area: Option<&str>) -> V
         .context_docs
         .iter()
         .filter_map(|d| resolve_doc(root, d, area))
+        .filter(|f| inside(root, f))
         .collect();
     if let Some(a) = area {
         for d in &cfg.area_docs {
             if let Some(f) = resolve_doc(root, &format!("{a}/{d}"), area)
-                .filter(|f| root.join(f).is_file() && !docs.contains(f))
+                .filter(|f| inside(root, f) && root.join(f).is_file() && !docs.contains(f))
             {
                 docs.push(f);
             }
@@ -1027,11 +1039,14 @@ fn task_refs(repo: &Repo, area: Option<&str>, text: &str) -> Vec<String> {
         .into_iter()
         .filter_map(|r| {
             let file = r.split(' ').next().unwrap_or_default();
-            if repo.primary.join(file).is_file() {
+            if inside(&repo.primary, file) && repo.primary.join(file).is_file() {
                 return Some(r);
             }
             dirs.iter()
-                .find(|d| repo.primary.join(d).join(file).is_file())
+                .find(|d| {
+                    let f = format!("{d}{file}");
+                    inside(&repo.primary, &f) && repo.primary.join(f).is_file()
+                })
                 .map(|d| format!("{d}{r}"))
         })
         .collect()
@@ -1102,7 +1117,7 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>) -> String {
             .map(|r| {
                 let file = r.split(' ').next().unwrap_or_default();
                 let root = wt
-                    .filter(|w| w.join(file).is_file())
+                    .filter(|w| inside(w, file) && w.join(file).is_file())
                     .unwrap_or(&repo.primary);
                 crate::sections::describe(&root.join(file), r)
             })

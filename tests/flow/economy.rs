@@ -265,6 +265,27 @@ fn a_brief_cites_no_md_that_is_absent_from_the_repository() {
 }
 
 #[test]
+fn a_brief_cites_no_file_outside_the_checkout() {
+    let r = Repo::new("refs-outside");
+    std::fs::write(r.root.join("secret.md"), "# hidden heading\n").unwrap();
+    std::os::unix::fs::symlink(r.root.join("secret.md"), r.main.join("leak.md")).unwrap();
+    std::fs::write(r.main.join("README.md"), "# 1 here\n").unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
+    let abs = r.root.join("secret.md");
+    let body = format!(
+        "See ../secret.md #1, {} #1, leak.md #1 and README.md #1.",
+        abs.display()
+    );
+    r.ok(&r.main, &["add", "fix it", "--body", &body]);
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    let refs = b.lines().find(|l| l.starts_with("refs: ")).unwrap_or("");
+    assert!(refs.starts_with("refs: README.md #1 \"1 here\""), "{b}");
+    assert!(!refs.contains("secret") && !refs.contains("leak"), "{b}");
+    assert!(!b.contains("hidden heading"), "{b}");
+}
+
+#[test]
 fn a_brief_for_a_branch_cut_before_a_split_says_to_rebase() {
     let r = with_doc_dirs("doc-dir-rebase");
     r.ok(&r.main, &["add", "one", "area:ara"]);

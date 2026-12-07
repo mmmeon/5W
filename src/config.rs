@@ -43,6 +43,25 @@ pub fn is_one_line(v: &str) -> bool {
     !v.chars().any(char::is_control)
 }
 
+/// A name `git check-ref-format --branch` accepts, read without running git: no
+/// leading `-` (an option to every git command it reaches), not `HEAD`, and a
+/// valid ref under `refs/heads/`.
+pub fn is_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name != "HEAD"
+        && name != "@"
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.ends_with('.')
+        && !name
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b" ~^:?*[\\".contains(&b))
+        && name
+            .split('/')
+            .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
+}
+
 /// Keys whose text is prose or a command, never a ref, a path or refusal text:
 /// they may hold tabs and run to several lines. Every other string is one line.
 fn free_text(key: &str) -> bool {
@@ -568,6 +587,27 @@ impl Config {
                 _ => Err(format!("config: {k} must be an array of strings")),
             }
         };
+        // The queue and archive are written: a path inside the checkout, and
+        // never one git or a shell could read as an option.
+        let file = |v: &Val, k: &str| -> Res<String> {
+            let f = s(v, k)?;
+            if f.starts_with('-') || !crate::util::stays_inside(&f) {
+                bail!(
+                    "config: {k} must be a relative path inside the checkout, with no .. and not starting with -: {f:?}"
+                );
+            }
+            Ok(f)
+        };
+        // Docs a brief cites are read: inside the checkout by their text.
+        let docs = |v: &Val, k: &str| -> Res<Vec<String>> {
+            let a = arr(v, k)?;
+            if let Some(d) = a.iter().find(|d| !crate::util::stays_inside(d)) {
+                bail!(
+                    "config: {k} must hold relative paths inside the checkout, with no ..: {d:?}"
+                );
+            }
+            Ok(a)
+        };
         let boolean = |v: &Val, k: &str| -> Res<bool> {
             match v {
                 Val::Bool(b) => Ok(*b),
@@ -591,13 +631,21 @@ impl Config {
             let mut one = || -> Res<()> {
                 match k.as_str() {
                     "requires" => c.requires = Some(s(v, k)?),
-                    "file" => c.file = s(v, k)?,
-                    "archive" => c.archive = s(v, k)?,
+                    "file" => c.file = file(v, k)?,
+                    "archive" => c.archive = file(v, k)?,
                     "title_max" => match v {
                         Val::Int(n) if *n >= 0 => c.title_max = *n as usize,
                         _ => bail!("config: title_max must be a non-negative integer"),
                     },
-                    "trunk" => c.trunk = Some(s(v, k)?),
+                    "trunk" => {
+                        let t = s(v, k)?;
+                        if !is_branch_name(&t) {
+                            bail!(
+                                "config: trunk must be a branch name git accepts (git check-ref-format --branch), not starting with -: {t:?}"
+                            );
+                        }
+                        c.trunk = Some(t);
+                    }
                     "perennial" => c.perennial = arr(v, k)?,
                     "commit_prefix" => c.commit_prefix = s(v, k)?,
                     "default_lane" => {
@@ -613,8 +661,8 @@ impl Config {
                     "worktrees.install" => c.install = Some(s(v, k)?),
                     "worktrees.install_marker" => c.install_marker = Some(s(v, k)?),
                     "worktrees.disposable" => c.disposable = arr(v, k)?,
-                    "delegate.context" => c.context_docs = arr(v, k)?,
-                    "delegate.area_docs" => c.area_docs = arr(v, k)?,
+                    "delegate.context" => c.context_docs = docs(v, k)?,
+                    "delegate.area_docs" => c.area_docs = docs(v, k)?,
                     "delegate.doc_max_kb" => match v {
                         Val::Int(n) if *n >= 0 => c.doc_max_kb = *n as usize,
                         _ => bail!("config: delegate.doc_max_kb must be a non-negative integer"),
@@ -756,6 +804,55 @@ mod tests {
         assert_eq!(c.lane("legacy").unwrap().kind, LaneKind::Manual);
         assert_eq!(c.levels[&1], "tiny");
         assert_eq!(c.brief_footer.as_deref(), Some("line one\nline \"two\"\n"));
+    }
+
+    #[test]
+    fn branch_names_are_judged_as_git_judges_them() {
+        for name in [
+            "main",
+            "release/1.x",
+            "a-b_c",
+            "x@y",
+            "-main",
+            "--upload-pack=x",
+            "HEAD",
+            "@",
+            "",
+            "a..b",
+            "a@{1}",
+            "a.",
+            "a/.b",
+            ".a",
+            "a.lock",
+            "a/b.lock/c",
+            "a//b",
+            "/a",
+            "a/",
+            "a b",
+            "a~1",
+            "a^",
+            "a:b",
+            "a?",
+            "a*",
+            "a[b",
+            "a\\b",
+            "a\tb",
+        ] {
+            let git = std::process::Command::new("git")
+                .args(["check-ref-format", "--branch", name])
+                .output()
+                .unwrap()
+                .status
+                .success();
+            let ours = is_branch_name(name);
+            // git takes `-x` as a branch name, and `@` as the current branch's;
+            // 5w takes neither, on purpose.
+            if name.starts_with('-') || name == "@" {
+                assert!(!ours, "{name:?}");
+            } else {
+                assert_eq!(ours, git, "{name:?}");
+            }
+        }
     }
 
     #[test]

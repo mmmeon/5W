@@ -136,6 +136,64 @@ fn doctor_finds_stale_installed_files_and_update_files_refreshes_them() {
 }
 
 #[test]
+fn init_and_update_files_write_nothing_through_a_symlink() {
+    // init: a dangling link where PROTOCOL.md goes, and the queue in a linked
+    // directory.
+    let r = Repo::uninit("init-links", "main");
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(outside.join("PROTOCOL.md"), r.main.join("PROTOCOL.md")).unwrap();
+    let err = r.refuses(&r.main, &["init"]);
+    assert!(err.contains("PROTOCOL.md is a symlink"), "{err}");
+    assert!(!r.main.join(".5w.toml").exists());
+    std::fs::remove_file(r.main.join("PROTOCOL.md")).unwrap();
+    std::fs::write(r.main.join(".5w.toml"), "file = \"q/TASKS.md\"\n").unwrap();
+    std::os::unix::fs::symlink(&outside, r.main.join("q")).unwrap();
+    let err = r.refuses(&r.main, &["init"]);
+    assert!(err.contains("q is a symlink"), "{err}");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+    // update-files: refused before anything is written, the link left as it was.
+    let r = Repo::new("update-files-links");
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(r.main.join("PROTOCOL.md"), "old\n").unwrap();
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(outside.join("cfg"), &cfg).unwrap();
+    std::fs::remove_file(r.main.join(".5w.toml")).unwrap();
+    std::os::unix::fs::symlink(outside.join("cfg"), r.main.join(".5w.toml")).unwrap();
+    let err = r.refuses(&r.main, &["update-files", "--pin", "--force"]);
+    assert!(err.contains(".5w.toml is a symlink"), "{err}");
+    assert_eq!(std::fs::read_to_string(outside.join("cfg")).unwrap(), cfg);
+    assert_eq!(
+        std::fs::read_to_string(r.main.join("PROTOCOL.md")).unwrap(),
+        "old\n"
+    );
+}
+
+#[test]
+fn a_quote_in_the_queue_name_stays_inside_the_hooks_shell_word() {
+    let r = Repo::new("hook-quote");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml"))
+        .unwrap()
+        .replace("file = \"TASKS.md\"", "file = \"x';touch pwned;'.md\"");
+    std::fs::write(r.main.join(".5w.toml"), cfg).unwrap();
+    std::fs::rename(r.main.join("TASKS.md"), r.main.join("x';touch pwned;'.md")).unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "queue renamed", "--no-verify"]);
+    r.ok(&r.main, &["hook", "install"]);
+    // Run as where 5w is not on PATH: the fallback that greps the names.
+    let o = Command::new("sh")
+        .arg(r.main.join(".git/hooks/pre-commit"))
+        .current_dir(&r.main)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert!(!r.main.join("pwned").exists());
+}
+
+#[test]
 fn version_latest_reports_the_newest_release_and_changes_nothing() {
     let rel = Releases::new("latest");
     let path = std::env::var("PATH").unwrap();

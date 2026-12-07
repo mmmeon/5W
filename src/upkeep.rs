@@ -111,12 +111,15 @@ pub fn hook_script(repo: &Repo, kind: &str) -> String {
         let (shebang, rest) = PRE_RECEIVE.split_once('\n').unwrap_or((PRE_RECEIVE, ""));
         return format!("{shebang}\n# 5w {VERSION} hook\n{rest}");
     }
+    // Each name one single-quoted shell word, whatever it holds.
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     format!(
         "#!/bin/sh\n{HOOK_MARK} — checks queue edits against PROTOCOL.md\n# 5w {VERSION} hook\n\
          if command -v 5w >/dev/null 2>&1; then\n  exec 5w lint --staged\nfi\n\
-         if git diff --cached --name-only | grep -qx -e '{}' -e '{}'; then\n  \
+         if git diff --cached --name-only | grep -qx -e {} -e {}; then\n  \
          echo '5w is not installed: this queue edit is unchecked. Follow PROTOCOL.md.' >&2\nfi\nexit 0\n",
-        repo.cfg.file, repo.cfg.archive
+        quote(&repo.cfg.file),
+        quote(&repo.cfg.archive)
     )
 }
 
@@ -193,6 +196,10 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
     // Judged before anything is written: a run that refuses leaves the worktree
     // exactly as it was.
     let proto = top.join("PROTOCOL.md");
+    crate::util::refuse_link(&proto)?;
+    if pin {
+        crate::util::refuse_link(&top.join(crate::store::CONFIG_FILE))?;
+    }
     let have = fs::read_to_string(&proto).ok();
     let want = protocol_text();
     let stale = have.as_deref() != Some(want.as_str());
@@ -202,7 +209,7 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
         bail!("{why}");
     }
     if stale {
-        fs::write(&proto, &want).map_err(|e| e.to_string())?;
+        crate::util::write_file(&proto, &want)?;
         changed.push("PROTOCOL.md".to_string());
     }
 
@@ -237,7 +244,7 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
         }
         let new = lines.join("\n") + "\n";
         if new != text {
-            fs::write(&cfg, new).map_err(|e| e.to_string())?;
+            crate::util::write_file(&cfg, new)?;
             changed.push(format!("{} ({line})", crate::store::CONFIG_FILE));
         }
     }

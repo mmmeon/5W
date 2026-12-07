@@ -260,7 +260,9 @@ that makes either a symlink or points one elsewhere: a retargeted link would aim
 queue writes at another file. A commit that turns such a link back into a file is linted against the
 file as the first-parent history last held it, not the link's empty reading, so a restore that drops
 rows is flagged. A link only the trunk checkout holds refuses too, naming where it points
-(rows edited through it live there) and the `rm` and `git checkout` that restore the file. Every
+(rows edited through it live there) and the `rm` and `git checkout` that restore the file, and so
+does a symlinked directory on the way to either (`docs` when the archive is `docs/DONE.md`): nothing
+is committed or written through it. Every
 such fix is `git -C <checkout>` with absolute paths, so typed in a worktree it still lands in the
 trunk checkout; and `5w ci --branch` reports a queue or archive that is a
 symlink on the trunk rather than reading the link as an empty queue. A temporary file or private index a killed run left in the
@@ -941,7 +943,8 @@ The queue is read by agents, so every read is priced in tokens.
   measures what an entry resolves to against `doc_max_kb`. Where to cut the prose is the project's
   call; `5w` splits nothing. Docs resolve against the primary checkout, so a branch cut before the
   split may lack a cited file: the brief then adds `rebase: <branch> lacks plan/faces.md — git
-  rebase main in its worktree first`.
+  rebase main in its worktree first`. A brief cites nothing outside the checkout: a citation in a
+  task's text that is absolute, holds `..`, or leads out through a symlink is left out.
 - **Help is per command.** `5w <command> --help` prints that command's entry from the listing (and
   the `filters`, `out` or `ids` line it refers to), not the whole listing; bare `5w --help` prints
   all of it, ending with a `docs` line linking this README on the web (the `repository` field in
@@ -1140,7 +1143,7 @@ on one line.
 
 | Key                                         |                                                                                       |
 | ------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `trunk`, `file`, `archive`, `commit_prefix` | where the queue and its archive live, how commits read                                |
+| `trunk`, `file`, `archive`, `commit_prefix` | where the queue and its archive live, how commits read; `file` and `archive` are relative paths inside the checkout (no `..`, no leading `-`), `trunk` a name `git check-ref-format --branch` takes, without a leading `-` |
 | `title_max`                                 | longest task line text before it is split into title and body (0: off)                |
 | `perennial`                                 | branches never shipped, rebased or deleted (git-town's list is honoured too)          |
 | `require_task`                              | refuse to ship a branch no task names                                                 |
@@ -1149,7 +1152,7 @@ on one line.
 | `[levels]`                                  | the tier text per complexity                                                          |
 | `[lanes.<name>]`                            | `kind`, `section`; `delegable`, `close`, `note`, `refuse` override the kind            |
 | `[worktrees]`                               | `root`, `links_file`, `install`, `install_marker`, `disposable`                       |
-| `[delegate]`                                | `context`, `area_docs` (an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
+| `[delegate]`                                | `context`, `area_docs` (relative paths inside the checkout, no `..`; an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
 | `[review]`                                  | `checklist`, printed under `5w review`                                                |
 | `[commands]`                                | how briefs spell the tools: `tasks`, `wt`, `ship`                                     |
 
@@ -1249,7 +1252,10 @@ Most people using 5W are agents, so the path is built for them:
 OS, git) and the **last failure 5w recorded** — the exact command and message — so the reporter does not
 reconstruct it. A crash is recorded the same way and says how to report it. **Nothing is sent** until
 `send`: a report can quote task text or branch names from a private repository, so read it first.
-Briefs from `delegate` tell workers to use `report` when a refusal itself looks wrong.
+Briefs from `delegate` tell workers to use `report` when a refusal itself looks wrong. `report`
+refuses a `.git/5w` or `reports` that is a symlink, lists only plain files, and, like every file 5w
+writes (the queue, `init`'s and `update-files`' files, the lock), never writes through a symlink in
+the file's place: those paths may be written by whoever runs 5w, which can run with more reach.
 
 Issues go to `mmmeon/5W`; `FIVEW_ISSUES=owner/repo` points them at a fork.
 
