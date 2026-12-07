@@ -304,7 +304,7 @@ fn a_hook_in_the_checkout_is_never_written_through_a_symlink() {
     );
 }
 
-/// `5w <args>` in `cwd` with HOME made to be `home`.
+/// `5w <args>` in the main checkout with HOME made to be `home`.
 fn cli_home(r: &Repo, home: &Path, args: &[&str]) -> Output {
     let mut c = Command::new(bin5w());
     c.args(args).current_dir(&r.main);
@@ -337,7 +337,7 @@ fn a_hooks_path_reaching_the_checkout_through_a_link_is_judged_as_the_checkout()
     assert!(err.contains("is a symlink in a checkout"), "{err}");
     r.ok(&r.main, &["update-files"]);
     assert!(!outside.join("planted").exists());
-    assert!(r.ok(&r.main, &["doctor"]).contains("hook is skipped"));
+    assert!(r.ok(&r.main, &["doctor"]).contains("nothing to do"));
 
     // The owner's directory reached the same way: a link there is followed.
     r.git(&r.main, &["config", "--unset", "core.hooksPath"]);
@@ -407,7 +407,10 @@ fn a_hooks_path_inside_the_git_dir_but_outside_its_hooks_is_judged_as_the_checko
     .unwrap();
     r.git(&r.main, &["config", "core.hooksPath", ".git/5w/hooks"]);
     let err = r.refuses(&r.main, &["hook", "install"]);
-    assert!(err.contains("is a symlink in a checkout"), "{err}");
+    assert!(
+        err.contains("is a symlink in a checkout or the git directory"),
+        "{err}"
+    );
     r.ok(&r.main, &["update-files"]);
     assert!(!outside.join("planted").exists());
 
@@ -417,6 +420,90 @@ fn a_hooks_path_inside_the_git_dir_but_outside_its_hooks_is_judged_as_the_checko
     let err = r.refuses(&r.main, &["hook", "install"]);
     assert!(err.contains("is a symlink in a checkout"), "{err}");
     assert!(!outside.join("planted").exists());
+}
+
+#[test]
+fn a_hooks_path_into_a_worktree_replaced_by_a_link_writes_nothing_outside() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("hook-wt-link");
+    r.ok(&r.main, &["wt", "new", "a/b"]);
+    let wt = r.wt("a/b");
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(outside.join(".githooks")).unwrap();
+    r.git(
+        &r.main,
+        &[
+            "config",
+            "core.hooksPath",
+            &format!("{}/.githooks", wt.display()),
+        ],
+    );
+    // The worktree moved away and a link to elsewhere in its place.
+    std::fs::rename(&wt, r.root.join("moved")).unwrap();
+    symlink(&outside, &wt).unwrap();
+    for cmd in [&["hook", "install"][..], &["update-files"]] {
+        let _ = r.cli(&r.main, cmd);
+        assert!(!outside.join(".githooks/pre-commit").exists(), "{cmd:?}");
+    }
+    // The worktree gone for good (pruned), the link still there.
+    std::fs::remove_file(&wt).unwrap();
+    std::fs::remove_dir_all(r.main.join(".git/worktrees")).unwrap();
+    symlink(&outside, &wt).unwrap();
+    let _ = r.cli(&r.main, &["hook", "install"]);
+    assert!(!outside.join(".githooks/pre-commit").exists());
+}
+
+#[test]
+fn doctor_notes_a_skipped_hook_once_and_only_where_5w_installs_one() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("hook-note");
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    r.git(&r.main, &["config", "core.hooksPath", ".githooks"]);
+    let skipped = |r: &Repo| {
+        r.ok(&r.main, &["doctor"])
+            .lines()
+            .filter(|l| {
+                l.contains("hook is left as it is") || l.contains("hook ") && l.contains("symlink")
+            })
+            .count()
+    };
+    // No hook, no note.
+    assert_eq!(skipped(&r), 0);
+    std::fs::create_dir_all(r.main.join(".githooks")).unwrap();
+    assert_eq!(skipped(&r), 0);
+    // A pre-receive link in a checkout is not a hook 5w installs here.
+    symlink(outside.join("x"), r.main.join(".githooks/pre-receive")).unwrap();
+    assert_eq!(skipped(&r), 0);
+    // A pre-commit link, dangling or live: noted once, and not as a fault.
+    symlink(outside.join("x"), r.main.join(".githooks/pre-commit")).unwrap();
+    assert_eq!(skipped(&r), 1);
+    let doc = r.ok(&r.main, &["doctor"]);
+    assert!(doc.contains("if it does, nothing to do"), "{doc}");
+    // A linked folder: one line for it.
+    std::fs::remove_dir_all(r.main.join(".githooks")).unwrap();
+    symlink(&outside, r.main.join(".githooks")).unwrap();
+    std::fs::write(outside.join("pre-commit"), "x").unwrap();
+    std::fs::write(outside.join("pre-receive"), "x").unwrap();
+    assert_eq!(skipped(&r), 1);
+}
+
+#[test]
+fn a_file_or_fifo_in_place_of_the_hooks_folder_is_refused_naming_the_fix() {
+    let r = Repo::new("hook-fifo-folder");
+    r.git(&r.main, &["config", "core.hooksPath", ".githooks"]);
+    mkfifo(&r.main.join(".githooks"));
+    let err = r.refuses(&r.main, &["hook", "install"]);
+    assert!(
+        err.contains("is not a directory") && err.contains("(`rm "),
+        "{err}"
+    );
+    assert!(!err.contains("os error"), "{err}");
+    let doc = r.ok(&r.main, &["doctor"]);
+    assert!(
+        doc.contains("is not a directory") && !doc.contains("os error"),
+        "{doc}"
+    );
 }
 
 #[test]
