@@ -164,9 +164,6 @@ fn dispatch(args: Vec<String>) -> Res<()> {
     } else {
         Repo::open()?
     };
-    // Before anything changes: a git dir mounted read-only in part refuses here,
-    // not halfway through.
-    writable::check(&repo, &cmd, rest)?;
     let res = run_command(&repo, &cmd, rest);
     if res.is_ok()
         && !matches!(cmd.as_str(), "ci" | "hook" | "lint")

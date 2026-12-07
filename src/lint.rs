@@ -1831,6 +1831,13 @@ pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
     }
     let path = hook_path(repo, kind)?;
     let ours = std::fs::read_to_string(&path).map(|s| s.contains(HOOK_MARK));
+    let rerun = |sub: &str| {
+        crate::writable::command_line(
+            &repo.cfg.cmd_tasks,
+            &["hook".into(), sub.into(), kind.into()],
+        )
+    };
+    use crate::writable::{Part, require};
     match args.first().map(|s| s.as_str()) {
         Some("install") => {
             match ours {
@@ -1850,6 +1857,7 @@ pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
                 ),
                 Err(_) => {}
             }
+            require(repo, &[Part::Path(path.clone())], &rerun("install"))?;
             if let Some(d) = path.parent() {
                 std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
             }
@@ -1867,6 +1875,8 @@ pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
         }
         Some("uninstall") => match ours {
             Ok(true) => {
+                let dir = path.parent().unwrap_or(&path).to_path_buf();
+                require(repo, &[Part::Path(dir)], &rerun("uninstall"))?;
                 std::fs::remove_file(&path).map_err(|e| e.to_string())?;
                 println!("hook: removed {}", path.display());
                 Ok(())
