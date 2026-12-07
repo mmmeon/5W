@@ -859,14 +859,12 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
 /// The first submodule with uncommitted or untracked files or commits no remote has, with the reason.
 /// Each is read through the git directory git keeps for it under the worktree's
 /// own, never the one its `.git` names; one with its history inside the
-/// worktree is not read at all.
+/// worktree is not read at all, and refused naming the fix rather than
+/// `--force`, which would delete that history.
 fn submodule_blocker(subs: &[git::Sub]) -> Res<Option<(String, &'static str)>> {
     for sub in subs {
         if !sub.has_git_dir() {
-            return Ok(Some((
-                sub.path.clone(),
-                "its git directory inside the worktree",
-            )));
+            return Err(git::absorb_fix(sub));
         }
         if git::sub_dirty(sub)? {
             return Ok(Some((sub.path.clone(), "uncommitted or untracked files")));
@@ -923,6 +921,14 @@ pub fn remove(repo: &Repo, branch: &str, force: bool) -> Res<()> {
         bail!("{branch} is checked out in the primary worktree");
     }
     // Ask before stripping links: a refused removal must leave a usable worktree.
+    // Git refuses a locked one, but only once its submodules are gone.
+    if git::worktree_git_dir(&dir)?.join("locked").exists() {
+        bail!(
+            "{} is locked; `git worktree unlock {}` first",
+            dir.display(),
+            dir.display()
+        );
+    }
     if !force && git::dirty(&dir)? {
         bail!(
             "{} has uncommitted or untracked files; commit or clean them, or `5w wt rm {branch} --force` to discard them",

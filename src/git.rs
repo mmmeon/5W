@@ -60,6 +60,13 @@ struct Tree {
 /// when a call names a directory none holds, as after `wt new` adds one.
 static TREES: std::sync::Mutex<Vec<Tree>> = std::sync::Mutex::new(Vec::new());
 
+/// Have the next call read the worktrees again: one was added or removed. A
+/// stale table would have a call in a new worktree inside the main checkout
+/// answer for the main one.
+fn forget_trees() {
+    TREES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 fn ctx() -> Res<&'static Ctx> {
     CTX.get_or_init(discover).as_ref().map_err(Clone::clone)
 }
@@ -72,7 +79,7 @@ fn discover() -> Result<Ctx, String> {
     // owner's safe.directory — and only to name it: rev-parse reads config but
     // runs nothing, and what it names is checked before anything else runs.
     let run = |dir: &Path, args: &[&str]| {
-        let mut c = Command::new("git");
+        let mut c = git_cmd();
         c.arg("-C").arg(dir).args(args);
         for k in SCOPE {
             c.env_remove(k);
@@ -120,18 +127,20 @@ fn discover() -> Result<Ctx, String> {
     }
     allowed(&common)?;
     // A linked worktree of a bare repository is not bare itself; the
-    // repository is, and has no main work tree.
+    // repository is, and has no main work tree. Asked only from a linked
+    // worktree: anywhere else rev-parse answered for the common directory.
     let bare = bare == "true"
-        || run(
-            &common,
-            &[
-                &format!("--git-dir={}", common.display()),
-                "config",
-                "--type=bool",
-                "core.bare",
-            ],
-        )
-        .is_some_and(|v| v.trim() == "true");
+        || (git_dir != common
+            && run(
+                &common,
+                &[
+                    &format!("--git-dir={}", common.display()),
+                    "config",
+                    "--type=bool",
+                    "core.bare",
+                ],
+            )
+            .is_some_and(|v| v.trim() == "true"));
     // The main work tree is taken to be the common directory's parent, as git's
     // own `worktree list` takes it. A git directory kept elsewhere
     // (`--separate-git-dir`, a submodule's under its superproject's .git) has
@@ -277,7 +286,7 @@ fn read_trees(c: &Ctx) -> Vec<Tree> {
         };
         let bad = if real != top {
             Some(format!(
-                "{} leads through a symlink; remove it, then `git worktree prune`",
+                "{} leads through a symlink; `git worktree repair` if you moved it, otherwise remove the symlink and `git worktree prune`",
                 top.display()
             ))
         } else if !links_back(&top, &gd) {
@@ -439,13 +448,23 @@ fn raw_bytes(
     raw_at(&locate(dir)?, args, env, input)
 }
 
+/// Every git process 5w starts. `submodule.recurse` off, whatever the owner's
+/// config says: with it on, a checkout, reset or rebase runs git inside each
+/// submodule, in whatever repository that submodule's `.git` names. Set with
+/// `-c`, so git hands it on to what it runs, hooks included.
+fn git_cmd() -> Command {
+    let mut c = Command::new("git");
+    c.args(["-c", "submodule.recurse=false"]);
+    c
+}
+
 fn raw_at(
     at: &Loc,
     args: &[&str],
     env: &[(&str, &str)],
     input: Option<&[u8]>,
 ) -> Res<(bool, Vec<u8>, String)> {
-    let mut c = Command::new("git");
+    let mut c = git_cmd();
     let flag = |name: &str, p: &Path| {
         let mut s = std::ffi::OsString::from(name);
         s.push(p);
@@ -628,7 +647,7 @@ pub fn check_env() -> Res<()> {
     // One rev-parse per side: the gitdir, the common dir, and where the
     // worktree's top is from here (empty in a bare repository).
     let probe = |inherit: bool| {
-        let mut c = Command::new("git");
+        let mut c = git_cmd();
         c.args([
             "rev-parse",
             "--path-format=absolute",
@@ -1459,7 +1478,9 @@ pub fn create_branch(dir: &Path, branch: &str, from: &str) -> Res<()> {
 
 /// Check `branch` out in a worktree at `path`.
 pub fn worktree_add(dir: &Path, path: &Path, branch: &str) -> Res<()> {
-    git(dir, &["worktree", "add", &path.to_string_lossy(), branch]).map(|_| ())
+    let r = git(dir, &["worktree", "add", &path.to_string_lossy(), branch]).map(|_| ());
+    forget_trees();
+    r
 }
 
 /// Remove the worktree at `path`, changes and all: the caller checks first
@@ -1469,7 +1490,9 @@ pub fn worktree_add(dir: &Path, path: &Path, branch: &str) -> Res<()> {
 /// A locked worktree is still refused: that takes `--force` twice.
 pub fn worktree_remove(dir: &Path, path: &Path) -> Res<()> {
     let p = path.to_string_lossy();
-    git(dir, &["worktree", "remove", "--force", &p]).map(|_| ())
+    let r = git(dir, &["worktree", "remove", "--force", &p]).map(|_| ());
+    forget_trees();
+    r
 }
 
 /// A submodule checked out in a worktree, with the git directory git keeps for
@@ -1538,14 +1561,16 @@ fn subs_in(root: &Path, top: &Path, git_dir: &Path, prefix: &str) -> Res<Vec<Sub
     let mut v = Vec::new();
     for path in gitlinks(&out) {
         let work_tree = top.join(path);
-        if work_tree.join(".git").symlink_metadata().is_err() {
+        let Ok(m) = work_tree.join(".git").symlink_metadata() else {
             continue;
-        }
+        };
+        // A `.git` directory holds the submodule's own history and state; the
+        // kept one, if any, is not what is checked out there.
         v.push(Sub {
             path: format!("{prefix}{path}"),
             root: root.to_path_buf(),
             work_tree,
-            git_dir: kept_git_dir(git_dir, &names, path).filter(|k| k.is_dir()),
+            git_dir: kept_git_dir(git_dir, &names, path).filter(|k| !m.is_dir() && k.is_dir()),
         });
     }
     Ok(v)
@@ -1669,6 +1694,36 @@ pub fn sub_dirty(sub: &Sub) -> Res<bool> {
         return Err(format!("git status in {}: {}", sub.path, err.trim()));
     }
     Ok(!out.is_empty())
+}
+
+/// `dirty`, and uncommitted or untracked files inside a submodule checked out
+/// in the worktree at `dir`, nested ones included — each read through the git
+/// directory git keeps for it (`sub_dirty`). One whose history sits in a `.git`
+/// directory inside the worktree is not read at all: refused, naming the fix.
+pub fn dirty_deep(dir: &Path) -> Res<bool> {
+    fn any(subs: &[Sub]) -> Res<bool> {
+        for sub in subs {
+            if !sub.has_git_dir() {
+                return Err(absorb_fix(sub));
+            }
+            if sub_dirty(sub)? || any(&nested(sub)?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    Ok(dirty(dir)? || any(&submodules(dir)?)?)
+}
+
+/// The refusal for a submodule whose history sits in a `.git` directory inside
+/// its worktree, which 5w does not read: git moves it under the worktree's own.
+pub fn absorb_fix(sub: &Sub) -> String {
+    format!(
+        "submodule {} keeps its history in a .git directory inside {}, which 5w does not read; `git -C {} submodule absorbgitdirs` first",
+        sub.path,
+        sub.root.display(),
+        sub.root.display()
+    )
 }
 
 /// Commits a submodule has that only it has: reachable from HEAD or a local
@@ -1829,7 +1884,14 @@ pub fn unstage(dir: &Path, paths: &[&str], env: &[(&str, &str)]) -> Res<Out> {
 
 /// Put `paths` back to HEAD, in the index and the working tree both.
 pub fn restore_from_head(dir: &Path, paths: &[&str], env: &[(&str, &str)]) -> Res<Out> {
-    let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
+    let mut args = vec![
+        "restore",
+        "--source=HEAD",
+        "--staged",
+        "--worktree",
+        "--no-recurse-submodules",
+        "--",
+    ];
     args.extend(paths);
     raw(dir, &args, env, None)
 }
@@ -1905,7 +1967,12 @@ pub fn rebase_abort(dir: &Path) {
 
 /// Put the checked-out branch, the index and the working tree back to `sha`.
 pub fn reset_hard(dir: &Path, sha: &str) {
-    let _ = raw(dir, &["reset", "--hard", "--quiet", sha], &[], None);
+    let _ = raw(
+        dir,
+        &["reset", "--hard", "--no-recurse-submodules", "--quiet", sha],
+        &[],
+        None,
+    );
 }
 
 /// Fast-forward the checked-out branch to `commit`, or fail saying why.
@@ -2231,7 +2298,7 @@ fn indexed(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Res<String> {
 
 /// Fill the index `env` names from `rev`'s tree.
 pub fn read_tree(dir: &Path, rev: &str, env: &[(&str, &str)]) -> Res<String> {
-    indexed(dir, &["read-tree", rev], env)
+    indexed(dir, &["read-tree", "--no-recurse-submodules", rev], env)
 }
 
 /// Put one entry in that index, as `<mode>,<blob>,<path>`.
@@ -2292,7 +2359,7 @@ pub fn version() -> String {
 /// Git run from `/`, where no repository is found that whoever writes the
 /// checkout could have put there, with none named by the environment either.
 fn outside_any_repository() -> Command {
-    let mut c = Command::new("git");
+    let mut c = git_cmd();
     c.current_dir("/");
     for k in SCOPE {
         c.env_remove(k);

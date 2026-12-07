@@ -1831,7 +1831,7 @@ fn submit(repo: &Repo, args: &[String]) -> Res<()> {
         bail!("no branch {branch}");
     }
     if let Some(wt) = git::worktree_of(&repo.primary, &branch)?
-        && git::dirty(&wt)?
+        && git::dirty_deep(&wt)?
     {
         bail!(
             "{branch} has uncommitted files in {}; commit, then submit",
