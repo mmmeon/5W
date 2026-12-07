@@ -972,29 +972,31 @@ pub fn worktree_of(dir: &Path, branch: &str) -> Res<Option<PathBuf>> {
 /// looking inside one has git run itself there, in whatever repository that
 /// `.git` names (`submodules` looks inside them safely).
 pub fn dirty(dir: &Path) -> Res<bool> {
-    let out = git(
-        dir,
-        &[
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=all",
-            no_sub_status(dir),
-        ],
-    )?;
+    let args = [
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+        no_sub_status(dir),
+    ];
+    let (ok, out, err) = raw_bytes(dir, &args, &[], None)?;
+    if !ok {
+        return Err(format!("git {}: {}", args.join(" "), esc(err.trim())));
+    }
     Ok(recordable_change(&out, dir))
 }
 
 /// Whether `status --porcelain -z --untracked-files=all` output, for the work
-/// tree `dir`, lists a change git can record.
-fn recordable_change(out: &str, dir: &Path) -> bool {
-    let mut entries = out.split('\0').filter(|e| !e.is_empty());
+/// tree `dir`, lists a change git can record. Paths are bytes, as on disk.
+fn recordable_change(out: &[u8], dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let mut entries = out.split(|b| *b == 0).filter(|e| !e.is_empty());
     while let Some(e) = entries.next() {
         let (code, path) = e.split_at(e.len().min(3));
-        if code.starts_with('R') || code.starts_with('C') {
+        if code.starts_with(b"R") || code.starts_with(b"C") {
             entries.next(); // the path it was renamed or copied from
         }
-        if !(code == "?? " && unrecordable(&dir.join(path))) {
+        if !(code == b"?? " && unrecordable(&dir.join(std::ffi::OsStr::from_bytes(path)))) {
             return true;
         }
     }
@@ -1761,7 +1763,8 @@ fn busy(path: &str, e: String) -> String {
 /// it under that worktree's own: `modules/<name>`. Never the one its `.git`
 /// names — a file anyone who writes the checkout can point anywhere.
 pub struct Sub {
-    /// Its path from the worktree's top, through the submodules it sits in.
+    /// Its path from the worktree's top, through the submodules it sits in,
+    /// escaped (`esc`) for printing: the bytes git gave are in `work_tree`.
     pub path: String,
     /// The worktree's top, which removing it starts from.
     root: PathBuf,
@@ -1796,7 +1799,7 @@ impl Sub {
         let g = self.git_dir.clone().ok_or_else(|| {
             format!(
                 "submodule {} keeps its git directory in the worktree",
-                esc(&self.path)
+                self.path
             )
         })?;
         Ok(Loc {
@@ -1828,6 +1831,7 @@ pub fn nested(sub: &Sub) -> Res<&[Sub]> {
 }
 
 fn subs_in(root: &Path, top: &Path, git_dir: &Path, prefix: &str) -> Res<Vec<Sub>> {
+    use std::os::unix::ffi::OsStrExt;
     let at = Loc {
         cwd: top.to_path_buf(),
         git_dir: git_dir.to_path_buf(),
@@ -1835,26 +1839,25 @@ fn subs_in(root: &Path, top: &Path, git_dir: &Path, prefix: &str) -> Res<Vec<Sub
     };
     let (ok, out, err) = raw_at(&at, &["ls-files", "--stage", "-z"], &[], None)?;
     if !ok {
-        return Err(format!("git ls-files: {}", err.trim()));
+        return Err(format!("git ls-files: {}", esc(err.trim())));
     }
-    let names = module_names(&at, top);
-    let out = String::from_utf8_lossy(&out);
+    let names = module_names(&at, top)?;
     let mut v = Vec::new();
     for path in gitlinks(&out) {
-        let work_tree = top.join(path);
+        malformed(top, "a submodule path in the index", path)?;
+        let work_tree = top.join(std::ffi::OsStr::from_bytes(path));
         let kept = kept_git_dir(git_dir, &names, path);
         let name = names
             .iter()
             .find(|(_, p)| p == path)
-            .map_or(path, |(n, _)| n.as_str())
-            .to_string();
+            .map_or(path, |(n, _)| n.as_slice());
         let mut sub = Sub {
-            path: format!("{prefix}{path}"),
+            path: format!("{prefix}{}", esc_bytes(path)),
             root: root.to_path_buf(),
             work_tree,
             git_dir: None,
             kept: kept.clone(),
-            name,
+            name: String::from_utf8_lossy(name).into_owned(),
             parent: at.clone(),
             stray: false,
             inside: std::cell::OnceCell::new(),
@@ -1878,11 +1881,33 @@ fn subs_in(root: &Path, top: &Path, git_dir: &Path, prefix: &str) -> Res<Vec<Sub
     Ok(v)
 }
 
-/// The paths of the gitlinks in `ls-files --stage -z` or `ls-tree -r -z` output.
-fn gitlinks(out: &str) -> impl Iterator<Item = &str> {
-    out.split('\0').filter_map(|e| {
-        let (meta, path) = e.split_once('\t')?;
-        meta.starts_with("160000 ").then_some(path)
+/// Refuse a path an index, tree or `.gitmodules` gives for a submodule that git
+/// itself would not take (`verify_path`): empty, absolute, or with an empty,
+/// `.`, `..` or `.git` component. Whoever writes a worktree writes its index,
+/// and a path like `../x` would have a removal act on a neighbour's files, so
+/// the operation stops rather than skip the entry.
+fn malformed(top: &Path, what: &str, path: &[u8]) -> Res<()> {
+    let bad = path.is_empty()
+        || path
+            .split(|b| *b == b'/')
+            .any(|c| c.is_empty() || c == b"." || c == b".." || c.eq_ignore_ascii_case(b".git"));
+    if bad {
+        return Err(format!(
+            "{what} in {}, {}, is not a plain relative path (it is absolute or has an empty, '.', '..' or '.git' component): the index or .gitmodules is corrupt or hostile, so 5w acts on nothing there; remove the worktree directory by hand and run git worktree prune",
+            esc_path(top),
+            esc_bytes(path)
+        ));
+    }
+    Ok(())
+}
+
+/// The paths of the gitlinks in `ls-files --stage -z` or `ls-tree -r -z` output,
+/// as the bytes git gives them.
+fn gitlinks(out: &[u8]) -> impl Iterator<Item = &[u8]> {
+    out.split(|b| *b == 0).filter_map(|e| {
+        let tab = e.iter().position(|b| *b == b'\t')?;
+        let (meta, path) = (&e[..tab], &e[tab + 1..]);
+        meta.starts_with(b"160000 ").then_some(path)
     })
 }
 
@@ -1902,8 +1927,10 @@ fn module_ignore(at: &Loc, name: &str) -> Option<String> {
     get(&["config", "--get", &key]).or_else(|| get(&["config", "-f", &gitmodules, "--get", &key]))
 }
 
-/// Each submodule's (name, path) as the work tree's `.gitmodules` gives them.
-fn module_names(at: &Loc, top: &Path) -> Vec<(String, String)> {
+/// Each submodule's (name, path) as the work tree's `.gitmodules` gives them, as
+/// bytes. A name or path git would not take is refused (`malformed`): the name
+/// builds `<gitdir>/modules/<name>`.
+fn module_names(at: &Loc, top: &Path) -> Res<Vec<(Vec<u8>, Vec<u8>)>> {
     let gitmodules = top.join(".gitmodules");
     let listed = raw_at(
         at,
@@ -1918,31 +1945,41 @@ fn module_names(at: &Loc, top: &Path) -> Vec<(String, String)> {
         &[],
         None,
     )
-    .map(|(_, o, _)| String::from_utf8_lossy(&o).into_owned())
+    .map(|(_, o, _)| o)
     .unwrap_or_default();
-    listed
-        .split('\0')
-        .filter_map(|e| {
-            let (key, path) = e.split_once('\n')?;
-            let name = key.strip_prefix("submodule.")?.strip_suffix(".path")?;
-            Some((name.to_string(), path.to_string()))
-        })
-        .collect()
+    let mut v = Vec::new();
+    for e in listed.split(|b| *b == 0) {
+        let Some(nl) = e.iter().position(|b| *b == b'\n') else {
+            continue;
+        };
+        let (key, path) = (&e[..nl], &e[nl + 1..]);
+        let Some(name) = key
+            .strip_prefix(b"submodule.")
+            .and_then(|k| k.strip_suffix(b".path"))
+        else {
+            continue;
+        };
+        malformed(top, "a submodule name in .gitmodules", name)?;
+        malformed(top, "a submodule path in .gitmodules", path)?;
+        v.push((name.to_vec(), path.to_vec()));
+    }
+    Ok(v)
 }
 
 /// The git directory git keeps for the submodule at `path` under `git_dir`:
 /// `modules/<name>`, the name what `.gitmodules` gives for the path, else the
-/// path. `None` for a name that would lead out of `modules`.
-fn kept_git_dir(git_dir: &Path, names: &[(String, String)], path: &str) -> Option<PathBuf> {
+/// path. Names and paths are checked (`malformed`) before they get here.
+fn kept_git_dir(git_dir: &Path, names: &[(Vec<u8>, Vec<u8>)], path: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
     let name = names
         .iter()
         .find(|(_, p)| p == path)
-        .map_or(path, |(n, _)| n.as_str());
-    let plain = !name.is_empty()
-        && name
-            .split('/')
-            .all(|c| !c.is_empty() && c != "." && c != "..");
-    plain.then(|| git_dir.join("modules").join(name))
+        .map_or(path, |(n, _)| n.as_slice());
+    Some(
+        git_dir
+            .join("modules")
+            .join(std::ffi::OsStr::from_bytes(name)),
+    )
 }
 
 /// Refuse a rebase in the worktree `at` while a submodule there, at a gitlink
@@ -1952,15 +1989,16 @@ fn kept_git_dir(git_dir: &Path, names: &[(String, String)], path: &str) -> Optio
 /// repository of theirs (whose config git then reads); one that names the kept
 /// directory leads where only git writes.
 fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
+    use std::os::unix::ffi::OsStrExt;
     let Some(top) = &at.work_tree else {
         return Ok(());
     };
-    let list = |args: &[&str]| -> Res<String> {
+    let list = |args: &[&str]| -> Res<Vec<u8>> {
         let (ok, out, err) = raw_at(at, args, &[], None)?;
         if !ok {
-            return Err(format!("git {}: {}", args.join(" "), err.trim()));
+            return Err(format!("git {}: {}", args.join(" "), esc(err.trim())));
         }
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        Ok(out)
     };
     let mut lists = vec![list(&["ls-files", "--stage", "-z"])?];
     for rev in revs {
@@ -1973,14 +2011,16 @@ fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
             "--",
         ])?);
     }
-    let names = module_names(at, top);
+    let names = module_names(at, top)?;
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let mut seen = std::collections::BTreeSet::new();
     for path in lists.iter().flat_map(|l| gitlinks(l)) {
         if !seen.insert(path) {
             continue;
         }
-        let dotgit = top.join(path).join(".git");
+        malformed(top, "a submodule path", path)?;
+        let w = top.join(std::ffi::OsStr::from_bytes(path));
+        let dotgit = w.join(".git");
         let Ok(m) = dotgit.symlink_metadata() else {
             continue; // not checked out: git uses the kept one
         };
@@ -1991,22 +2031,21 @@ fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
             .flatten()
             .and_then(|s| {
                 s.strip_prefix("gitdir: ")
-                    .map(|p| top.join(path).join(p.trim_end_matches(['\n', '\r'])))
+                    .map(|p| w.join(p.trim_end_matches(['\n', '\r'])))
             });
         let sound = match (&named, &kept) {
             (Some(n), Some(k)) => real(n).is_some_and(|n| Some(n) == real(k)),
             _ => false,
         };
         if !sound {
-            let w = top.join(path);
-            if let Some(m) = unplain(path, top, &w) {
+            let shown = esc_bytes(path);
+            if let Some(m) = unplain(&shown, top, &w) {
                 return Err(m);
             }
             return Err(format!(
-                "submodule {}: its .git is not a gitfile naming {}; move the submodule out whole: {}, then retry the rebase",
-                esc(path),
-                kept.map_or("modules/<name>".into(), |k| esc(&k.display().to_string())),
-                how(&w, false)
+                "submodule {shown}: its .git is not a gitfile naming {}; {}, then retry the rebase",
+                kept.map_or("modules/<name>".into(), |k| esc_path(&k)),
+                by_hand(&w, false)
             ));
         }
     }
@@ -2038,16 +2077,9 @@ fn sub_status(sub: &Sub, untracked: bool) -> Res<bool> {
         None,
     )?;
     if !ok {
-        return Err(format!(
-            "git status in {}: {}",
-            esc(&sub.path),
-            esc(err.trim())
-        ));
+        return Err(format!("git status in {}: {}", sub.path, esc(err.trim())));
     }
-    Ok(recordable_change(
-        &String::from_utf8_lossy(&out),
-        &sub.work_tree,
-    ))
+    Ok(recordable_change(&out, &sub.work_tree))
 }
 
 /// `dirty`, and uncommitted or untracked files inside the submodules `subs`
@@ -2083,68 +2115,87 @@ pub fn dirty_deep(dir: &Path, subs: &[Sub]) -> Res<bool> {
 }
 
 /// The refusal for a submodule 5w cannot read through the git directory git
-/// keeps for it, naming the state and a fix that runs no git inside it: git
-/// obeys the config in a `.git` directory that whoever wrote the checkout
-/// controls, `absorbgitdirs` and `submodule update` included.
+/// keeps for it, naming the state and, in words, what to do by hand — no command
+/// is printed, for a path whoever wrote the checkout chose is not one to build
+/// shell text from, and the owner's own git run inside such a `.git` would obey
+/// the config in it.
 pub fn absorb_fix(sub: &Sub) -> String {
-    let path = esc(&sub.path);
-    if let Some(m) = unplain(&sub.path, &sub.root, &sub.work_tree) {
+    let path = &sub.path;
+    if let Some(m) = unplain(path, &sub.root, &sub.work_tree) {
         return m;
     }
-    let root = esc(&sub.root.display().to_string());
+    let root = esc_path(&sub.root);
     match sub.work_tree.join(".git").symlink_metadata() {
         Ok(m) if m.is_dir() => format!(
-            "submodule {path} has its history in a .git directory inside {root}, which 5w does not read; move the submodule out whole, history and files: {}, then retry",
-            how(&sub.work_tree, false)
+            "submodule {path} has its history in a .git directory inside {root}, which 5w does not read; {}, then retry",
+            by_hand(&sub.work_tree, false)
         ),
         Ok(m) if m.file_type().is_symlink() => format!(
-            "submodule {path}: its .git is a symlink, which 5w does not follow; move the submodule out whole: {}, then retry",
-            how(&sub.work_tree, false)
+            "submodule {path}: its .git is a symlink, which 5w does not follow; {}, then retry",
+            by_hand(&sub.work_tree, false)
         ),
         _ => format!(
-            "submodule {path}: its .git is a gitfile but git keeps no directory at {}, so there is nothing to read; {} (discards its working files), then retry",
+            "submodule {path}: its .git is a gitfile but git keeps no directory at {}, so there is nothing to read; {}, then retry",
             sub.kept
                 .as_ref()
-                .map_or("<gitdir>/modules/<name>".into(), |k| esc(&k
-                    .display()
-                    .to_string())),
-            how(&sub.work_tree, true)
+                .map_or("<gitdir>/modules/<name>".into(), |k| esc_path(k)),
+            by_hand(&sub.work_tree, true)
         ),
     }
 }
 
-/// `s` made harmless to print: control characters (newline and ESC included),
-/// backtick, quotes and backslash as `\n`, `\x1b`, `\x60` and the like, so a
-/// path or name someone else chose is one line and reaches no terminal raw.
-pub fn esc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            '\\' => o.push_str("\\\\"),
-            c if c.is_control() || matches!(c, '`' | '\'' | '"') => {
-                if (c as u32) < 0x100 {
-                    o.push_str(&format!("\\x{:02x}", c as u32));
-                } else {
-                    o.push_str(&format!("\\u{{{:x}}}", c as u32));
-                }
-            }
-            c => o.push(c),
+/// `b` made harmless to print, as the bytes it is: anything but a letter, a digit
+/// or one of `._+,@=:/-` becomes `\xNN` (`\u{..}` past a byte). That takes in
+/// control characters, newline and ESC, every shell-special character (space,
+/// quotes, backtick, backslash, `;|&$()<>*?[]#~`), and the Unicode format
+/// characters (bidirectional controls U+202A-U+202E and U+2066-U+2069, the
+/// zero-width U+200B-U+200F, U+FEFF), none of which is alphanumeric; an invalid
+/// UTF-8 byte is `\xNN` too. A shell that is pasted the result reads `\x41` as
+/// the letters `x41`, so it names a file and runs nothing.
+pub fn esc_bytes(mut b: &[u8]) -> String {
+    fn put(o: &mut String, c: char) {
+        if (c.is_alphanumeric() && !('\u{200b}'..='\u{200f}').contains(&c))
+            || "._+,@=:/-".contains(c)
+        {
+            o.push(c);
+        } else if (c as u32) < 0x100 {
+            o.push_str(&format!("\\x{:02x}", c as u32));
+        } else {
+            o.push_str(&format!("\\u{{{:x}}}", c as u32));
         }
     }
-    o
+    let mut o = String::with_capacity(b.len());
+    loop {
+        match std::str::from_utf8(b) {
+            Ok(s) => {
+                s.chars().for_each(|c| put(&mut o, c));
+                return o;
+            }
+            Err(e) => {
+                let (good, rest) = b.split_at(e.valid_up_to());
+                std::str::from_utf8(good)
+                    .unwrap()
+                    .chars()
+                    .for_each(|c| put(&mut o, c));
+                let bad = e.error_len().unwrap_or(rest.len());
+                for x in &rest[..bad] {
+                    o.push_str(&format!("\\x{x:02x}"));
+                }
+                b = &rest[bad..];
+            }
+        }
+    }
 }
 
-/// Characters a path may hold for 5w to print a command naming it: nothing a
-/// shell reads as more than part of a word.
-fn plain_chars(p: &Path) -> bool {
-    p.to_str().is_some_and(|s| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._+,@=:/-".contains(c))
-    })
+/// `esc_bytes` of a string.
+pub fn esc(s: &str) -> String {
+    esc_bytes(s.as_bytes())
+}
+
+/// `esc_bytes` of a path.
+pub fn esc_path(p: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    esc_bytes(p.as_os_str().as_bytes())
 }
 
 /// The first component of `path`, below `root`, that is not a real directory:
@@ -2154,7 +2205,9 @@ fn not_real_dir(root: &Path, path: &Path) -> Option<PathBuf> {
     let mut p = root.to_path_buf();
     for c in rel.components() {
         p.push(c);
-        if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        if !matches!(c, std::path::Component::Normal(_))
+            || !p.symlink_metadata().is_ok_and(|m| m.is_dir())
+        {
             return Some(p);
         }
     }
@@ -2163,7 +2216,7 @@ fn not_real_dir(root: &Path, path: &Path) -> Option<PathBuf> {
 
 /// The refusal for a submodule whose path runs through a symlink (or outside
 /// `root`): what is behind it is not the worktree's, so nothing is read or
-/// advised through it.
+/// advised through it. `path` is shown as given (`esc`).
 fn unplain(path: &str, root: &Path, w: &Path) -> Option<String> {
     let bad = if w.strip_prefix(root).is_ok() {
         not_real_dir(root, w)?
@@ -2171,28 +2224,24 @@ fn unplain(path: &str, root: &Path, w: &Path) -> Option<String> {
         w.to_path_buf()
     };
     Some(format!(
-        "submodule {}: {} is a symlink or not a directory inside the worktree, so 5w does not act through it and says nothing of what is behind it; remove that link by hand, then retry",
-        esc(path),
-        esc(&bad.display().to_string())
+        "submodule {path}: {} is a symlink or not a directory inside the worktree, so 5w does not act through it and says nothing of what is behind it; remove that link by hand, then retry",
+        esc_path(&bad)
     ))
 }
 
-/// What to do about the submodule directory `w`, a real directory inside the
-/// worktree (`unplain`): the command, when every character of the path is plain
-/// enough to paste, else the same in words. Never a command for any other path.
-fn how(w: &Path, discard: bool) -> String {
-    if plain_chars(w) {
-        let w = w.display();
-        if discard {
-            format!("`rm -rf {w} && mkdir {w}`")
-        } else {
-            format!("`mv {w} <elsewhere> && mkdir {w}`")
-        }
-    } else if discard {
-        "by hand, remove that directory and leave an empty one in its place".into()
+/// What to do by hand about the submodule's directory `w`, a real directory
+/// inside the worktree (`unplain`), in words: it is for the owner to act, after
+/// checking with `ls -ld` that it is a real directory and not a link.
+fn by_hand(w: &Path, discard: bool) -> String {
+    let w = esc_path(w);
+    if discard {
+        format!(
+            "by hand, check with ls -ld that the submodule's directory {w} is a real directory, not a link, then remove it (this discards its working files) and leave an empty directory in its place"
+        )
     } else {
-        "by hand, move that directory out of the worktree and leave an empty one in its place"
-            .into()
+        format!(
+            "by hand, check with ls -ld that the submodule's directory {w} is a real directory, not a link, then move it out of the worktree whole, history and files, and leave an empty directory in its place"
+        )
     }
 }
 
@@ -2207,11 +2256,7 @@ pub fn sub_only_here(sub: &Sub) -> Res<bool> {
         None,
     )?;
     if !ok {
-        return Err(format!(
-            "git rev-list in {}: {}",
-            esc(&sub.path),
-            esc(err.trim())
-        ));
+        return Err(format!("git rev-list in {}: {}", sub.path, esc(err.trim())));
     }
     Ok(!out.is_empty())
 }
@@ -2223,10 +2268,7 @@ pub fn sub_only_here(sub: &Sub) -> Res<bool> {
 pub fn unpopulate(sub: &Sub) -> Res<()> {
     let dotgit = sub.work_tree.join(".git");
     if dotgit.strip_prefix(&sub.root).is_err() {
-        return Err(format!(
-            "submodule {} is outside its worktree",
-            esc(&sub.path)
-        ));
+        return Err(format!("submodule {} is outside its worktree", sub.path));
     }
     let bad = not_real_dir(&sub.root, &sub.work_tree).or_else(|| {
         dotgit
@@ -2237,17 +2279,17 @@ pub fn unpopulate(sub: &Sub) -> Res<()> {
     if let Some(p) = bad {
         return Err(format!(
             "submodule {}: {} is a symlink; remove it by hand",
-            esc(&sub.path),
-            esc(&p.display().to_string())
+            sub.path,
+            esc_path(&p)
         ));
     }
-    let m = dotgit.symlink_metadata().map_err(|e| e.to_string())?;
+    let m = dotgit.symlink_metadata().map_err(|e| esc(&e.to_string()))?;
     let r = if m.is_dir() {
         std::fs::remove_dir_all(&dotgit)
     } else {
         std::fs::remove_file(&dotgit)
     };
-    r.map_err(|e| format!("{}: {e}", dotgit.display()))
+    r.map_err(|e| format!("{}: {}", esc_path(&dotgit), esc(&e.to_string())))
 }
 
 /// The git directory of the worktree at `dir`, absolute.
