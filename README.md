@@ -101,6 +101,25 @@ config` command — never the value the checkout holds. No 5w command writes the
 `wt setup` included. Without the allowlist they are not read, and `.5w.toml` and the links file
 work as described below.
 
+Hardened, the install also runs only where it cannot reach past a sandbox, or for a person. The
+command is yours, but it runs the worktree's own scripts (`package.json` scripts, `build.rs`), which
+the caller writes: run by a 5w let out of the sandbox, that is the caller's code with your account.
+So `wt install`, `wt new --install` and `wt add --install` run it only when 5w is *confined* — the
+repository's `.git/config` is on a read-only mount, as a sandbox that protects it mounts it — or
+when stdin and stdout are both terminals. Confined is asked of the kernel (the write is refused
+as a read-only file system, on the file's own path, no symlink in it), not of the permission
+bits: a caller who owns `.git` can `chmod a-w .git` or put a directory at `.git/config.lock`, and
+neither reads as confined, while a mount does not outlive the sandbox that made it. A sandbox 5w
+cannot see this way (Landlock, say) reads as not confined, so the install is refused there too.
+Otherwise `wt install` is refused in one line naming `5w wt install <dir>` to run inside the
+sandbox (5w writes nothing under `.git` to install, so it runs where `.git` is read-only);
+`wt new` and `wt add`
+still make the worktree and its links, print that line instead of installing, and succeed. **The
+terminal test tells a person from a harness that pipes a command's output, not from one that runs
+it in a pseudo-terminal:** a caller whose harness gives its commands a terminal, or who can run 5w
+under `script` outside the sandbox, passes it. If yours does, do not let `5w wt` out of the sandbox.
+Without the allowlist the install runs as before, wherever 5w does.
+
 ## The file
 
 ```
@@ -1150,7 +1169,8 @@ fix (`git rm --cached <path>`, then add it to `.gitignore`). A relative symlink,
 pointing elsewhere, is untouched. `wt link` and `wt new` only warn when a path they link is not
 gitignored: refusing would block a worktree for a missing ignore rule, while the refusal at
 `submit` already stops the commit, and the warning arrives when the mistake becomes likely. `node_modules` is never linked;
-set `worktrees.install` (hardened: `git config 5w.install`) to run a real install per worktree.
+set `worktrees.install` (hardened: `git config 5w.install`, run only confined or at a terminal,
+above) to run a real install per worktree.
 
 `wt rm` (and the removal at the end of `ship`, and `wt prune`) takes a worktree holding checked-out submodules, which
 git itself refuses to remove: it checks first, recursively into nested submodules (named `sub/inner`), that each submodule has no uncommitted or untracked
@@ -1387,6 +1407,11 @@ Most people using 5W are agents, so the path is built for them:
 5w report list | show <n>
 5w report send <n> --print     # the prefilled issue URL; or --gh to create it, or no flag for a browser
 ```
+
+`send --gh` creates the issue with your `gh` login, in the repository `FIVEW_ISSUES` names (default
+this project's), so it needs stdin and stdout to be terminals, whoever runs 5w; off one it is
+refused in one line naming `--print`. With no flag the browser opens only when stdout is a
+terminal, and the issue is filed only when you submit it there; otherwise the URL is printed.
 
 `report` saves a Markdown report under `.git/5w/reports/` with the environment (5w version and commit,
 OS, git) and the **last failure 5w recorded** — the exact command and message — so the reporter does not

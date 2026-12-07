@@ -27,7 +27,8 @@ usage: 5w wt <command> [args]
   prune [--yes]               List branches with no commits past their parent, no task naming
                               them and a clean worktree (or none); --yes removes both
   link [<path>]               Re-link gitignored artifacts (default: cwd)
-  install [<path>]            Run the configured install command
+  install [<path>]            Run the configured install command (hardened: only sandboxed
+                              or at a terminal)
   setup                       Configure git (and git-town, if present). Idempotent
   discard-copy <branch>       Discard the trunk checkout's uncommitted changes when they
                               are exactly <branch>'s diff (as git would stage them); else refuse
@@ -117,7 +118,10 @@ fn dispatch(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
             prune(repo, yes)
         }
         "link" => link(repo, &target(repo, rest)?).map(|_| ()),
-        "install" => install(repo, &target(repo, rest)?),
+        "install" => match install(repo, &target(repo, rest)?)? {
+            Some(refused) => Err(refused),
+            None => Ok(()),
+        },
         "setup" => setup(repo),
         "discard-copy" => {
             let usage = "usage: 5w wt discard-copy <branch>";
@@ -245,7 +249,7 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     git::worktree_add(&repo.primary, &dir, &branch)?;
     link(repo, &dir)?;
     if seen.iter().any(|s| s == "--install") {
-        install(repo, &dir)?;
+        install_or_note(repo, &dir)?;
     }
     if lineage.is_err() {
         let what = format!("{branch}'s parent");
@@ -364,7 +368,7 @@ pub fn add_worktree(repo: &Repo, branch: &str, do_install: bool) -> Res<()> {
     git::worktree_add(&repo.primary, &dir, branch)?;
     link(repo, &dir)?;
     if do_install {
-        install(repo, &dir)?;
+        install_or_note(repo, &dir)?;
     }
     println!("\nwt: cd {}", dir.display());
     Ok(())
@@ -981,7 +985,41 @@ pub fn moved_note(repo: &Repo) -> Option<String> {
     ))
 }
 
-pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
+/// Hardened, whether the install may run: the command is the owner's, but it
+/// runs the worktree's own scripts (`package.json`, `build.rs`), which the
+/// caller writes. It runs when 5w is confined — the repository's `.git/config`
+/// is on a read-only mount (`writable::read_only_mount`), which a caller who
+/// owns `.git` cannot fake and whose sandbox it cannot leave behind — or when
+/// stdin and stdout are both terminals, a person's. Else the one line saying
+/// where to run it, which needs no write under `.git`. Without the allowlist,
+/// never refused.
+fn install_refused(repo: &Repo, dest: &Path) -> Option<String> {
+    use std::io::IsTerminal;
+    git::hardened()?;
+    let cfg = repo.common.join("config");
+    let person = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if person || writable::read_only_mount(&cfg) {
+        return None;
+    }
+    let dest = repo.cwd.join(dest).display().to_string();
+    Some(format!(
+        "install not run: 5w is not sandboxed ({} is not on a read-only mount) and not at a terminal; run `{}` inside the sandbox, or at a terminal",
+        cfg.display(),
+        rerun(repo, "install", &[dest])
+    ))
+}
+
+/// `wt new --install` and `wt add --install`: the worktree is made whatever
+/// the install does, so a refused install is a note and the command succeeds.
+fn install_or_note(repo: &Repo, dest: &Path) -> Res<()> {
+    if let Some(refused) = install(repo, dest)? {
+        println!("wt: {refused}");
+    }
+    Ok(())
+}
+
+/// Run the install command in `dest`, or the line refusing it (`install_refused`).
+pub fn install(repo: &Repo, dest: &Path) -> Res<Option<String>> {
     let hardened = git::hardened().is_some();
     let (cmd, marker) = install_settings(repo, hardened);
     let Some(cmd) = cmd else {
@@ -989,8 +1027,11 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
             true => println!("wt: no 5w.install in git config, nothing to install"),
             false => println!("wt: no worktrees.install configured, nothing to install"),
         }
-        return Ok(());
+        return Ok(None);
     };
+    if let Some(refused) = install_refused(repo, dest) {
+        return Ok(Some(refused));
+    }
     let mut dirs = Vec::new();
     match &marker {
         None => dirs.push(dest.to_path_buf()),
@@ -1034,7 +1075,7 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
             bail!("install failed in {}", d.display());
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The first submodule with uncommitted or untracked files or commits no remote has, with the reason.
