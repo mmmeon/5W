@@ -86,4 +86,24 @@ fn reports_and_the_failure_record_never_follow_a_symlink() {
         "keep\n"
     );
     assert!(r.ok(&r.main, &["report", "list"]).contains("(no reports)"));
+
+    // Nor read through one: a report does not attach what the link points at,
+    // so show and send never print it, and audit leaves it out too.
+    let secret = "When: 2026-01-01T00:00:00Z\n\nCommand:\n\n```\n5w x\n```\n\nMessage:\n\n```\nTOPSECRET\n```\n";
+    std::fs::write(outside.join("last-failure.md"), secret).unwrap();
+    std::fs::remove_file(five.join("reports/1.md")).unwrap();
+    r.ok(&r.main, &["report", "x"]);
+    for cmd in [
+        &["report", "show", "1"][..],
+        &["report", "send", "1", "--print"],
+        &["audit"],
+    ] {
+        let out = r.ok(&r.main, cmd);
+        assert!(!out.contains("TOPSECRET"), "{cmd:?}: {out}");
+    }
+    // And still not written through.
+    assert_eq!(
+        std::fs::read_to_string(outside.join("last-failure.md")).unwrap(),
+        secret
+    );
 }

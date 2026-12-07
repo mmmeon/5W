@@ -1138,12 +1138,13 @@ A string value that can become a ref, a path, a name or refusal text is one line
 character in one (`trunk = "ma\nin"`) is refused, naming the key. Free text — `levels`,
 `lanes.<name>.note`, `delegate.conventions`, `delegate.footer`, `review.checklist` and
 `worktrees.install` — may hold tabs and run to several lines. Where the committed trunk config is
-broken so, the queue, ship and the gate read that key from the trunk's last config that gives it
-on one line.
+broken so, or names a queue, archive or trunk the table below refuses, the queue, ship and the gate
+read that key from the trunk's last config that gives it a value they take (else the default): a
+config that does not parse never hands them a name a parsing one would refuse.
 
 | Key                                         |                                                                                       |
 | ------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `trunk`, `file`, `archive`, `commit_prefix` | where the queue and its archive live, how commits read; `file` and `archive` are relative paths inside the checkout (no `..`, no leading `-`), `trunk` a name `git check-ref-format --branch` takes, without a leading `-` |
+| `trunk`, `file`, `archive`, `commit_prefix` | where the queue and its archive live, how commits read; `file` and `archive` are relative paths inside the checkout (no `..`, no `.git` in any case, no leading `-`), `trunk` a name `git check-ref-format --branch` takes, without a leading `-` |
 | `title_max`                                 | longest task line text before it is split into title and body (0: off)                |
 | `perennial`                                 | branches never shipped, rebased or deleted (git-town's list is honoured too)          |
 | `require_task`                              | refuse to ship a branch no task names                                                 |
@@ -1152,7 +1153,7 @@ on one line.
 | `[levels]`                                  | the tier text per complexity                                                          |
 | `[lanes.<name>]`                            | `kind`, `section`; `delegable`, `close`, `note`, `refuse` override the kind            |
 | `[worktrees]`                               | `root`, `links_file`, `install`, `install_marker`, `disposable`                       |
-| `[delegate]`                                | `context`, `area_docs` (relative paths inside the checkout, no `..`; an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
+| `[delegate]`                                | `context`, `area_docs` (relative paths inside the checkout, no `..` or `.git`; an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
 | `[review]`                                  | `checklist`, printed under `5w review`                                                |
 | `[commands]`                                | how briefs spell the tools: `tasks`, `wt`, `ship`                                     |
 
@@ -1205,6 +1206,10 @@ A project using 5W drifts in three places, and each is covered:
   replacement would move (`-12 +3 lines`) and leaves the whole run undone, the pin included.
   `--force` replaces it anyway. `doctor` names `--force` wherever that is the command that would
   work, since its own advice must not cause the drift it reports.
+- **Names a config may give.** Releases after 0.1.3 refuse a `.5w.toml` whose `file` or `archive`
+  is absolute, holds `..` or `.git`, or starts with `-`, or whose `delegate.context` or `area_docs`
+  holds an absolute, `..` or `.git` path, so a repository with one stops loading on upgrade: move
+  the file or doc inside the checkout and commit its relative path under that key.
 
 Nothing checks for new releases in the background: agents often run offline, and a private
 repository should not call out on its own. Asking is explicit:
@@ -1253,9 +1258,12 @@ OS, git) and the **last failure 5w recorded** — the exact command and message 
 reconstruct it. A crash is recorded the same way and says how to report it. **Nothing is sent** until
 `send`: a report can quote task text or branch names from a private repository, so read it first.
 Briefs from `delegate` tell workers to use `report` when a refusal itself looks wrong. `report`
-refuses a `.git/5w` or `reports` that is a symlink, lists only plain files, and, like every file 5w
-writes (the queue, `init`'s and `update-files`' files, the lock), never writes through a symlink in
-the file's place: those paths may be written by whoever runs 5w, which can run with more reach.
+refuses a `.git/5w` or `reports` that is a symlink, lists only plain files, and reads the failure
+record and each report without following a symlink in its place. The queue and archive, `init`'s
+and `update-files`' files, the lock, the failure record and the reports are never written through
+a symlink in the file's place either: those paths may be written by whoever runs 5w, which can run
+with more reach. The hooks are the exception, written as plain files where git keeps them, since
+that directory is the repository owner's and a hook there may be a link on purpose.
 
 Issues go to `mmmeon/5W`; `FIVEW_ISSUES=owner/repo` points them at a fork.
 

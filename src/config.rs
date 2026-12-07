@@ -62,6 +62,38 @@ pub fn is_branch_name(name: &str) -> bool {
             .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
 }
 
+/// Whether `value` may stand for `key` (an array key's entries one by one): every
+/// check `from_toml` makes of a string, so a config that does not parse is read
+/// for its names (`store::said`) by the same rules. The queue and archive are
+/// written and the docs a brief cites are read: each a relative path inside the
+/// checkout and outside any `.git` (case aside: some filesystems ignore it),
+/// the written ones never read as an option. The trunk reaches git as a
+/// branch name. Err: the refusal, `config: <key> ...`.
+pub fn valid_name(key: &str, value: &str) -> Res<()> {
+    let v = value;
+    if !is_one_line(v) && !free_text(key) {
+        bail!("config: {key} must not hold a control character: {v:?}");
+    }
+    let in_checkout = |p: &str| {
+        crate::util::stays_inside(p)
+            && !std::path::Path::new(p)
+                .components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    };
+    match key {
+        "file" | "archive" if v.starts_with('-') || !in_checkout(v) => bail!(
+            "config: {key} must be a relative path inside the checkout, with no .. or .git and not starting with -: {v:?}"
+        ),
+        "trunk" if !is_branch_name(v) => bail!(
+            "config: trunk must be a branch name git accepts (git check-ref-format --branch), not starting with -: {v:?}"
+        ),
+        "delegate.context" | "delegate.area_docs" if !in_checkout(v) => bail!(
+            "config: {key} must hold relative paths inside the checkout, with no .. or .git: {v:?}"
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Keys whose text is prose or a command, never a ref, a path or refusal text:
 /// they may hold tabs and run to several lines. Every other string is one line.
 fn free_text(key: &str) -> bool {
@@ -572,12 +604,10 @@ impl Config {
             }
         }
         let mut c = Config::default();
+        // Every string, an array's entries too, judged by `valid_name`.
         let s = |v: &Val, k: &str| -> Res<String> {
             match v {
-                Val::Str(s) if !is_one_line(s) && !free_text(k) => Err(format!(
-                    "config: {k} must not hold a control character: {s:?}"
-                )),
-                Val::Str(s) => Ok(s.clone()),
+                Val::Str(s) => valid_name(k, s).map(|()| s.clone()),
                 _ => Err(format!("config: {k} must be a string")),
             }
         };
@@ -586,27 +616,6 @@ impl Config {
                 Val::Arr(a) => a.iter().map(|x| s(x, k)).collect(),
                 _ => Err(format!("config: {k} must be an array of strings")),
             }
-        };
-        // The queue and archive are written: a path inside the checkout, and
-        // never one git or a shell could read as an option.
-        let file = |v: &Val, k: &str| -> Res<String> {
-            let f = s(v, k)?;
-            if f.starts_with('-') || !crate::util::stays_inside(&f) {
-                bail!(
-                    "config: {k} must be a relative path inside the checkout, with no .. and not starting with -: {f:?}"
-                );
-            }
-            Ok(f)
-        };
-        // Docs a brief cites are read: inside the checkout by their text.
-        let docs = |v: &Val, k: &str| -> Res<Vec<String>> {
-            let a = arr(v, k)?;
-            if let Some(d) = a.iter().find(|d| !crate::util::stays_inside(d)) {
-                bail!(
-                    "config: {k} must hold relative paths inside the checkout, with no ..: {d:?}"
-                );
-            }
-            Ok(a)
         };
         let boolean = |v: &Val, k: &str| -> Res<bool> {
             match v {
@@ -631,21 +640,13 @@ impl Config {
             let mut one = || -> Res<()> {
                 match k.as_str() {
                     "requires" => c.requires = Some(s(v, k)?),
-                    "file" => c.file = file(v, k)?,
-                    "archive" => c.archive = file(v, k)?,
+                    "file" => c.file = s(v, k)?,
+                    "archive" => c.archive = s(v, k)?,
                     "title_max" => match v {
                         Val::Int(n) if *n >= 0 => c.title_max = *n as usize,
                         _ => bail!("config: title_max must be a non-negative integer"),
                     },
-                    "trunk" => {
-                        let t = s(v, k)?;
-                        if !is_branch_name(&t) {
-                            bail!(
-                                "config: trunk must be a branch name git accepts (git check-ref-format --branch), not starting with -: {t:?}"
-                            );
-                        }
-                        c.trunk = Some(t);
-                    }
+                    "trunk" => c.trunk = Some(s(v, k)?),
                     "perennial" => c.perennial = arr(v, k)?,
                     "commit_prefix" => c.commit_prefix = s(v, k)?,
                     "default_lane" => {
@@ -661,8 +662,8 @@ impl Config {
                     "worktrees.install" => c.install = Some(s(v, k)?),
                     "worktrees.install_marker" => c.install_marker = Some(s(v, k)?),
                     "worktrees.disposable" => c.disposable = arr(v, k)?,
-                    "delegate.context" => c.context_docs = docs(v, k)?,
-                    "delegate.area_docs" => c.area_docs = docs(v, k)?,
+                    "delegate.context" => c.context_docs = arr(v, k)?,
+                    "delegate.area_docs" => c.area_docs = arr(v, k)?,
                     "delegate.doc_max_kb" => match v {
                         Val::Int(n) if *n >= 0 => c.doc_max_kb = *n as usize,
                         _ => bail!("config: delegate.doc_max_kb must be a non-negative integer"),

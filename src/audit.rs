@@ -679,11 +679,12 @@ struct Failure {
 type Reports = Vec<(usize, i64, String, bool)>;
 
 fn records(since: &Since) -> (Option<Failure>, Reports) {
-    let Some(d) = report::dir() else {
+    // Nothing read through a symlink: what it points at would be printed.
+    let Some(d) = report::dir().filter(|d| report::refuse_linked(d).is_ok()) else {
         return (None, Vec::new());
     };
     let start = since.start().unwrap_or(i64::MIN);
-    let failure = std::fs::read_to_string(d.join("last-failure.md"))
+    let failure = crate::util::read_nofollow(&d.join("last-failure.md"))
         .ok()
         .and_then(|text| {
             let when = text
@@ -723,7 +724,7 @@ fn records(since: &Since) -> (Option<Failure>, Reports) {
                 .next()?
                 .parse::<i64>()
                 .ok()?;
-            let text = std::fs::read_to_string(p).unwrap_or_default();
+            let text = crate::util::read_nofollow(p).unwrap_or_default();
             (secs >= start).then(|| {
                 (
                     i + 1,

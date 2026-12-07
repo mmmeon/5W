@@ -154,9 +154,10 @@ pub(crate) fn restore_refusal(
 
 /// A name a trunk config that `from_toml` refuses gives `key` (the trunk, the
 /// queue's file and archive, the commit prefix), read as the config reads it: the
-/// last string `kv` gives it. One holding a control character, which no config
-/// takes, names nothing: the newest config on `tip`'s first-parent line whose
-/// value is one line says it instead. None: neither says one.
+/// last string `kv` gives it. One that no config takes (`config::valid_name`: a
+/// control character, a queue outside the checkout or in `.git`, a trunk git
+/// would read as an option) names nothing: the newest config on `tip`'s
+/// first-parent line whose value passes says it instead. None: neither says one.
 pub(crate) fn said(
     dir: &Path,
     kv: &[(String, Val)],
@@ -169,13 +170,14 @@ pub(crate) fn said(
             _ => None,
         })
     };
+    let valid = |v: &str| crate::config::valid_name(key, v).is_ok();
     let v = last(kv)?;
-    if crate::config::is_one_line(&v) {
+    if valid(&v) {
         return Some(v);
     }
     let says = |t: &str| crate::config::parse_toml(t).ok().map(|kv| last(&kv));
     let text = last_config_where(dir, tip?, |t| {
-        says(t).is_some_and(|v| v.as_deref().is_none_or(crate::config::is_one_line))
+        says(t).is_some_and(|v| v.as_deref().is_none_or(valid))
     })?;
     says(&text).flatten()
 }
@@ -1053,7 +1055,7 @@ fn missed_path(repo: &Repo) -> PathBuf {
 /// earliest `old` of a marker already there.
 fn record_missed(repo: &Repo, old: &str, new: &str) {
     let path = missed_path(repo);
-    let first = fs::read_to_string(&path)
+    let first = crate::util::read_nofollow(&path)
         .ok()
         .and_then(|t| t.split_whitespace().next().map(String::from))
         .filter(|f| f.bytes().all(|b| b.is_ascii_hexdigit()) && !f.is_empty());
@@ -1086,7 +1088,7 @@ pub enum Missed {
 /// commits themselves archived reads as the miss; any write or `lint --staged`
 /// with the checkout caught up clears it first.
 pub fn missed_marker(repo: &Repo) -> Option<Missed> {
-    let text = fs::read_to_string(missed_path(repo)).ok()?;
+    let text = crate::util::read_nofollow(&missed_path(repo)).ok()?;
     let mut shas = text.split_whitespace();
     let (Some(from), Some(last)) = (shas.next(), shas.next()) else {
         return Some(Missed::Stale);
@@ -1880,6 +1882,10 @@ struct Tmp {
     /// The target's file name.
     file: String,
     name: String,
+    /// The checkout `name` is relative to.
+    root: PathBuf,
+    /// The target's mode, kept by the new file.
+    mode: Option<fs::Permissions>,
 }
 
 /// Temporary files are named `5w-write-<pid>-<n>-<file>` in the git dir when it
@@ -1945,11 +1951,10 @@ impl Pending {
                 target,
                 file,
                 name: c.name.clone(),
+                root: w.to_path_buf(),
+                mode: mode.clone(),
             });
-            write_new(&at, nw.as_bytes()).map_err(|e| fail(&e))?;
-            if let Some(mode) = mode {
-                fs::set_permissions(&at, mode).map_err(|e| fail(&e))?;
-            }
+            write_new(&at, nw.as_bytes(), mode).map_err(|e| fail(&e))?;
         }
         Ok(p)
     }
@@ -1980,7 +1985,14 @@ impl Pending {
 
 impl Tmp {
     fn place(&self) -> std::io::Result<()> {
-        let r = match rename(&self.at, &self.target) {
+        // `prepare` judged the directories on the way before the commit; judge
+        // them again just before the rename. That narrows the window in which a
+        // directory swapped for a symlink moves the file elsewhere, it does not
+        // close it: only a rename relative to an open directory would.
+        let r = crate::util::refuse_linked_dirs(&self.root, &self.name)
+            .map_err(std::io::Error::other)
+            .and_then(|()| rename(&self.at, &self.target));
+        let r = match r {
             // One filesystem bind-mounted twice shares a device id yet refuses
             // the rename: copy beside the target and rename that.
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices && self.at != self.beside => {
@@ -1988,7 +2000,7 @@ impl Tmp {
                     remove_stale(dir, &format!(".{}.{TMP}", self.file), "", 2);
                 }
                 let r = fs::read(&self.at)
-                    .and_then(|b| write_new(&self.beside, &b))
+                    .and_then(|b| write_new(&self.beside, &b, self.mode.clone()))
                     .and_then(|_| rename(&self.beside, &self.target));
                 if r.is_err() {
                     let _ = fs::remove_file(&self.beside);
@@ -2028,13 +2040,16 @@ impl Drop for Pending {
 }
 
 /// Write a temporary file that must not be there yet: never through a symlink
-/// someone left in its place.
-fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// someone left in its place, its mode (`mode`) set on the open file rather
+/// than by a path that could be swapped for a link meanwhile.
+fn write_new(path: &Path, bytes: &[u8], mode: Option<fs::Permissions>) -> std::io::Result<()> {
     use std::io::Write;
-    crate::util::write_options()
-        .create_new(true)
-        .open(path)?
-        .write_all(bytes)
+    let mut f = crate::util::write_options().create_new(true).open(path)?;
+    f.write_all(bytes)?;
+    match mode {
+        Some(m) => f.set_permissions(m),
+        None => Ok(()),
+    }
 }
 
 /// Remove the temporary files a killed run left in `dir`: exactly

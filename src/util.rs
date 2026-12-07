@@ -140,7 +140,8 @@ pub fn refuse_link(path: &std::path::Path) -> Res<()> {
 }
 
 /// `open(2)`'s `O_NOFOLLOW`, which std does not name: opening a symlink fails.
-/// Its value differs by OS and, on Linux, by architecture.
+/// Its value differs by OS and, on Linux, by architecture (the kernel's
+/// `asm-generic/fcntl.h` and the per-architecture headers that override it).
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     any(
@@ -154,13 +155,20 @@ pub fn refuse_link(path: &std::path::Path) -> Res<()> {
 pub const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "m68k"
-    ))
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64",
+        target_arch = "loongarch64",
+        target_arch = "csky",
+        target_arch = "hexagon"
+    )
 ))]
 pub const O_NOFOLLOW: i32 = 0o400000;
 #[cfg(any(
@@ -173,10 +181,33 @@ pub const O_NOFOLLOW: i32 = 0o400000;
 pub const O_NOFOLLOW: i32 = 0x100;
 #[cfg(any(target_os = "illumos", target_os = "solaris"))]
 pub const O_NOFOLLOW: i32 = 0x20000;
-/// Elsewhere unknown: the `refuse_link` check before each open stands alone.
+// Elsewhere the value is unknown, and no fallback covers for it: the lock, the
+// temporary files and the reads below open with this flag alone, no
+// `refuse_link` before them, and where there is one it leaves a race. So a
+// target this list lacks does not build until its value is added here.
 #[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "loongarch64",
+            target_arch = "csky",
+            target_arch = "hexagon"
+        )
+    ),
     target_vendor = "apple",
     target_os = "freebsd",
     target_os = "openbsd",
@@ -185,7 +216,7 @@ pub const O_NOFOLLOW: i32 = 0x20000;
     target_os = "illumos",
     target_os = "solaris"
 )))]
-pub const O_NOFOLLOW: i32 = 0;
+compile_error!("O_NOFOLLOW is not known for this target: add its value in src/util.rs");
 
 /// Options that open a file for writing and refuse a symlink in its place.
 pub fn write_options() -> std::fs::OpenOptions {
@@ -193,6 +224,24 @@ pub fn write_options() -> std::fs::OpenOptions {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).custom_flags(O_NOFOLLOW);
     o
+}
+
+/// Read a file 5w keeps where its caller may write (`.git/5w`, the git dir's
+/// markers): opened with `O_NOFOLLOW`, so a symlink in its place fails rather
+/// than showing what it points at, and only a regular file is read.
+pub fn read_nofollow(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut s = String::new();
+    f.read_to_string(&mut s)?;
+    Ok(s)
 }
 
 /// `fs::write`, refusing a symlink in `path`'s place rather than writing where
