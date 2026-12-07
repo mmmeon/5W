@@ -51,6 +51,10 @@ pub struct Task {
     /// The task that raised this one; traced, never blocking.
     pub from: Option<u64>,
     pub branch: Option<String>,
+    /// The value of the row's last `branch:` lookalike when it is not a branch
+    /// name (`config::is_branch_name`): prose to `parse`, a problem to lint
+    /// and doctor, and never handed to git.
+    pub bad_branch: Option<String>,
     pub rework: Option<String>,
     pub via: Option<String>,
     /// The owner's answer, recorded when a decision closes.
@@ -112,6 +116,20 @@ pub fn head(line: &str) -> Option<(State, u64, &str)> {
     }
 }
 
+/// A word a reader takes for a `branch:` field: the prefix and a value. One
+/// whose value is not a branch name is prose to `parse` but an error to lint and
+/// doctor, so no writer puts one in a title (`bad_branch`).
+pub fn branch_lookalike(w: &str) -> bool {
+    w.len() > "branch:".len() && w.starts_with("branch:")
+}
+
+/// The fix for a row whose `branch:` word is not a branch name.
+pub fn bad_branch_problem(b: &str, id: u64, cmd: &str, file: &str) -> String {
+    format!(
+        "branch:{b} is not a valid branch name; `{cmd} set {id} branch <name>` if it names the branch, else reword the title in {file}"
+    )
+}
+
 fn all(s: &str, f: impl Fn(u8) -> bool) -> bool {
     !s.is_empty() && s.bytes().all(f)
 }
@@ -143,7 +161,7 @@ pub fn classify(w: &str) -> Kind {
         return Kind::From;
     }
     if let Some(v) = w.strip_prefix("branch:")
-        && !v.is_empty()
+        && crate::config::is_branch_name(v)
     {
         return Kind::Branch;
     }
@@ -313,6 +331,12 @@ pub fn parse(text: &str) -> Vec<Task> {
             }
         }
         t.text = words.join(" ");
+        t.bad_branch = toks
+            .iter()
+            .map(|tok| &rest[tok.start..tok.end])
+            .rfind(|w| branch_lookalike(w))
+            .filter(|w| classify(w) != Kind::Branch)
+            .map(|w| w[7..].to_string());
         let mut j = i + 1;
         while j < lines.len() && is_body(lines[j]) {
             let l = lines[j];

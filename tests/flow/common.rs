@@ -20,7 +20,19 @@ pub struct Repo {
     pub main: PathBuf,
 }
 
+/// A home directory under the test's root, beside `GIT_CONFIG_GLOBAL` and
+/// `GIT_CONFIG_NOSYSTEM`: with HOME and XDG_CONFIG_HOME pointing at scratch
+/// directories, nothing of the real user's `~/.gitconfig`, `~/.config/git` or
+/// `~/.config/5w` reaches a test, whichever variable a git call honours.
+fn scratch_home(c: &mut Command, root: &Path) {
+    let home = root.join("home");
+    let _ = std::fs::create_dir_all(&home);
+    c.env("HOME", &home)
+        .env("XDG_CONFIG_HOME", root.join("config"));
+}
+
 pub fn env(c: &mut Command, root: &Path) {
+    scratch_home(c, root);
     c.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "t")
@@ -37,6 +49,7 @@ pub fn env(c: &mut Command, root: &Path) {
 }
 
 pub fn env_with_relative_wt_root(c: &mut Command, root: &Path) {
+    scratch_home(c, root);
     c.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "t")
@@ -927,6 +940,32 @@ pub fn path_with_5w() -> String {
     )
 }
 
+/// A PATH under which every git 5w starts is recorded, its arguments a line
+/// each in the returned log, before the real git runs: 5w clears `GIT_TRACE`
+/// for its git, so a test that reads what reached git reads this instead.
+pub fn recording_git(root: &Path) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .expect("git on PATH");
+    let dir = root.join("recording-git");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = root.join("git-calls");
+    let script = dir.join("git");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf 'git %s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            real.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (format!("{}:{}", dir.display(), path_with_5w()), log)
+}
+
 impl Repo {
     pub fn git_path(&self, cwd: &Path, path: &str, args: &[&str]) -> Output {
         let mut c = Command::new("git");
@@ -1192,7 +1231,9 @@ impl Releases {
         args: &[&str],
         extra: &[(&str, &str)],
     ) -> (bool, String) {
-        let o = Command::new(&self.exe)
+        let mut c = Command::new(&self.exe);
+        scratch_home(&mut c, &self.root);
+        let o = c
             .args(args)
             .current_dir(cwd)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")

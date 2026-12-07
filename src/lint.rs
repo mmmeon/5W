@@ -1609,10 +1609,15 @@ fn judge_row(
     {
         say(id, format!("from:#{f}, which does not exist"));
     }
-    if let Some(b) = &n.branch
-        && !git::is_branch_name(&repo.primary, b)
+    if let Some(b) = n.bad_branch.as_ref().or(n
+        .branch
+        .as_ref()
+        .filter(|b| !git::is_branch_name(&repo.primary, b)))
     {
-        say(id, format!("branch:{b} is not a valid branch name"));
+        say(
+            id,
+            queue::bad_branch_problem(b, id, &repo.cfg.cmd_tasks, &repo.cfg.file),
+        );
     }
 
     let Some(o) = old else {
