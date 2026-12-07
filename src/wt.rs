@@ -687,7 +687,7 @@ fn worktree_blocker(repo: &Repo, dir: &Path) -> Option<String> {
     }
     match git::submodules(dir).and_then(|s| submodule_blocker(&s, false)) {
         Err(e) => return Some(e),
-        Ok(Some((path, why))) => return Some(format!("submodule {path} has {why}")),
+        Ok(Some((path, why))) => return Some(format!("submodule {} has {why}", git::esc(&path))),
         Ok(None) => {}
     }
     match crate::ship::ignored_files(repo, dir) {
@@ -931,6 +931,18 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
     Ok(())
 }
 
+/// Why a directory where a submodule is not checked out blocks a removal.
+pub(crate) const STRAY: &str = "files of its own in a directory git has not checked out";
+
+/// What to do about a `submodule_blocker` reason.
+pub(crate) fn blocker_fix(why: &str) -> &'static str {
+    if why == STRAY {
+        "move or delete them"
+    } else {
+        "push or clean them"
+    }
+}
+
 /// The first submodule with uncommitted or untracked files, commits no remote
 /// has, or files of its own in a directory git has not checked out, with the
 /// reason — none of which `force` asks about. Each is read through the git
@@ -945,10 +957,7 @@ pub(crate) fn submodule_blocker(
     for sub in subs {
         if sub.is_stray() {
             if !force {
-                return Ok(Some((
-                    sub.path.clone(),
-                    "files of its own in a directory git has not checked out",
-                )));
+                return Ok(Some((sub.path.clone(), STRAY)));
             }
             continue;
         }
@@ -964,7 +973,7 @@ pub(crate) fn submodule_blocker(
             }
         }
         // Removing the worktree takes the nested submodules' git dirs with it.
-        if let Some(found) = submodule_blocker(&git::nested(sub)?, force)? {
+        if let Some(found) = submodule_blocker(git::nested(sub)?, force)? {
             return Ok(Some(found));
         }
     }
@@ -981,8 +990,10 @@ fn submodules_to_drop(dir: &Path, branch: &str, force: bool) -> Res<Vec<git::Sub
     let subs = git::submodules(dir)?;
     if let Some((path, why)) = submodule_blocker(&subs, force)? {
         bail!(
-            "submodule {path} in {} has {why}; push or clean them, or `5w wt rm {branch} --force` to discard them",
-            dir.display()
+            "submodule {} in {} has {why}; {}, or `5w wt rm {branch} --force` to discard them",
+            git::esc(&path),
+            dir.display(),
+            blocker_fix(why)
         );
     }
     Ok(subs)

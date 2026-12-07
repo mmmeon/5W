@@ -1778,6 +1778,8 @@ pub struct Sub {
     /// Not checked out — no `.git` — yet a directory with files in it: git's
     /// status does not look there, and removing the worktree deletes them.
     stray: bool,
+    /// The submodules checked out inside it, read once (`nested`).
+    inside: std::cell::OnceCell<Result<Vec<Sub>, String>>,
 }
 
 impl Sub {
@@ -1794,7 +1796,7 @@ impl Sub {
         let g = self.git_dir.clone().ok_or_else(|| {
             format!(
                 "submodule {} keeps its git directory in the worktree",
-                self.path
+                esc(&self.path)
             )
         })?;
         Ok(Loc {
@@ -1815,11 +1817,14 @@ pub fn submodules(dir: &Path) -> Res<Vec<Sub>> {
 }
 
 /// The submodules checked out inside `sub`.
-pub fn nested(sub: &Sub) -> Res<Vec<Sub>> {
-    match &sub.git_dir {
-        Some(g) => subs_in(&sub.root, &sub.work_tree, g, &format!("{}/", sub.path)),
-        None => Ok(Vec::new()),
-    }
+pub fn nested(sub: &Sub) -> Res<&[Sub]> {
+    sub.inside
+        .get_or_init(|| match &sub.git_dir {
+            Some(g) => subs_in(&sub.root, &sub.work_tree, g, &format!("{}/", sub.path)),
+            None => Ok(Vec::new()),
+        })
+        .as_deref()
+        .map_err(Clone::clone)
 }
 
 fn subs_in(root: &Path, top: &Path, git_dir: &Path, prefix: &str) -> Res<Vec<Sub>> {
@@ -1852,6 +1857,7 @@ fn subs_in(root: &Path, top: &Path, git_dir: &Path, prefix: &str) -> Res<Vec<Sub
             name,
             parent: at.clone(),
             stray: false,
+            inside: std::cell::OnceCell::new(),
         };
         match sub.work_tree.join(".git").symlink_metadata() {
             Err(_) => {
@@ -1992,10 +1998,15 @@ fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
             _ => false,
         };
         if !sound {
+            let w = top.join(path);
+            if let Some(m) = unplain(path, top, &w) {
+                return Err(m);
+            }
             return Err(format!(
-                "submodule {path}: its .git is not a gitfile naming {}; move the submodule out whole with `mv '{w}' <elsewhere> && mkdir '{w}'`, then retry the rebase",
-                kept.map_or("modules/<name>".into(), |k| k.display().to_string()),
-                w = top.join(path).display()
+                "submodule {}: its .git is not a gitfile naming {}; move the submodule out whole: {}, then retry the rebase",
+                esc(path),
+                kept.map_or("modules/<name>".into(), |k| esc(&k.display().to_string())),
+                how(&w, false)
             ));
         }
     }
@@ -2027,7 +2038,11 @@ fn sub_status(sub: &Sub, untracked: bool) -> Res<bool> {
         None,
     )?;
     if !ok {
-        return Err(format!("git status in {}: {}", sub.path, err.trim()));
+        return Err(format!(
+            "git status in {}: {}",
+            esc(&sub.path),
+            esc(err.trim())
+        ));
     }
     Ok(recordable_change(
         &String::from_utf8_lossy(&out),
@@ -2058,7 +2073,7 @@ pub fn dirty_deep(dir: &Path, subs: &[Sub]) -> Res<bool> {
                 Some("untracked") => sub_status(sub, false)?,
                 _ => sub_dirty(sub)?,
             };
-            if own || any(dir, &nested(sub)?)? {
+            if own || any(dir, nested(sub)?)? {
                 return Ok(true);
             }
         }
@@ -2072,28 +2087,112 @@ pub fn dirty_deep(dir: &Path, subs: &[Sub]) -> Res<bool> {
 /// obeys the config in a `.git` directory that whoever wrote the checkout
 /// controls, `absorbgitdirs` and `submodule update` included.
 pub fn absorb_fix(sub: &Sub) -> String {
-    let w = sub.work_tree.display();
-    let aside = format!("`mv '{w}' <elsewhere> && mkdir '{w}'`");
-    let m = sub.work_tree.join(".git").symlink_metadata();
-    match m {
+    let path = esc(&sub.path);
+    if let Some(m) = unplain(&sub.path, &sub.root, &sub.work_tree) {
+        return m;
+    }
+    let root = esc(&sub.root.display().to_string());
+    match sub.work_tree.join(".git").symlink_metadata() {
         Ok(m) if m.is_dir() => format!(
-            "submodule {} has its history in a .git directory inside {}, which 5w does not read; move the submodule out whole, history and files, with {aside}, then retry",
-            sub.path,
-            sub.root.display()
+            "submodule {path} has its history in a .git directory inside {root}, which 5w does not read; move the submodule out whole, history and files: {}, then retry",
+            how(&sub.work_tree, false)
         ),
         Ok(m) if m.file_type().is_symlink() => format!(
-            "submodule {}: its .git is a symlink, which 5w does not follow; move the submodule out whole with {aside}, then retry",
-            sub.path
+            "submodule {path}: its .git is a symlink, which 5w does not follow; move the submodule out whole: {}, then retry",
+            how(&sub.work_tree, false)
         ),
         _ => format!(
-            "submodule {}: its .git is a gitfile but git keeps no directory at {}, so there is nothing to read; `rm -rf '{w}' && mkdir '{w}'` (discards its working files), then retry",
-            sub.path,
+            "submodule {path}: its .git is a gitfile but git keeps no directory at {}, so there is nothing to read; {} (discards its working files), then retry",
             sub.kept
                 .as_ref()
-                .map_or("<gitdir>/modules/<name>".into(), |k| k
+                .map_or("<gitdir>/modules/<name>".into(), |k| esc(&k
                     .display()
-                    .to_string())
+                    .to_string())),
+            how(&sub.work_tree, true)
         ),
+    }
+}
+
+/// `s` made harmless to print: control characters (newline and ESC included),
+/// backtick, quotes and backslash as `\n`, `\x1b`, `\x60` and the like, so a
+/// path or name someone else chose is one line and reaches no terminal raw.
+pub fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            '\\' => o.push_str("\\\\"),
+            c if c.is_control() || matches!(c, '`' | '\'' | '"') => {
+                if (c as u32) < 0x100 {
+                    o.push_str(&format!("\\x{:02x}", c as u32));
+                } else {
+                    o.push_str(&format!("\\u{{{:x}}}", c as u32));
+                }
+            }
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// Characters a path may hold for 5w to print a command naming it: nothing a
+/// shell reads as more than part of a word.
+fn plain_chars(p: &Path) -> bool {
+    p.to_str().is_some_and(|s| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._+,@=:/-".contains(c))
+    })
+}
+
+/// The first component of `path`, below `root`, that is not a real directory:
+/// a symlink, or missing. Every one on the way is looked at without following.
+fn not_real_dir(root: &Path, path: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut p = root.to_path_buf();
+    for c in rel.components() {
+        p.push(c);
+        if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// The refusal for a submodule whose path runs through a symlink (or outside
+/// `root`): what is behind it is not the worktree's, so nothing is read or
+/// advised through it.
+fn unplain(path: &str, root: &Path, w: &Path) -> Option<String> {
+    let bad = if w.strip_prefix(root).is_ok() {
+        not_real_dir(root, w)?
+    } else {
+        w.to_path_buf()
+    };
+    Some(format!(
+        "submodule {}: {} is a symlink or not a directory inside the worktree, so 5w does not act through it and says nothing of what is behind it; remove that link by hand, then retry",
+        esc(path),
+        esc(&bad.display().to_string())
+    ))
+}
+
+/// What to do about the submodule directory `w`, a real directory inside the
+/// worktree (`unplain`): the command, when every character of the path is plain
+/// enough to paste, else the same in words. Never a command for any other path.
+fn how(w: &Path, discard: bool) -> String {
+    if plain_chars(w) {
+        let w = w.display();
+        if discard {
+            format!("`rm -rf {w} && mkdir {w}`")
+        } else {
+            format!("`mv {w} <elsewhere> && mkdir {w}`")
+        }
+    } else if discard {
+        "by hand, remove that directory and leave an empty one in its place".into()
+    } else {
+        "by hand, move that directory out of the worktree and leave an empty one in its place"
+            .into()
     }
 }
 
@@ -2108,7 +2207,11 @@ pub fn sub_only_here(sub: &Sub) -> Res<bool> {
         None,
     )?;
     if !ok {
-        return Err(format!("git rev-list in {}: {}", sub.path, err.trim()));
+        return Err(format!(
+            "git rev-list in {}: {}",
+            esc(&sub.path),
+            esc(err.trim())
+        ));
     }
     Ok(!out.is_empty())
 }
@@ -2119,23 +2222,24 @@ pub fn sub_only_here(sub: &Sub) -> Res<bool> {
 /// leads through one could reach outside the worktree.
 pub fn unpopulate(sub: &Sub) -> Res<()> {
     let dotgit = sub.work_tree.join(".git");
-    let rel = dotgit
-        .strip_prefix(&sub.root)
-        .map_err(|_| format!("submodule {} is outside its worktree", sub.path))?;
-    let mut p = sub.root.clone();
-    let comps: Vec<_> = rel.components().collect();
-    for (i, c) in comps.iter().enumerate() {
-        p.push(c);
-        let m = p
+    if dotgit.strip_prefix(&sub.root).is_err() {
+        return Err(format!(
+            "submodule {} is outside its worktree",
+            esc(&sub.path)
+        ));
+    }
+    let bad = not_real_dir(&sub.root, &sub.work_tree).or_else(|| {
+        dotgit
             .symlink_metadata()
-            .map_err(|e| format!("{}: {e}", p.display()))?;
-        if m.file_type().is_symlink() || (i + 1 < comps.len() && !m.is_dir()) {
-            return Err(format!(
-                "submodule {}: {} is a symlink; remove it by hand",
-                sub.path,
-                p.display()
-            ));
-        }
+            .is_ok_and(|m| m.file_type().is_symlink())
+            .then(|| dotgit.clone())
+    });
+    if let Some(p) = bad {
+        return Err(format!(
+            "submodule {}: {} is a symlink; remove it by hand",
+            esc(&sub.path),
+            esc(&p.display().to_string())
+        ));
     }
     let m = dotgit.symlink_metadata().map_err(|e| e.to_string())?;
     let r = if m.is_dir() {

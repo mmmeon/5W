@@ -401,8 +401,10 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         // What the removal at the end checks, asked while refusing is still free.
         if let Some((path, why)) = wt::submodule_blocker(&subs, false)? {
             bail!(
-                "submodule {path} in {} has {why}; push or clean them before shipping",
-                w.display()
+                "submodule {} in {} has {why}; {} before shipping",
+                git::esc(&path),
+                w.display(),
+                wt::blocker_fix(why)
             );
         }
         // Removing the worktree deletes its gitignored files too: an extraction's

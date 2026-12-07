@@ -986,12 +986,132 @@ fn a_non_empty_directory_where_a_submodule_is_not_checked_out_is_not_deleted_by_
         );
         assert!(sub.read_dir().unwrap().next().is_some(), "{how}: deleted");
         let ship = r.refuses(&r.main, &["ship", "--force", "core/thing"]);
-        assert!(ship.contains("submodule sub"), "{how}: {ship}");
+        assert!(
+            ship.contains("submodule sub") && ship.contains("move or delete them"),
+            "{how}: {ship}"
+        );
         assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk, "{how}");
         // The user's explicit discard.
         r.ok(&r.main, &["wt", "rm", "core/thing", "--force"]);
         assert!(!wt.exists());
     }
+}
+
+/// A worktree `core/thing` of a fresh repository, a gitlink recorded at `path`
+/// (a commit that never needs its object), the directory for it made by `make`.
+fn planted(name: &str, path: &str) -> (Repo, std::path::PathBuf) {
+    let r = Repo::new(name);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    let sha = "1".repeat(40);
+    r.git(
+        &wt,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sha},{path}"),
+        ],
+    );
+    r.git(&wt, &["commit", "-qm", "plant"]);
+    (r, wt)
+}
+
+/// Whatever backtick-quoted commands `err` holds, run as an owner would paste
+/// them, in a scratch directory.
+fn paste(r: &Repo, err: &str) {
+    let scratch = r.root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    for (i, span) in err.split('`').enumerate() {
+        if i % 2 == 1 {
+            let cmd = span.replace("<elsewhere>", &scratch.display().to_string());
+            let _ = std::process::Command::new("sh")
+                .args(["-c", &cmd])
+                .current_dir(&scratch)
+                .output();
+        }
+    }
+}
+
+#[test]
+fn a_submodule_path_someone_chose_never_makes_the_advice_a_command_of_theirs() {
+    for (i, state) in ["dir", "gitfile"].into_iter().enumerate() {
+        // Each path, and what it would do if pasted into a shell.
+        let victim_name = |r: &Repo| r.root.join("victim");
+        let path_of = |j: usize, r: &Repo| match j {
+            0 => "x';touch PWNED;'".to_string(),
+            1 => format!("y' '{}", victim_name(r).display()),
+            2 => "z`touch PWNED`z".into(),
+            3 => "n\ntouch PWNED\nn".into(),
+            _ => "e\x1b[2K\x1b[1Ae".into(),
+        };
+        for j in 0..5 {
+            let r0 = Repo::new(&format!("hostile{i}{j}"));
+            let path = path_of(j, &r0);
+            drop(r0);
+            let (r, wt) = planted(&format!("hostile{i}{j}"), &path);
+            let victim = victim_name(&r);
+            std::fs::create_dir_all(&victim).unwrap();
+            std::fs::write(victim.join("precious"), "x\n").unwrap();
+            let dir = wt.join(&path);
+            std::fs::create_dir_all(&dir).unwrap();
+            if state == "dir" {
+                r.git(&dir, &["init", "-q", "-b", "main"]);
+            } else {
+                std::fs::write(dir.join(".git"), "gitdir: /nonexistent\n").unwrap();
+            }
+            let err = r.refuses(&r.main, &["wt", "rm", "core/thing", "--force"]);
+            let what = format!("{state} {path:?}: {err}");
+            assert!(
+                err.chars().all(|c| !c.is_control() || c == '\n'),
+                "raw control character: {what}"
+            );
+            assert!(!err.contains('`'), "a command was printed: {what}");
+            assert!(err.contains("by hand"), "{what}");
+            paste(&r, &err);
+            assert!(victim.join("precious").exists(), "{what}");
+            for stray in [
+                wt.join("PWNED"),
+                r.root.join("scratch/PWNED"),
+                r.root.join("PWNED"),
+            ] {
+                assert!(!stray.exists(), "{what}");
+            }
+            assert!(dir.exists(), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_submodule_path_through_a_symlink_gets_no_command_and_nothing_is_touched() {
+    // `rm`: the gitlink a/x, a a link to a directory of the owner's, x there
+    // another repository's checkout with a gitfile naming nothing kept.
+    let (r, wt) = planted("linkrm", "a/x");
+    let other = r.root.join("other");
+    std::fs::create_dir_all(other.join("x")).unwrap();
+    std::fs::write(other.join("x/.git"), "gitdir: /nonexistent\n").unwrap();
+    std::fs::write(other.join("x/precious"), "x\n").unwrap();
+    std::os::unix::fs::symlink(&other, wt.join("a")).unwrap();
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(
+        !err.contains('`') && !err.contains("rm -rf") && err.contains("is a symlink"),
+        "{err}"
+    );
+    assert!(other.join("x/precious").exists() && other.join("x/.git").exists());
+    // `mv`: the gitlink a/proj, a a link to the directory holding a real clone.
+    let (r, wt) = planted("linkmv", "a/proj");
+    let parent = r.root.join("parent");
+    std::fs::create_dir_all(parent.join("proj")).unwrap();
+    r.git(&parent.join("proj"), &["init", "-q", "-b", "main"]);
+    std::os::unix::fs::symlink(&parent, wt.join("a")).unwrap();
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(
+        !err.contains('`')
+            && !err.contains("a .git directory inside")
+            && err.contains("is a symlink"),
+        "{err}"
+    );
+    assert!(parent.join("proj/.git/HEAD").exists());
 }
 
 #[test]
