@@ -123,9 +123,109 @@ pub fn hook_script(repo: &Repo, kind: &str) -> String {
     )
 }
 
-pub fn hook_path(repo: &Repo, kind: &str) -> Res<PathBuf> {
-    let dir = git::hooks_dir(&repo.primary).ok_or("cannot find the hooks directory")?;
-    Ok(PathBuf::from(dir).join(kind))
+/// Where a hook of `kind` goes, and whose directory that is.
+pub struct HookAt {
+    pub path: PathBuf,
+    /// The checkout or worktree it lies in, outside the git common dir:
+    /// `core.hooksPath` pointing into the tree (`.githooks`, `.husky`), which
+    /// whoever runs 5w may write. None: the owner's (`.git/hooks`, or a path
+    /// outside every checkout), where a hook may be a link on purpose.
+    root: Option<PathBuf>,
+}
+
+impl HookAt {
+    pub fn new(repo: &Repo, kind: &str) -> Res<HookAt> {
+        // `core.hooksPath` read as written and made absolute by its text alone
+        // (`..` taken lexically): git's own answer resolves symlinks, so a
+        // linked `.githooks` would read as wherever it points. The hook goes
+        // where this text says, and that is the path judged below.
+        let dir = match git::hooks_path_config(&repo.primary) {
+            Some(p) => {
+                let mut d = PathBuf::new();
+                for c in repo.primary.join(p).components() {
+                    match c {
+                        std::path::Component::ParentDir => {
+                            d.pop();
+                        }
+                        std::path::Component::CurDir => {}
+                        c => d.push(c),
+                    }
+                }
+                d
+            }
+            None => PathBuf::from(
+                git::hooks_dir(&repo.primary).ok_or("cannot find the hooks directory")?,
+            ),
+        };
+        let path = dir.join(kind);
+        let root = if path.starts_with(&repo.common)
+            || repo
+                .common
+                .canonicalize()
+                .is_ok_and(|c| path.starts_with(c))
+        {
+            None
+        } else {
+            let mut roots = vec![repo.primary.clone()];
+            roots.extend(
+                git::worktrees(&repo.primary)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|w| w.path),
+            );
+            roots
+                .into_iter()
+                .flat_map(|r| [r.canonicalize().ok(), Some(r)])
+                .flatten()
+                .find(|r| path.starts_with(r))
+        };
+        Ok(HookAt { path, root })
+    }
+
+    /// In a checkout, refuse a symlink at the hook's path or on the way to it
+    /// below the checkout's root, and anything there but a regular file.
+    pub fn judge(&self) -> Res<()> {
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        let rel = self.path.strip_prefix(root).unwrap_or(&self.path);
+        crate::util::refuse_linked_dirs(root, &rel.to_string_lossy())?;
+        if fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink()) {
+            let p = self.path.display();
+            bail!(
+                "{p} is a symlink in a checkout, which 5w neither reads nor writes through — call 5w from the script it points at, or remove it (`rm {p}`)"
+            );
+        }
+        crate::util::plain_file(&self.path).map(|_| ())
+    }
+
+    /// The hook's text, None when there is none or it cannot be judged safely.
+    pub fn read(&self) -> Option<String> {
+        match self.root {
+            Some(_) => self
+                .judge()
+                .ok()
+                .and_then(|()| crate::util::read_nofollow(&self.path).ok()),
+            None => fs::read_to_string(&self.path).ok(),
+        }
+    }
+
+    /// Write `script` as the hook, executable. In a checkout judged first and
+    /// written by `util::write_file_mode`; the owner's directory as a plain
+    /// write, through a link there.
+    pub fn write(&self, script: &str) -> Res<()> {
+        use std::os::unix::fs::PermissionsExt;
+        self.judge()?;
+        if let Some(d) = self.path.parent() {
+            fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        if self.root.is_some() {
+            return crate::util::write_file_mode(&self.path, script, Some(0o755));
+        }
+        fs::write(&self.path, script).map_err(|e| e.to_string())?;
+        fs::set_permissions(&self.path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Notes for `doctor`: what is older than this binary, or missing a pin.
@@ -159,8 +259,7 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
         });
     }
     for kind in ["pre-commit", "pre-receive"] {
-        let path = hook_path(repo, kind)?;
-        if let Ok(t) = fs::read_to_string(&path)
+        if let Some(t) = HookAt::new(repo, kind)?.read()
             && t.contains(HOOK_MARK)
             && t != hook_script(repo, kind)
         {
@@ -258,12 +357,14 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
         ));
     }
     for kind in ["pre-commit", "pre-receive"] {
-        let path = hook_path(repo, kind)?;
-        if let Ok(t) = fs::read_to_string(&path)
+        // One in a checkout behind a symlink is not read, so not known as ours:
+        // left as it is.
+        let hook = HookAt::new(repo, kind)?;
+        if let Some(t) = hook.read()
             && t.contains(HOOK_MARK)
             && t != hook_script(repo, kind)
         {
-            fs::write(&path, hook_script(repo, kind)).map_err(|e| e.to_string())?;
+            hook.write(&hook_script(repo, kind))?;
             changed.push(format!("{kind} hook"));
         }
     }

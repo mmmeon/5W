@@ -395,6 +395,26 @@ fn a_file_archive_trunk_or_doc_outside_the_checkout_or_read_as_an_option_is_refu
             "archive = \"sub/.Git/DONE.md\"",
             "archive",
         ),
+        (
+            "links_file = \".worktree-links\"",
+            "links_file = \"../links\"",
+            "worktrees.links_file",
+        ),
+        (
+            "links_file = \".worktree-links\"",
+            "links_file = \"/etc/passwd\"",
+            "worktrees.links_file",
+        ),
+        (
+            "links_file = \".worktree-links\"",
+            "links_file = \".git/config\"",
+            "worktrees.links_file",
+        ),
+        (
+            "links_file = \".worktree-links\"",
+            "links_file = \"-links\"",
+            "worktrees.links_file",
+        ),
         ("trunk = \"main\"", "trunk = \"-main\"", "trunk"),
         ("trunk = \"main\"", "trunk = \"--upload-pack=x\"", "trunk"),
         ("trunk = \"main\"", "trunk = \"ma..in\"", "trunk"),
@@ -461,6 +481,54 @@ fn a_file_archive_trunk_or_doc_outside_the_checkout_or_read_as_an_option_is_refu
             "{name}"
         );
     }
+}
+
+#[test]
+fn a_queue_and_archive_naming_one_file_is_refused() {
+    let r = Repo::new("config-file-is-archive");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    for bad in ["archive = \"TASKS.md\"", "archive = \"./tasks.md\""] {
+        std::fs::write(
+            r.main.join(".5w.toml"),
+            cfg.replace("archive = \"DONE.md\"", bad),
+        )
+        .unwrap();
+        for cmd in [&["ready"][..], &["add", "x"]] {
+            let err = r.refuses(&r.main, cmd);
+            assert!(
+                err.contains("file and archive must name two files"),
+                "{bad} {cmd:?}: {err}"
+            );
+        }
+    }
+
+    // Committed on the trunk, the queue named by the broken config and the
+    // archive by none that passes (so the default, the same file): a repair
+    // reads the defaults for both, and the edit lands in the queue.
+    let r = Repo::new("config-file-is-archive-committed");
+    r.ok(&r.main, &["add", "first"]);
+    let cfg = cfg
+        .replace("file = \"TASKS.md\"", "file = \"DONE.md\"")
+        .replace("archive = \"DONE.md\"", "archive = \"../DONE.md\"");
+    std::fs::write(r.main.join(".5w.toml"), cfg).unwrap();
+    r.git(
+        &r.main,
+        &["commit", "-qam", "break the config", "--no-verify"],
+    );
+    let head = r.git(&r.main, &["rev-parse", "main"]);
+    let out = r.ok(&r.main, &["add", "more"]);
+    assert!(out.contains(".5w.toml on main is broken"), "{out}");
+    assert_ne!(r.git(&r.main, &["rev-parse", "main"]), head);
+    assert!(
+        r.git(&r.main, &["show", "main:TASKS.md"]).contains("more"),
+        "{out}"
+    );
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    let ready = r.cli(&r.main, &["ready"]);
+    assert!(
+        !String::from_utf8_lossy(&ready.stderr).contains("duplicate ids"),
+        "{ready:?}"
+    );
 }
 
 #[test]

@@ -199,10 +199,19 @@ pub(crate) fn broken_names(dir: &Path, text: &str, tip: Option<&str>) -> Config 
         .unwrap_or_default();
     let said = |key: &str| said(dir, &kv, tip, key);
     let d = Config::default();
+    let (mut file, mut archive) = (
+        said("file").unwrap_or(d.file.clone()),
+        said("archive").unwrap_or(d.archive.clone()),
+    );
+    // Each from a different config, or one beside a default, the two can name
+    // one file, which no config takes: both are the defaults then.
+    if crate::config::same_file(&file, &archive) {
+        (file, archive) = (d.file.clone(), d.archive.clone());
+    }
     Config {
         trunk: said("trunk"),
-        file: said("file").unwrap_or(d.file.clone()),
-        archive: said("archive").unwrap_or(d.archive.clone()),
+        file,
+        archive,
         commit_prefix: said("commit_prefix").unwrap_or(d.commit_prefix.clone()),
         ..d
     }
@@ -717,11 +726,23 @@ struct Lock(#[allow(dead_code)] fs::File);
 
 fn lock(repo: &Repo) -> Res<Lock> {
     let path = repo.common.join("5w.lock");
+    // A symlink, FIFO or device in its place is refused before the open: a FIFO
+    // would block it. Another 5w may create the file meanwhile, so the open
+    // still creates; something swapped in between the two is the race
+    // `util::read_nofollow` names.
+    crate::util::plain_file(&path)?;
     let f = crate::util::write_options()
         .create(true)
         .truncate(false)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        bail!(
+            "{} is not a regular file — remove it (`rm {}`)",
+            path.display(),
+            path.display()
+        );
+    }
     f.lock()
         .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
     Ok(Lock(f))

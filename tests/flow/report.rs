@@ -107,3 +107,19 @@ fn reports_and_the_failure_record_never_follow_a_symlink() {
         secret
     );
 }
+
+#[test]
+fn a_fifo_for_the_failure_record_is_never_waited_on() {
+    let r = Repo::new("report-fifo");
+    let five = r.main.join(".git/5w");
+    std::fs::create_dir_all(&five).unwrap();
+    mkfifo(&five.join("last-failure.md"));
+    // A failing command records nothing, and still refuses in one line.
+    refusal(&r.cli_within(10, &r.main, &["show", "99"]), &["show", "99"]);
+    for cmd in [&["audit"][..], &["report", "x"]] {
+        let o = r.cli_within(10, &r.main, cmd);
+        assert!(o.status.success(), "{cmd:?}: {o:?}");
+    }
+    let shown = r.ok(&r.main, &["report", "show", "1"]);
+    assert!(!shown.contains("Last failure 5w recorded"), "{shown}");
+}

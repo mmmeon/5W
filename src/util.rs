@@ -226,35 +226,105 @@ pub fn write_options() -> std::fs::OpenOptions {
     o
 }
 
+/// What is at `path`, judged by `lstat` before anything opens it: true for a
+/// regular file, false for nothing. Anything else is refused in one line: a
+/// symlink would be followed, and a FIFO or device would block the open (a
+/// FIFO waits for its other end) or read as something else.
+pub fn plain_file(path: &std::path::Path) -> Res<bool> {
+    let p = path.display();
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(true),
+        Ok(m) if m.file_type().is_symlink() => {
+            bail!("{p} is a symlink; 5w does not write through one — remove it (`rm {p}`)")
+        }
+        Ok(m) if m.is_dir() => {
+            bail!("{p} is a directory, not a regular file — remove it (`rm -r {p}`)")
+        }
+        Ok(_) => bail!("{p} is not a regular file (a FIFO or device?) — remove it (`rm {p}`)"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => bail!("cannot read {p}: {e}"),
+    }
+}
+
 /// Read a file 5w keeps where its caller may write (`.git/5w`, the git dir's
-/// markers): opened with `O_NOFOLLOW`, so a symlink in its place fails rather
-/// than showing what it points at, and only a regular file is read.
+/// markers): only a regular file, judged by `plain_file` before the open, so a
+/// symlink, FIFO or device in its place is an error (its text the refusal),
+/// never followed or waited on; absent is `NotFound`. The open still carries
+/// `O_NOFOLLOW` and the handle is judged again. What remains is the moment
+/// between the `lstat` and the open: a file swapped for a FIFO just then makes
+/// the open wait for a writer (`O_NONBLOCK` would close it, but its value is
+/// one more per-architecture constant).
 pub fn read_nofollow(path: &std::path::Path) -> std::io::Result<String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
+    if !plain_file(path).map_err(std::io::Error::other)? {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW)
         .open(path)?;
     if !f.metadata()?.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
+        return Err(std::io::Error::other(format!(
+            "{} is not a regular file — remove it (`rm {}`)",
+            path.display(),
+            path.display()
+        )));
     }
     let mut s = String::new();
     f.read_to_string(&mut s)?;
     Ok(s)
 }
 
-/// `fs::write`, refusing a symlink in `path`'s place rather than writing where
-/// it points.
+/// `fs::write`, refusing anything but a regular file in `path`'s place.
 pub fn write_file(path: &std::path::Path, contents: impl AsRef<[u8]>) -> Res<()> {
+    write_file_mode(path, contents, None)
+}
+
+/// `write_file`, the file's permissions set to `mode` on the open handle (never
+/// by a path that could be swapped meanwhile). Judged by `plain_file` first: a
+/// file that is not there is created with `O_EXCL`, so nothing put in its place
+/// after the `lstat` is opened; one that is there is opened with `O_NOFOLLOW`
+/// and its handle judged again before a byte is written. The race left is the
+/// one `read_nofollow` names: a regular file swapped for a FIFO between the
+/// `lstat` and the open makes the open wait for a reader.
+pub fn write_file_mode(
+    path: &std::path::Path,
+    contents: impl AsRef<[u8]>,
+    mode: Option<u32>,
+) -> Res<()> {
     use std::io::Write;
-    refuse_link(path)?;
-    write_options()
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .and_then(|mut f| f.write_all(contents.as_ref()))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let cannot = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
+    let open = || -> Res<std::io::Result<std::fs::File>> {
+        Ok(match plain_file(path)? {
+            true => write_options().open(path),
+            false => write_options()
+                .create_new(true)
+                .mode(mode.unwrap_or(0o666))
+                .open(path),
+        })
+    };
+    // Created by someone else between the `lstat` and the open: judge it again.
+    let mut f = match open()? {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => open()?,
+        r => r,
+    }
+    .map_err(cannot)?;
+    if !f.metadata().map_err(cannot)?.is_file() {
+        bail!(
+            "{} is not a regular file — remove it (`rm {}`)",
+            path.display(),
+            path.display()
+        );
+    }
+    f.set_len(0).map_err(cannot)?;
+    f.write_all(contents.as_ref()).map_err(cannot)?;
+    if let Some(m) = mode {
+        f.set_permissions(std::fs::Permissions::from_mode(m))
+            .map_err(cannot)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
