@@ -709,7 +709,7 @@ fn worktree_blocker(repo: &Repo, dir: &Path) -> Option<String> {
     if git::dirty(dir).unwrap_or(true) {
         return Some(format!("uncommitted or untracked files in {}", tilde(dir)));
     }
-    match git::submodules(dir).and_then(|s| submodule_blocker(&s)) {
+    match git::submodules(dir).and_then(|s| submodule_blocker(&s, false)) {
         Err(e) => return Some(e),
         Ok(Some((path, why))) => return Some(format!("submodule {path} has {why}")),
         Ok(None) => {}
@@ -1078,24 +1078,64 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<Option<String>> {
     Ok(None)
 }
 
-/// The first submodule with uncommitted or untracked files or commits no remote has, with the reason.
-/// Each is read through the git directory git keeps for it under the worktree's
-/// own, never the one its `.git` names; one with its history inside the
-/// worktree is not read at all, and refused naming the fix rather than
-/// `--force`, which would delete that history.
-fn submodule_blocker(subs: &[git::Sub]) -> Res<Option<(String, &'static str)>> {
+/// Why a directory where a submodule is not checked out blocks a removal.
+pub(crate) const STRAY: &str = "files of its own in a directory git has not checked out";
+
+/// The hint to force a removal: the command when `branch` is made of characters a
+/// shell reads as one plain word (a name git takes may hold a backtick or `$(`),
+/// else in words.
+fn force_hint(branch: &str) -> String {
+    let plain = !branch.is_empty()
+        && branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._+,@=:/-".contains(c));
+    if plain {
+        format!("`5w wt rm {branch} --force`")
+    } else {
+        "5w wt rm --force on that branch".to_string()
+    }
+}
+
+/// What to do about a `submodule_blocker` reason.
+pub(crate) fn blocker_fix(why: &str) -> &'static str {
+    if why == STRAY {
+        "move or delete them"
+    } else {
+        "push or clean them"
+    }
+}
+
+/// The first submodule with uncommitted or untracked files, commits no remote
+/// has, or files of its own in a directory git has not checked out, with the
+/// reason — none of which `force` asks about. Each is read through the git
+/// directory git keeps for it under the worktree's own, never the one its `.git`
+/// names; one that cannot be read that way (its history inside the worktree, say)
+/// is refused with the fix, `force` or not: `--force` would delete a history that
+/// may exist nowhere else.
+pub(crate) fn submodule_blocker(
+    subs: &[git::Sub],
+    force: bool,
+) -> Res<Option<(String, &'static str)>> {
     for sub in subs {
+        if sub.is_stray() {
+            if !force {
+                return Ok(Some((sub.path.clone(), STRAY)));
+            }
+            continue;
+        }
         if !sub.has_git_dir() {
             return Err(git::absorb_fix(sub));
         }
-        if git::sub_dirty(sub)? {
-            return Ok(Some((sub.path.clone(), "uncommitted or untracked files")));
-        }
-        if git::sub_only_here(sub)? {
-            return Ok(Some((sub.path.clone(), "commits no remote has")));
+        if !force {
+            if git::sub_dirty(sub)? {
+                return Ok(Some((sub.path.clone(), "uncommitted or untracked files")));
+            }
+            if git::sub_only_here(sub)? {
+                return Ok(Some((sub.path.clone(), "commits no remote has")));
+            }
         }
         // Removing the worktree takes the nested submodules' git dirs with it.
-        if let Some(found) = submodule_blocker(&git::nested(sub)?)? {
+        if let Some(found) = submodule_blocker(git::nested(sub)?, force)? {
             return Ok(Some(found));
         }
     }
@@ -1106,13 +1146,17 @@ fn submodule_blocker(subs: &[git::Sub]) -> Res<Option<(String, &'static str)>> {
 /// `force`, a submodule with uncommitted or untracked files, or with commits no
 /// remote-tracking ref holds, refuses the lot. Force discards both: the
 /// submodule's working files and any such commits (they stay in the object store
-/// until git prunes them, but no ref names them).
+/// until git prunes them, but no ref names them) — never a history in a `.git`
+/// directory inside the worktree.
 fn submodules_to_drop(dir: &Path, branch: &str, force: bool) -> Res<Vec<git::Sub>> {
     let subs = git::submodules(dir)?;
-    if !force && let Some((path, why)) = submodule_blocker(&subs)? {
+    if let Some((path, why)) = submodule_blocker(&subs, force)? {
         bail!(
-            "submodule {path} in {} has {why}; push or clean them, or `5w wt rm {branch} --force` to discard them",
-            dir.display()
+            "submodule {} in {} has {why}; {}, or {} to discard them",
+            path,
+            git::esc_path(dir),
+            blocker_fix(why),
+            force_hint(branch)
         );
     }
     Ok(subs)
@@ -1124,10 +1168,12 @@ fn submodules_to_drop(dir: &Path, branch: &str, force: bool) -> Res<Vec<git::Sub
 /// Not `git submodule deinit`: it runs git inside each submodule, in whatever
 /// repository that submodule's `.git` names.
 fn drop_submodules(dir: &Path, subs: &[git::Sub]) -> Res<()> {
+    // A directory git has not checked out goes with the worktree.
+    let subs: Vec<_> = subs.iter().filter(|s| !s.is_stray()).collect();
     if subs.is_empty() {
         return Ok(());
     }
-    for sub in subs {
+    for sub in &subs {
         git::unpopulate(sub)?;
     }
     let modules = git::worktree_git_dir(dir)?.join("modules");
@@ -1135,6 +1181,19 @@ fn drop_submodules(dir: &Path, subs: &[git::Sub]) -> Res<()> {
         std::fs::remove_dir_all(&modules).map_err(|e| format!("{}: {e}", modules.display()))?;
     }
     println!("wt: dropped {} submodule(s)", subs.len());
+    Ok(())
+}
+
+/// Refuse a locked worktree: git does, but only once its submodules are gone,
+/// and after `ship` has landed.
+pub fn refuse_locked(dir: &Path) -> Res<()> {
+    if git::worktree_git_dir(dir)?.join("locked").exists() {
+        bail!(
+            "{} is locked; `git worktree unlock {}` first",
+            git::esc_path(dir),
+            git::esc_path(dir)
+        );
+    }
     Ok(())
 }
 
@@ -1160,13 +1219,7 @@ pub fn remove(repo: &Repo, branch: &str, force: bool) -> Res<()> {
     }
     // Ask before stripping links: a refused removal must leave a usable worktree.
     // Git refuses a locked one, but only once its submodules are gone.
-    if git::worktree_git_dir(&dir)?.join("locked").exists() {
-        bail!(
-            "{} is locked; `git worktree unlock {}` first",
-            dir.display(),
-            dir.display()
-        );
-    }
+    refuse_locked(&dir)?;
     if !force && git::dirty(&dir)? {
         bail!(
             "{} has uncommitted or untracked files; commit or clean them, or `5w wt rm {branch} --force` to discard them",

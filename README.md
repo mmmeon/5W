@@ -54,7 +54,7 @@ is read through the git directory git keeps for it under its worktree's (`module
 the one its `.git` names. Git itself still opens a submodule through its `.git` when a merge meets
 one, so: `merge-tree` runs without a work tree (git then uses `modules/<name>`); `ship --sync`
 refuses to rebase while a checked-out submodule's `.git` is anything but a gitfile naming that
-directory (`git submodule absorbgitdirs` makes it one); and no git call fetches missing objects on
+directory (move the submodule's directory out of the worktree whole and leave an empty one, as the refusal says: git run inside such a `.git` obeys the config in it); and no git call fetches missing objects on
 its own (`GIT_NO_LAZY_FETCH`), which is what a repository set up as a partial clone would run a
 command for. In a partial clone of your own repository, commands that need objects git has not
 fetched fail until you fetch them (`git backfill`, or `git fetch --refetch` without a filter):
@@ -1182,12 +1182,35 @@ which runs git inside each submodule wherever that `.git` points; a submodule wh
 `.git` directory inside the worktree is not read at all. Otherwise it refuses in one line naming the submodule, with the links
 still in place; `wt prune` instead lists such a worktree as kept, naming the submodule, and removes
 the rest. `--force` discards both the files and those commits (they stay in the object store
-until git prunes them, but nothing names them) — and a history kept in a `.git` directory, so that
-refusal names `git submodule absorbgitdirs` instead, which moves it where git keeps the others.
+until git prunes them, but nothing names them), but never a history kept in a `.git` directory
+inside the worktree, which may exist nowhere else: that refusal, at any depth, says what to do. It
+prints no command, because a path in a checkout is chosen by whoever wrote it and shell text built
+from one is how a message becomes an attack; the owner acts by hand, after checking with `ls -ld`
+that the submodule's directory is a real directory and not a link. For a history in a `.git`
+directory: move the whole directory out of the worktree and leave an empty one in its place, after
+which `submit`, `ship` and a plain `wt rm` all work. For a `.git` gitfile with no git directory
+kept behind it: remove the directory (this discards its working files) and leave an empty one. 5w
+runs no git inside the submodule for any of this, whose config is the checkout writer's (so not
+`git submodule absorbgitdirs` nor `submodule update`). A path that runs through a symlink is named
+and never acted through. A submodule path or name that git itself would refuse (empty, absolute, or
+with an empty, `.`, `..` or `.git` component) in the index or in a commit being rebased stops
+`submit`, `ship`, `wt rm` and `wt prune` in one line, `--force` or not: the index is corrupt or
+hostile, so the worktree directory is for the owner to remove, or, if the entry is committed, the
+branch to be fixed. The same in `.gitmodules` is skipped, as git skips it, and a `.gitmodules` that
+is not a regular file is read as absent. Paths are read
+and matched as the bytes git gives, not as UTF-8, and printed escaped: anything but letters,
+digits and `._+,@=:/-` becomes `\xNN` (control characters, shell-special characters, Unicode
+bidirectional and zero-width characters), which stays inert if pasted into a shell. A directory
+with files in it where a submodule is not checked out (git's status does not look there) refuses a
+plain `wt rm`, `wt prune` and `ship` too, since removing the worktree would delete them; `--force`
+discards them like any uncommitted file.
 Git's own status in a worktree is never asked to look inside a submodule either (it would run git wherever that `.git` points):
 `submit` and `ship` read each one as above, and refuse while one has uncommitted or untracked
-files, before anything lands. A locked worktree is refused before anything is touched
-(`git worktree unlock`). A worktree that only needs a submodule's files can
+files, before anything lands — except one the repository asks git to ignore (`submodule.<name>.ignore`
+in its config or `.gitmodules`, else `diff.ignoreSubmodules`): `all` and `dirty` skip it, `untracked`
+skips its untracked files. `ship` also asks, before it lands, what the removal at its end will:
+the same refusals as `wt rm`, whatever the ignore setting. A locked worktree is refused before anything is touched, by `wt rm` and
+by `ship` before it lands (`git worktree unlock`). A worktree that only needs a submodule's files can
 skip the checkout: have `worktrees.install` export them, e.g.
 `git --git-dir=<common>/modules/<name> archive <sha> | tar -x -C <path>`.
 

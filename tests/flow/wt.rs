@@ -886,9 +886,10 @@ fn wt_rm_refuses_a_submodule_commit_no_remote_has() {
     assert!(!wt.exists());
 }
 
-#[test]
-fn wt_rm_refuses_a_nested_submodule_commit_no_remote_has() {
-    let (r, wt, up) = worktree_with_submodule("subnested");
+/// `worktree_with_submodule`, its submodule holding a submodule `inner` of its
+/// own, checked out, with a commit in `inner` that no remote has.
+fn worktree_with_nested(name: &str) -> (Repo, std::path::PathBuf) {
+    let (r, wt, up) = worktree_with_submodule(name);
     fn with<'a>(extra: &[&'a str]) -> Vec<&'a str> {
         let mut a = vec!["-c", "protocol.file.allow=always"];
         a.extend(extra);
@@ -922,6 +923,12 @@ fn wt_rm_refuses_a_nested_submodule_commit_no_remote_has() {
     r.git(&sub, &["commit", "-qam", "bump inner"]);
     r.git(&sub, &["push", "-q", "origin", "HEAD:refs/heads/keep"]);
     r.git(&wt, &["commit", "-qam", "bump sub"]);
+    (r, wt)
+}
+
+#[test]
+fn wt_rm_refuses_a_nested_submodule_commit_no_remote_has() {
+    let (r, wt) = worktree_with_nested("subnested");
     let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
     assert!(
         err.contains("submodule sub/inner") && err.contains("commits no remote has"),
@@ -994,24 +1001,6 @@ fn submit_and_ship_refuse_uncommitted_files_inside_a_submodule_before_anything_l
 }
 
 #[test]
-fn a_submodule_with_its_history_in_the_worktree_is_refused_naming_absorbgitdirs() {
-    let (r, wt, up) = worktree_with_submodule("subgitdir");
-    // Its history in a `.git` directory of its own: --force would delete it.
-    let sub = wt.join("sub");
-    std::fs::remove_dir_all(&sub).unwrap();
-    r.git(&wt, &["clone", "-q", up.to_str().unwrap(), "sub"]);
-    assert!(sub.join(".git").is_dir());
-    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
-    assert!(
-        err.contains("submodule sub")
-            && err.contains("submodule absorbgitdirs")
-            && !err.contains("--force"),
-        "{err}"
-    );
-    assert!(sub.join(".git/HEAD").exists() && wt.join("cache/a").exists());
-}
-
-#[test]
 fn wt_rm_refuses_a_locked_worktree_before_touching_its_submodules_or_links() {
     let (r, wt, _) = worktree_with_submodule("sublocked");
     r.git(&r.main, &["worktree", "lock", wt.to_str().unwrap()]);
@@ -1025,6 +1014,761 @@ fn wt_rm_refuses_a_locked_worktree_before_touching_its_submodules_or_links() {
     r.git(&r.main, &["worktree", "unlock", wt.to_str().unwrap()]);
     r.ok(&r.main, &["wt", "rm", "core/thing"]);
     assert!(!wt.exists());
+}
+
+/// `5w submit` of a worktree with a change of its own, a submodule being
+/// whatever the caller made of it first.
+fn submit_with(name: &str, setup: &dyn Fn(&Repo, &std::path::Path)) -> Result<String, String> {
+    let (r, wt, _) = worktree_with_submodule(name);
+    r.ok(&r.main, &["add", "thing"]);
+    r.commit_in(&wt, "thing.txt", "done\n");
+    setup(&r, &wt);
+    let o = r.cli(&r.main, &["submit", "1", "core/thing"]);
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    if o.status.success() {
+        Ok(out)
+    } else {
+        Err(out)
+    }
+}
+
+#[test]
+fn submit_honours_a_submodules_ignore_setting() {
+    // (where it is set, key, value, what is done in the submodule, submits)
+    let cases: [(&str, &str, &str, &str, bool); 8] = [
+        (
+            "config",
+            "submodule.sub.ignore",
+            "untracked",
+            "untracked",
+            true,
+        ),
+        (
+            "config",
+            "submodule.sub.ignore",
+            "untracked",
+            "edited",
+            false,
+        ),
+        ("config", "submodule.sub.ignore", "dirty", "edited", true),
+        ("config", "submodule.sub.ignore", "dirty", "untracked", true),
+        ("config", "submodule.sub.ignore", "all", "edited", true),
+        (
+            "gitmodules",
+            "submodule.sub.ignore",
+            "untracked",
+            "untracked",
+            true,
+        ),
+        ("config", "diff.ignoreSubmodules", "all", "edited", true),
+        ("config", "submodule.sub.ignore", "none", "untracked", false),
+    ];
+    for (i, (place, key, value, what, submits)) in cases.into_iter().enumerate() {
+        let got = submit_with(&format!("subignore{i}"), &|r, wt| {
+            if place == "gitmodules" {
+                r.git(wt, &["config", "-f", ".gitmodules", key, value]);
+                r.git(wt, &["commit", "-qam", "ignore"]);
+            } else {
+                r.git(wt, &["config", key, value]);
+            }
+            let sub = wt.join("sub");
+            if what == "edited" {
+                std::fs::write(sub.join("f"), "2\n").unwrap();
+            } else {
+                std::fs::write(sub.join("build.o"), "x\n").unwrap();
+            }
+        });
+        match (got, submits) {
+            (Ok(_), true) => {}
+            (Err(e), false) => assert!(e.contains("has uncommitted files in"), "{i}: {e}"),
+            (Ok(o), false) => panic!("case {i} ({place} {key}={value}, {what}) submitted: {o}"),
+            (Err(e), true) => panic!("case {i} ({place} {key}={value}, {what}) refused: {e}"),
+        }
+    }
+}
+
+#[test]
+fn an_untracked_socket_in_a_submodule_blocks_nothing() {
+    let (r, wt, _) = worktree_with_submodule("subsocket");
+    // A device bind-mounted over a stub path reads the same: untracked, and
+    // never recordable.
+    let sock = wt.join("sub/s.sock");
+    let Ok(_l) = std::os::unix::net::UnixListener::bind(&sock) else {
+        eprintln!("skipped: this environment forbids creating a socket");
+        return;
+    };
+    assert!(
+        r.git(&wt.join("sub"), &["status", "--porcelain"])
+            .contains("s.sock")
+    );
+    r.ok(&r.main, &["add", "thing"]);
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&r.main, &["submit", "1", "core/thing"]);
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
+}
+
+/// What a refusal describes, done by hand as its owner would: the submodule's
+/// directory `rel` moved out of the worktree whole (or removed, for `discard`),
+/// an empty directory left in its place.
+fn act(r: &Repo, wt: &std::path::Path, rel: &str, discard: bool) {
+    let d = wt.join(rel);
+    if discard {
+        std::fs::remove_dir_all(&d).unwrap();
+    } else {
+        let aside = r.root.join("aside");
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::rename(&d, aside.join(d.file_name().unwrap())).unwrap();
+    }
+    std::fs::create_dir(&d).unwrap();
+}
+
+/// A submodule message prints no command: no backtick span, nothing to paste.
+fn no_command(err: &str) {
+    assert!(
+        !err.contains('`') && !err.contains("rm -rf") && !err.contains("mv "),
+        "a command was printed: {err}"
+    );
+}
+
+/// The submodule `sub` of `wt` with its history in a `.git` directory of its
+/// own; the git directory git kept for it is left or taken away.
+fn in_tree_history(
+    name: &str,
+    keep_modules: bool,
+) -> (Repo, std::path::PathBuf, std::path::PathBuf) {
+    let (r, wt, up) = worktree_with_submodule(name);
+    let sub = wt.join("sub");
+    std::fs::remove_dir_all(&sub).unwrap();
+    r.git(&wt, &["clone", "-q", up.to_str().unwrap(), "sub"]);
+    assert!(sub.join(".git").is_dir());
+    let gd = r.git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    let modules = std::path::PathBuf::from(gd).join("modules/sub");
+    assert!(modules.is_dir());
+    if !keep_modules {
+        std::fs::remove_dir_all(&modules).unwrap();
+    }
+    (r, wt, modules)
+}
+
+#[test]
+fn a_history_kept_inside_the_worktree_is_never_deleted_and_the_advice_saves_it() {
+    for keep_modules in [true, false] {
+        let (r, wt, _) = in_tree_history(&format!("subforce{keep_modules}"), keep_modules);
+        let sub = wt.join("sub");
+        std::fs::write(sub.join("unpushed"), "x\n").unwrap();
+        let mut err = String::new();
+        for args in [
+            &["wt", "rm", "core/thing", "--force"][..],
+            &["wt", "rm", "core/thing"],
+        ] {
+            err = r.refuses(&r.main, args);
+            assert!(
+                err.contains("submodule sub") && err.contains("a .git directory inside"),
+                "{keep_modules}: {err}"
+            );
+            assert!(
+                sub.join(".git/HEAD").exists() && wt.join("cache/a").exists(),
+                "{keep_modules}: {args:?} deleted the history or stripped links"
+            );
+        }
+        // Submit and ship refuse the same way, before anything lands.
+        r.ok(&r.main, &["add", "thing"]);
+        r.commit_in(&wt, "thing.txt", "done\n");
+        let trunk = r.git(&r.main, &["rev-parse", "main"]);
+        let ship = r.refuses(&r.main, &["ship", "--force", "core/thing"]);
+        assert!(ship.contains("a .git directory inside"), "{ship}");
+        assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+        no_command(&err);
+        // What it describes, done by hand: the whole directory goes, files and all.
+        act(&r, &wt, "sub", false);
+        let moved = r.root.join("aside/sub");
+        assert!(moved.join(".git/HEAD").exists() && moved.join("unpushed").exists());
+        r.ok(&r.main, &["submit", "1", "core/thing"]);
+        r.ok(&r.main, &["wt", "rm", "core/thing"]);
+        assert!(!wt.exists());
+    }
+}
+
+#[test]
+fn following_the_advice_never_runs_a_command_the_in_tree_repository_names() {
+    let (r, wt, _) = in_tree_history("subplanted", true);
+    let sub = wt.join("sub");
+    let marker = r.root.join("planted-ran");
+    let hook = r.root.join("planted.sh");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    r.git(&sub, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    // Git run inside it would obey that.
+    r.git(&sub, &["status", "--porcelain"]);
+    assert!(marker.exists(), "the planted hook did not run");
+    std::fs::remove_file(&marker).unwrap();
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(!marker.exists(), "5w ran it: {err}");
+    no_command(&err);
+    act(&r, &wt, "sub", false);
+    assert!(!marker.exists(), "the advice ran it: {err}");
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!marker.exists());
+}
+
+#[test]
+fn an_embedded_repository_with_no_gitmodules_entry_is_refused_and_the_advice_works() {
+    let (r, wt, _) = worktree_with_submodule("subembedded");
+    let emb = wt.join("emb");
+    std::fs::create_dir_all(&emb).unwrap();
+    r.git(&emb, &["init", "-q", "-b", "main"]);
+    r.commit_in(&emb, "e", "1\n");
+    r.git(&wt, &["add", "emb"]);
+    r.git(&wt, &["commit", "-qm", "embed"]);
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(
+        err.contains("submodule emb") && err.contains("a .git directory inside"),
+        "{err}"
+    );
+    assert!(emb.join(".git/HEAD").exists());
+    no_command(&err);
+    act(&r, &wt, "emb", false);
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
+}
+
+#[test]
+fn a_gitfile_with_no_kept_directory_is_named_and_the_advice_works() {
+    let (r, wt, _) = worktree_with_submodule("gitfilebare");
+    let gd = r.git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    std::fs::remove_dir_all(std::path::Path::new(&gd).join("modules")).unwrap();
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(
+        err.contains("submodule sub")
+            && err.contains("its .git is a gitfile")
+            && err.contains("discards its working files")
+            && !err.contains("absorbgitdirs"),
+        "{err}"
+    );
+    no_command(&err);
+    act(&r, &wt, "sub", true);
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
+}
+
+#[test]
+fn a_nested_gitfile_with_no_kept_directory_gets_advice_that_works() {
+    let (r, wt) = worktree_with_nested("gitfilenested");
+    // The commit nobody has goes with the directory the advice empties; the
+    // refusal under test is about the unreadable inner submodule.
+    let gd = r.git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    std::fs::remove_dir_all(std::path::Path::new(&gd).join("modules/sub/modules")).unwrap();
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(
+        err.contains("submodule sub/inner") && err.contains("its .git is a gitfile"),
+        "{err}"
+    );
+    no_command(&err);
+    act(&r, &wt, "sub/inner", true);
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
+}
+
+#[test]
+fn a_non_empty_directory_where_a_submodule_is_not_checked_out_is_not_deleted_by_wt_rm() {
+    // (what sits at sub/) a bare repository; a clone whose `.git` was moved away.
+    for how in ["bare", "moved"] {
+        let (r, wt, up) = worktree_with_submodule(&format!("substray{how}"));
+        let sub = wt.join("sub");
+        std::fs::remove_dir_all(&sub).unwrap();
+        if how == "bare" {
+            r.git(&wt, &["clone", "-q", "--bare", up.to_str().unwrap(), "sub"]);
+        } else {
+            r.git(&wt, &["clone", "-q", up.to_str().unwrap(), "sub"]);
+            std::fs::write(sub.join("mine"), "x\n").unwrap();
+            std::fs::rename(sub.join(".git"), r.root.join("aside-git")).unwrap();
+        }
+        r.ok(&r.main, &["add", "thing"]);
+        r.commit_in(&wt, "thing.txt", "done\n");
+        let trunk = r.git(&r.main, &["rev-parse", "main"]);
+        let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+        assert!(
+            err.contains("submodule sub") && err.contains("--force"),
+            "{how}: {err}"
+        );
+        assert!(sub.read_dir().unwrap().next().is_some(), "{how}: deleted");
+        let ship = r.refuses(&r.main, &["ship", "--force", "core/thing"]);
+        assert!(
+            ship.contains("submodule sub") && ship.contains("move or delete them"),
+            "{how}: {ship}"
+        );
+        assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk, "{how}");
+        // The user's explicit discard.
+        r.ok(&r.main, &["wt", "rm", "core/thing", "--force"]);
+        assert!(!wt.exists());
+    }
+}
+
+/// A worktree `core/thing` of a fresh repository, a gitlink recorded at `path`
+/// (a commit that never needs its object), the directory for it made by `make`.
+fn planted(name: &str, path: &str) -> (Repo, std::path::PathBuf) {
+    let r = Repo::new(name);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    let sha = "1".repeat(40);
+    r.git(
+        &wt,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sha},{path}"),
+        ],
+    );
+    r.git(&wt, &["commit", "-qm", "plant"]);
+    (r, wt)
+}
+
+#[test]
+fn a_submodule_path_someone_chose_never_makes_the_advice_a_command_of_theirs() {
+    for (i, state) in ["dir", "gitfile"].into_iter().enumerate() {
+        // Each path, and what it would do if pasted into a shell.
+        let victim_name = |r: &Repo| r.root.join("victim");
+        let path_of = |j: usize, r: &Repo| match j {
+            0 => "x';touch PWNED;'".to_string(),
+            1 => format!("y' '{}", victim_name(r).display()),
+            2 => "z`touch PWNED`z".into(),
+            3 => "n\ntouch PWNED\nn".into(),
+            4 => "r\u{202e}txt".into(),
+            _ => "e\x1b[2K\x1b[1Ae".into(),
+        };
+        for j in 0..6 {
+            let r0 = Repo::new(&format!("hostile{i}{j}"));
+            let path = path_of(j, &r0);
+            drop(r0);
+            let (r, wt) = planted(&format!("hostile{i}{j}"), &path);
+            let victim = victim_name(&r);
+            std::fs::create_dir_all(&victim).unwrap();
+            std::fs::write(victim.join("precious"), "x\n").unwrap();
+            let dir = wt.join(&path);
+            std::fs::create_dir_all(&dir).unwrap();
+            if state == "dir" {
+                r.git(&dir, &["init", "-q", "-b", "main"]);
+            } else {
+                std::fs::write(dir.join(".git"), "gitdir: /nonexistent\n").unwrap();
+            }
+            let err = r.refuses(&r.main, &["wt", "rm", "core/thing", "--force"]);
+            let what = format!("{state} {path:?}: {err}");
+            assert!(
+                err.chars().all(|c| !c.is_control() || c == '\n'),
+                "raw control character: {what}"
+            );
+            no_command(&err);
+            assert!(err.contains("by hand"), "{what}");
+            // Inert if pasted: nothing a shell reads as a word break or a
+            // command, no bidirectional control.
+            assert!(
+                !err.contains("touch PWNED") && !err.contains('\u{202e}') && !err.contains("';"),
+                "{what}"
+            );
+            assert!(victim.join("precious").exists(), "{what}");
+            for stray in [
+                wt.join("PWNED"),
+                r.root.join("scratch/PWNED"),
+                r.root.join("PWNED"),
+            ] {
+                assert!(!stray.exists(), "{what}");
+            }
+            assert!(dir.exists(), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_submodule_path_through_a_symlink_gets_no_command_and_nothing_is_touched() {
+    // `rm`: the gitlink a/x, a a link to a directory of the owner's, x there
+    // another repository's checkout with a gitfile naming nothing kept.
+    let (r, wt) = planted("linkrm", "a/x");
+    let other = r.root.join("other");
+    std::fs::create_dir_all(other.join("x")).unwrap();
+    std::fs::write(other.join("x/.git"), "gitdir: /nonexistent\n").unwrap();
+    std::fs::write(other.join("x/precious"), "x\n").unwrap();
+    std::os::unix::fs::symlink(&other, wt.join("a")).unwrap();
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(
+        !err.contains('`') && !err.contains("rm -rf") && err.contains("is a symlink"),
+        "{err}"
+    );
+    assert!(other.join("x/precious").exists() && other.join("x/.git").exists());
+    // `mv`: the gitlink a/proj, a a link to the directory holding a real clone.
+    let (r, wt) = planted("linkmv", "a/proj");
+    let parent = r.root.join("parent");
+    std::fs::create_dir_all(parent.join("proj")).unwrap();
+    r.git(&parent.join("proj"), &["init", "-q", "-b", "main"]);
+    std::os::unix::fs::symlink(&parent, wt.join("a")).unwrap();
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(
+        !err.contains('`')
+            && !err.contains("a .git directory inside")
+            && err.contains("is a symlink"),
+        "{err}"
+    );
+    assert!(parent.join("proj/.git/HEAD").exists());
+}
+
+/// A path of bytes that are not UTF-8.
+fn raw_path(b: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b))
+}
+
+#[test]
+fn a_submodule_whose_path_is_not_utf8_is_still_found_and_its_history_kept() {
+    let r = Repo::new("rawpath");
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    let name = raw_path(b"bad\xff");
+    let dir = wt.join(&name);
+    std::fs::create_dir_all(&dir).unwrap();
+    r.git(&dir, &["init", "-q", "-b", "main"]);
+    // A commit no remote has, in a history that sits in the directory.
+    r.commit_in(&dir, "f", "1\n");
+    let sha = r.git(&dir, &["rev-parse", "HEAD"]);
+    let mut spec = std::ffi::OsString::from(format!("160000,{sha},"));
+    spec.push(name.as_os_str());
+    let mut c = std::process::Command::new("git");
+    c.arg("update-index")
+        .arg("--add")
+        .arg("--cacheinfo")
+        .arg(&spec)
+        .current_dir(&wt);
+    env(&mut c, &r.root);
+    assert!(c.output().unwrap().status.success());
+    r.git(&wt, &["commit", "-qm", "plant"]);
+    let kept = |why: &str| {
+        assert!(dir.join(".git/HEAD").exists(), "{why}: history deleted");
+        assert!(wt.exists(), "{why}: worktree removed");
+    };
+    for args in [
+        &["wt", "rm", "core/thing"][..],
+        &["wt", "rm", "core/thing", "--force"],
+        &["ship", "--force", "core/thing"],
+    ] {
+        let err = r.refuses(&r.main, args);
+        assert!(err.contains("a .git directory inside"), "{args:?}: {err}");
+        assert!(err.chars().all(|c| !c.is_control() || c == '\n'), "{err}");
+        kept(&format!("{args:?}"));
+    }
+    r.git(&r.main, &["merge", "-q", "--ff-only", "core/thing"]);
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(out.contains("kept"), "{out}");
+    kept("prune");
+}
+
+/// Rewrite the worktree's index so its entry `from` reads `to`, the same length,
+/// and fix the checksum git ends it with: an index git reads without complaint.
+fn forge_index(r: &Repo, wt: &std::path::Path, from: &[u8], to: &[u8]) {
+    assert_eq!(from.len(), to.len());
+    let gd = r.git(wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    let file = std::path::Path::new(&gd).join("index");
+    let mut b = std::fs::read(&file).unwrap();
+    let at = b
+        .windows(from.len())
+        .position(|w| w == from)
+        .expect("entry");
+    b[at..at + from.len()].copy_from_slice(to);
+    let n = b.len() - 20;
+    let sum = sha1(&b[..n]);
+    b[n..].copy_from_slice(&sum);
+    std::fs::write(&file, b).unwrap();
+}
+
+#[test]
+fn an_index_entry_leading_out_of_the_worktree_stops_every_command_and_touches_nothing() {
+    // (entry as written, as forged, the neighbour it would reach)
+    for (i, (from, to, victim)) in [
+        ("--/core-other", "../core-other", "wt/core-other"),
+        ("--/--/r", "../../r", "r"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Repo::new(&format!("forged{i}"));
+        r.ok(&r.main, &["add", "thing"]);
+        r.ok(&r.main, &["wt", "new", "core/thing"]);
+        let wt = r.wt("core/thing");
+        let sha = "1".repeat(40);
+        r.git(
+            &wt,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sha},{from}"),
+            ],
+        );
+        forge_index(&r, &wt, from.as_bytes(), to.as_bytes());
+        r.git(&wt, &["commit", "-qm", "forged"]);
+        let victim = r.root.join(victim);
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join(".git"), "gitdir: /nonexistent\n").unwrap();
+        std::fs::write(victim.join("precious"), "x\n").unwrap();
+        for args in [
+            &["wt", "rm", "core/thing", "--force"][..],
+            &["submit", "1", "core/thing"],
+            &["ship", "--force", "core/thing"],
+        ] {
+            let err = r.refuses(&r.main, args);
+            assert!(
+                err.contains("is not a plain relative path"),
+                "{args:?}: {err}"
+            );
+            no_command(&err);
+        }
+        // Landed on the trunk by plumbing, as git takes the entry, so that the
+        // branch is prunable and prune reaches the submodule check.
+        let tip = r.git(&wt, &["rev-parse", "HEAD"]);
+        r.git(&r.main, &["update-ref", "refs/heads/main", &tip]);
+        let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+        assert!(out.contains("not a plain relative path"), "{out}");
+        assert!(victim.join("precious").exists() && victim.join(".git").exists());
+        assert!(wt.exists());
+    }
+}
+
+#[test]
+fn a_gitmodules_entry_git_would_ignore_is_skipped_and_harmless() {
+    // `../../../x` from `<gitdir>/modules` is `<common>/x`: a name used as a
+    // directory would reach there.
+    for (i, (name, path)) in [("../../../x", "sub"), ("sub", "./sub")]
+        .into_iter()
+        .enumerate()
+    {
+        let (r, wt, _) = worktree_with_submodule(&format!("badmodules{i}"));
+        let common = r.git(
+            &wt,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        );
+        let victim = std::path::Path::new(&common).join("x");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("precious"), "x\n").unwrap();
+        std::fs::write(
+            wt.join(".gitmodules"),
+            format!("[submodule \"{name}\"]\n\tpath = {path}\n\turl = ./nowhere\n"),
+        )
+        .unwrap();
+        r.git(&wt, &["commit", "-qam", "modules"]);
+        r.ok(&r.main, &["add", "thing"]);
+        r.commit_in(&wt, "thing.txt", "done\n");
+        r.ok(&r.main, &["submit", "1", "core/thing"]);
+        r.ok(&r.main, &["ship", "--ff", "core/thing"]);
+        assert!(!wt.exists(), "{name} {path}: the worktree stayed");
+        assert!(victim.join("precious").exists(), "{name} {path}");
+    }
+}
+
+#[test]
+fn a_gitmodules_that_is_not_a_regular_file_is_read_as_absent_and_hangs_nothing() {
+    let (r, wt, _) = worktree_with_submodule("fifomodules");
+    std::fs::remove_file(wt.join(".gitmodules")).unwrap();
+    let st = std::process::Command::new("mkfifo")
+        .arg(wt.join(".gitmodules"))
+        .status();
+    if !st.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no mkfifo");
+        return;
+    }
+    for args in [
+        &["submit", "1", "core/thing"][..],
+        &["wt", "rm", "core/thing", "--force"],
+    ] {
+        r.ok(&r.main, &["add", "thing"]);
+        let mut c = std::process::Command::new(bin5w());
+        c.args(args)
+            .current_dir(&r.main)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        env(&mut c, &r.root);
+        let mut child = c.spawn().unwrap();
+        let start = std::time::Instant::now();
+        let done = loop {
+            if child.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Let whatever blocks on the pipe go.
+                use std::os::unix::fs::OpenOptionsExt;
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(0o4000) // O_NONBLOCK: never wait for a reader
+                    .open(wt.join(".gitmodules"));
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(done, "5w {args:?} hung on a FIFO at .gitmodules");
+    }
+}
+
+#[test]
+fn a_conflicted_submodule_is_one_submodule_and_wt_rm_force_removes_it_first_time() {
+    let (r, wt, _) = worktree_with_submodule("conflictsub");
+    let gitlink = |dir: &std::path::Path, sha: &str| {
+        r.git(
+            dir,
+            &["update-index", "--cacheinfo", &format!("160000,{sha},sub")],
+        );
+        r.git(dir, &["commit", "-qm", "sub moves"]);
+    };
+    // The trunk and the branch move the submodule to different commits.
+    gitlink(&r.main, &"2".repeat(40));
+    gitlink(&wt, &"3".repeat(40));
+    let mut c = std::process::Command::new("git");
+    c.args(["merge", "main"]).current_dir(&wt);
+    env(&mut c, &r.root);
+    assert!(!c.output().unwrap().status.success(), "no conflict");
+    let stages = r.git(&wt, &["ls-files", "--stage", "sub"]);
+    assert!(stages.lines().count() >= 2, "{stages}");
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(err.contains("uncommitted"), "{err}");
+    let out = r.ok(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(out.contains("dropped 1 submodule"), "{out}");
+    assert!(!wt.exists());
+}
+
+#[test]
+fn the_force_hint_never_builds_a_command_from_a_branch_name_a_shell_would_read() {
+    let (r, wt, _) = worktree_with_submodule("hintbranch");
+    let odd = "core/t$(touch)`id`";
+    r.git(&wt, &["branch", "-m", "core/thing", odd]);
+    std::fs::write(wt.join("sub/u"), "x\n").unwrap();
+    let err = r.refuses(&r.main, &["wt", "rm", odd]);
+    assert!(
+        err.contains("submodule sub") && !err.contains('`') && err.contains("--force"),
+        "{err}"
+    );
+    // A plain name still gets the command.
+    r.git(&wt, &["branch", "-m", odd, "core/plain"]);
+    let err = r.refuses(&r.main, &["wt", "rm", "core/plain"]);
+    assert!(err.contains("`5w wt rm core/plain --force`"), "{err}");
+}
+
+#[test]
+fn ship_sync_takes_an_honest_submodule_at_a_path_that_is_not_utf8() {
+    use std::ffi::OsString;
+    let r = Repo::new("rawsync");
+    let up = r.root.join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    r.git(&up, &["init", "-q", "-b", "main"]);
+    r.commit_in(&up, "f", "1\n");
+    let name = raw_path(b"bad\xff");
+    let gitos = |dir: &std::path::Path, args: &[OsString]| {
+        let mut c = std::process::Command::new("git");
+        c.args(["-c", "protocol.file.allow=always"])
+            .args(args)
+            .current_dir(dir);
+        env(&mut c, &r.root);
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    let os = |v: &[&std::ffi::OsStr]| v.iter().map(|s| s.to_os_string()).collect::<Vec<_>>();
+    gitos(
+        &r.main,
+        &os(&[
+            "submodule".as_ref(),
+            "add".as_ref(),
+            "-q".as_ref(),
+            up.as_os_str(),
+            name.as_os_str(),
+        ]),
+    );
+    r.git(&r.main, &["commit", "-qm", "add sub"]);
+    r.ok(&r.main, &["add", "feature"]);
+    r.ok(&r.main, &["wt", "new", "f/a"]);
+    let wt = r.wt("f/a");
+    gitos(
+        &wt,
+        &os(&[
+            "submodule".as_ref(),
+            "update".as_ref(),
+            "-q".as_ref(),
+            "--init".as_ref(),
+            name.as_os_str(),
+        ]),
+    );
+    r.commit_in(&wt, "h", "branch\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["accept", "1"]);
+    // The trunk moves, so ship rebases: git looks inside the submodule for it.
+    r.commit_in(&r.main, "k", "trunk\n");
+    r.ok(&r.main, &["ship", "f/a", "--sync"]);
+    assert!(r.main.join("h").exists());
+}
+
+#[test]
+fn a_message_naming_a_path_in_a_directory_git_cannot_open_prints_no_raw_escape() {
+    let (r, wt) = planted("rawesc", "e\x1b[31mRED");
+    let dir = wt.join("e\x1b[31mRED");
+    std::fs::create_dir_all(&dir).unwrap();
+    r.git(&dir, &["init", "-q", "-b", "main"]);
+    // Its git directory kept where git keeps it, a gitfile in its place.
+    let gd = r.git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    let kept = std::path::Path::new(&gd)
+        .join("modules")
+        .join("e\x1b[31mRED");
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::rename(dir.join(".git"), &kept).unwrap();
+    std::fs::write(dir.join(".git"), format!("gitdir: {}\n", kept.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let o = r.cli(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{err}");
+    assert!(
+        err.chars().all(|c| !c.is_control() || c == '\n'),
+        "a raw control character: {err:?}"
+    );
+}
+
+#[test]
+fn ship_refuses_what_its_removal_would_before_the_trunk_moves() {
+    // An ignored submodule's files, and commits no remote has, are not what
+    // submit reads — but the removal at the end of ship refuses both.
+    for (what, ignore) in [
+        ("uncommitted or untracked files", "all"),
+        ("uncommitted or untracked files", "dirty"),
+        ("uncommitted or untracked files", "untracked"),
+        ("commits no remote has", "none"),
+    ] {
+        let (r, wt, _) = worktree_with_submodule(&format!("shipblock{ignore}"));
+        r.ok(&r.main, &["add", "thing"]);
+        r.commit_in(&wt, "thing.txt", "done\n");
+        let sub = wt.join("sub");
+        r.git(&wt, &["config", "submodule.sub.ignore", ignore]);
+        if what.starts_with("commits") {
+            r.commit_in(&sub, "f", "2\n");
+            r.git(&wt, &["commit", "-qam", "bump sub"]);
+        } else {
+            std::fs::write(sub.join("build.o"), "x\n").unwrap();
+        }
+        let trunk = r.git(&r.main, &["rev-parse", "main"]);
+        let err = r.refuses(&r.main, &["ship", "--force", "core/thing"]);
+        assert!(
+            err.contains("submodule sub") && err.contains(what),
+            "{ignore}: {err}"
+        );
+        assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk, "{ignore}");
+        assert!(wt.exists());
+    }
 }
 
 /// Point the `.git` gitfile at `dir` at another repository, as anyone who can

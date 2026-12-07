@@ -855,6 +855,109 @@ fn refused_sync_without_recursing(name: &str, inherited: bool) {
     assert_eq!(r.git(&r.main, &["rev-parse", "f/a"]), before);
 }
 
+/// The `-c submodule.recurse=false` on 5w's own git calls, alone: git hands it
+/// to what it runs, hooks included. A `post-merge` hook of the trunk checkout
+/// runs a plain `git reset --hard`, which recurses into a submodule — in the
+/// repository its `.git` names — unless the setting came down to it.
+#[test]
+fn the_no_recurse_setting_reaches_the_hooks_git_runs_for_a_fast_forward() {
+    let r = Repo::new("ffrecurse");
+    let up = r.root.join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    r.git(&up, &["init", "-q", "-b", "main"]);
+    r.commit_in(&up, "f", "1\n");
+    let first = r.git(&up, &["rev-parse", "HEAD"]);
+    r.commit_in(&up, "f", "2\n");
+    let second = r.git(&up, &["rev-parse", "HEAD"]);
+    r.git(
+        &r.main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            up.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    r.git(&r.main, &["commit", "-qm", "add sub"]);
+    r.ok(&r.main, &["add", "feature"]);
+    r.ok(&r.main, &["wt", "new", "f/a"]);
+    let wt = r.wt("f/a");
+    // The branch moves the submodule back, so the checkout would follow it.
+    r.git(
+        &wt,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{first},sub"),
+        ],
+    );
+    r.git(&wt, &["commit", "-qm", "sub back"]);
+    r.ok(&wt, &["submit", "1"]);
+    // The trunk checkout's submodule names a repository of the caller's, at
+    // the commit the trunk records so it reads clean.
+    let evil = r.root.join("evil");
+    r.git(
+        &r.root,
+        &["clone", "-q", up.to_str().unwrap(), evil.to_str().unwrap()],
+    );
+    r.git(&evil, &["checkout", "-q", &second]);
+    let marker = r.root.join("fsmonitor-ran");
+    let hook = r.root.join("fsmonitor.sh");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    r.git(&evil, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    r.git(&evil, &["status", "--porcelain"]);
+    assert!(marker.exists(), "the fsmonitor hook did not run");
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::write(
+        r.main.join("sub/.git"),
+        format!("gitdir: {}\n", evil.join(".git").display()),
+    )
+    .unwrap();
+    // The owner's config recurses into submodules.
+    r.git(&r.main, &["config", "submodule.recurse", "true"]);
+    let hook = r.main.join(".git/hooks/post-merge");
+    std::fs::write(&hook, "#!/bin/sh\ngit reset -q --hard HEAD\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = r.cli(&r.main, &["ship", "--ff", "f/a"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        o.status.success(),
+        "ship failed with the hook in place: {err}"
+    );
+    assert!(
+        !marker.exists(),
+        "git ran inside the repository the submodule's gitfile names: {err}"
+    );
+}
+
+#[test]
+fn ship_refuses_a_locked_worktree_before_the_trunk_moves() {
+    let r = Repo::new("shiplocked");
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.git(&r.main, &["worktree", "lock", wt.to_str().unwrap()]);
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let err = r.refuses(&r.main, &["ship", "core/thing"]);
+    assert!(
+        err.contains("is locked") && err.contains("git worktree unlock"),
+        "{err}"
+    );
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    assert!(!r.main.join("thing.txt").exists());
+}
+
 #[test]
 fn a_stacked_branch_changed_after_review_is_refused_once_its_parent_landed() {
     let r = Repo::new("stackdrift");

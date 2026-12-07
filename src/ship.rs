@@ -390,10 +390,21 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // --- preflight ------------------------------------------------------------------
     let branch_wt = git::worktree_of(p, &branch)?;
     if let Some(w) = &branch_wt {
-        if git::dirty_deep(w)? {
+        wt::refuse_locked(w)?;
+        let subs = git::submodules(w)?;
+        if git::dirty_deep(w, &subs)? {
             bail!(
                 "{branch} has uncommitted files in {}; commit or clean them",
                 w.display()
+            );
+        }
+        // What the removal at the end checks, asked while refusing is still free.
+        if let Some((path, why)) = wt::submodule_blocker(&subs, false)? {
+            bail!(
+                "submodule {} in {} has {why}; {} before shipping",
+                path,
+                git::esc_path(w),
+                wt::blocker_fix(why)
             );
         }
         // Removing the worktree deletes its gitignored files too: an extraction's
