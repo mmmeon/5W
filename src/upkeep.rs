@@ -125,12 +125,15 @@ pub fn hook_script(repo: &Repo, kind: &str) -> String {
 
 /// Where a hook of `kind` goes, and whose directory that is.
 pub struct HookAt {
+    /// The hook as `core.hooksPath` (or git's own hooks directory) spells it,
+    /// for messages.
     pub path: PathBuf,
-    /// The checkout or worktree it lies in, outside the git common dir:
-    /// `core.hooksPath` pointing into the tree (`.githooks`, `.husky`), which
-    /// whoever runs 5w may write. None: the owner's (`.git/hooks`, or a path
-    /// outside every checkout), where a hook may be a link on purpose.
-    root: Option<PathBuf>,
+    /// The checkout, worktree or git directory it lies in, resolved, and the
+    /// hook's place below it: `core.hooksPath` pointing into the tree
+    /// (`.githooks`, `.husky`) or into `.git` outside `<common>/hooks`, which
+    /// whoever runs 5w may write. None: the owner's (`<common>/hooks`, or a
+    /// path outside every checkout), where a hook may be a link on purpose.
+    root: Option<(PathBuf, PathBuf)>,
 }
 
 impl HookAt {
@@ -158,45 +161,66 @@ impl HookAt {
             ),
         };
         let path = dir.join(kind);
-        let root = if path.starts_with(&repo.common)
-            || repo
-                .common
-                .canonicalize()
-                .is_ok_and(|c| path.starts_with(c))
-        {
-            None
-        } else {
-            let mut roots = vec![repo.primary.clone()];
-            roots.extend(
-                git::worktrees(&repo.primary)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|w| w.path),
-            );
-            roots
+        // Which tree the path lies in is decided from the top down: each prefix
+        // is resolved, and the first that is a checkout, a worktree or the git
+        // directory is the root, the rest being what a caller may have planted
+        // links in. A path that reaches a checkout through a link above it
+        // (a linked home, `/tmp` on macOS) lands in that checkout all the same.
+        let mut roots = vec![repo.primary.clone(), repo.common.clone()];
+        roots.extend(
+            git::worktrees(&repo.primary)
+                .unwrap_or_default()
                 .into_iter()
-                .flat_map(|r| [r.canonicalize().ok(), Some(r)])
-                .flatten()
-                .find(|r| path.starts_with(r))
-        };
+                .map(|w| w.path),
+        );
+        let roots: Vec<PathBuf> = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
+        let mut prefix = PathBuf::new();
+        let mut found = None;
+        for c in path.components() {
+            prefix.push(c);
+            if let Ok(real) = prefix.canonicalize()
+                && roots.contains(&real)
+            {
+                let rel = path.strip_prefix(&prefix).unwrap_or(&path).to_path_buf();
+                found = Some((real, rel));
+                break;
+            }
+        }
+        // Only `<common>/hooks` is the owner's: the rest of `.git` (`.git/5w`
+        // among it) is written by the caller.
+        let owner = repo
+            .common
+            .canonicalize()
+            .unwrap_or_else(|_| repo.common.clone())
+            .join("hooks");
+        let root = found.filter(|(r, rel)| !r.join(rel).starts_with(&owner));
         Ok(HookAt { path, root })
+    }
+
+    /// The hook's place for reading and writing: below the resolved root, so
+    /// no link above it is followed a second time.
+    pub fn real(&self) -> PathBuf {
+        match &self.root {
+            Some((r, rel)) => r.join(rel),
+            None => self.path.clone(),
+        }
     }
 
     /// In a checkout, refuse a symlink at the hook's path or on the way to it
     /// below the checkout's root, and anything there but a regular file.
     pub fn judge(&self) -> Res<()> {
-        let Some(root) = &self.root else {
+        let Some((root, rel)) = &self.root else {
             return Ok(());
         };
-        let rel = self.path.strip_prefix(root).unwrap_or(&self.path);
         crate::util::refuse_linked_dirs(root, &rel.to_string_lossy())?;
-        if fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let real = self.real();
+        if fs::symlink_metadata(&real).is_ok_and(|m| m.file_type().is_symlink()) {
             let p = self.path.display();
             bail!(
                 "{p} is a symlink in a checkout, which 5w neither reads nor writes through — call 5w from the script it points at, or remove it (`rm {p}`)"
             );
         }
-        crate::util::plain_file(&self.path).map(|_| ())
+        crate::util::plain_file(&real).map(|_| ())
     }
 
     /// The hook's text, None when there is none or it cannot be judged safely.
@@ -205,7 +229,7 @@ impl HookAt {
             Some(_) => self
                 .judge()
                 .ok()
-                .and_then(|()| crate::util::read_nofollow(&self.path).ok()),
+                .and_then(|()| crate::util::read_nofollow(&self.real()).ok()),
             None => fs::read_to_string(&self.path).ok(),
         }
     }
@@ -216,11 +240,12 @@ impl HookAt {
     pub fn write(&self, script: &str) -> Res<()> {
         use std::os::unix::fs::PermissionsExt;
         self.judge()?;
-        if let Some(d) = self.path.parent() {
+        let real = self.real();
+        if let Some(d) = real.parent() {
             fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
         if self.root.is_some() {
-            return crate::util::write_file_mode(&self.path, script, Some(0o755));
+            return crate::util::write_file_mode(&real, script, Some(0o755));
         }
         fs::write(&self.path, script).map_err(|e| e.to_string())?;
         fs::set_permissions(&self.path, fs::Permissions::from_mode(0o755))
@@ -262,6 +287,13 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
         out.push(format!(
             "the {kind} hook is from an older 5w — `5w update-files` refreshes it"
         ));
+    }
+    // One 5w will not read or write through is left as it is, so it is not
+    // known as ours and never shows as stale: say so.
+    for kind in ["pre-commit", "pre-receive"] {
+        if let Err(e) = HookAt::new(repo, kind)?.judge() {
+            out.push(format!("the {kind} hook is skipped: {e}"));
+        }
     }
     Ok(out)
 }

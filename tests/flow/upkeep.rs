@@ -304,6 +304,121 @@ fn a_hook_in_the_checkout_is_never_written_through_a_symlink() {
     );
 }
 
+/// `5w <args>` in `cwd` with HOME made to be `home`.
+fn cli_home(r: &Repo, home: &Path, args: &[&str]) -> Output {
+    let mut c = Command::new(bin5w());
+    c.args(args).current_dir(&r.main);
+    env(&mut c, &r.root);
+    c.env("HOME", home);
+    c.output().unwrap()
+}
+
+#[test]
+fn a_hooks_path_reaching_the_checkout_through_a_link_is_judged_as_the_checkout() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("hook-linked-parent");
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(r.main.join(".githooks")).unwrap();
+    symlink(outside.join("planted"), r.main.join(".githooks/pre-commit")).unwrap();
+
+    // An absolute core.hooksPath through a linked parent folder.
+    let link = r.root.join("link");
+    symlink(&r.main, &link).unwrap();
+    r.git(
+        &r.main,
+        &[
+            "config",
+            "core.hooksPath",
+            &format!("{}/.githooks", link.display()),
+        ],
+    );
+    let err = r.refuses(&r.main, &["hook", "install"]);
+    assert!(err.contains("is a symlink in a checkout"), "{err}");
+    r.ok(&r.main, &["update-files"]);
+    assert!(!outside.join("planted").exists());
+    assert!(r.ok(&r.main, &["doctor"]).contains("hook is skipped"));
+
+    // The owner's directory reached the same way: a link there is followed.
+    r.git(&r.main, &["config", "--unset", "core.hooksPath"]);
+    r.ok(&r.main, &["hook", "install"]);
+    let own = r.root.join("own-hook");
+    let old = std::fs::read_to_string(r.main.join(".git/hooks/pre-commit"))
+        .unwrap()
+        .replace(env!("CARGO_PKG_VERSION"), "0.0.9");
+    std::fs::write(&own, old).unwrap();
+    std::fs::remove_file(r.main.join(".git/hooks/pre-commit")).unwrap();
+    r.git(
+        &r.main,
+        &[
+            "config",
+            "core.hooksPath",
+            &format!("{}/.git/hooks", link.display()),
+        ],
+    );
+    symlink(&own, r.main.join(".git/hooks/pre-commit")).unwrap();
+    assert!(
+        r.ok(&r.main, &["update-files"])
+            .contains("updated pre-commit hook")
+    );
+    assert!(
+        std::fs::read_to_string(&own)
+            .unwrap()
+            .contains(env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn a_linked_home_does_not_hide_the_checkout_from_a_tilde_hooks_path() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("hook-linked-home");
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(r.main.join(".githooks")).unwrap();
+    symlink(outside.join("planted"), r.main.join(".githooks/pre-commit")).unwrap();
+    let home = r.root.join("homelink");
+    symlink(&r.root, &home).unwrap();
+    r.git(&r.main, &["config", "core.hooksPath", "~/repo/.githooks"]);
+    for cmd in [
+        &["hook", "install"][..],
+        &["update-files"],
+        &["wt", "setup"],
+    ] {
+        let o = cli_home(&r, &home, cmd);
+        assert!(!outside.join("planted").exists(), "{cmd:?}");
+        if cmd[0] == "hook" {
+            assert!(!o.status.success(), "{cmd:?}");
+        }
+    }
+    assert!(!outside.join("planted").exists());
+}
+
+#[test]
+fn a_hooks_path_inside_the_git_dir_but_outside_its_hooks_is_judged_as_the_checkout() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("hook-in-git-dir");
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(r.main.join(".git/5w/hooks")).unwrap();
+    symlink(
+        outside.join("planted"),
+        r.main.join(".git/5w/hooks/pre-commit"),
+    )
+    .unwrap();
+    r.git(&r.main, &["config", "core.hooksPath", ".git/5w/hooks"]);
+    let err = r.refuses(&r.main, &["hook", "install"]);
+    assert!(err.contains("is a symlink in a checkout"), "{err}");
+    r.ok(&r.main, &["update-files"]);
+    assert!(!outside.join("planted").exists());
+
+    // .git itself.
+    r.git(&r.main, &["config", "core.hooksPath", ".git"]);
+    symlink(outside.join("planted"), r.main.join(".git/pre-commit")).unwrap();
+    let err = r.refuses(&r.main, &["hook", "install"]);
+    assert!(err.contains("is a symlink in a checkout"), "{err}");
+    assert!(!outside.join("planted").exists());
+}
+
 #[test]
 fn a_quote_in_the_queue_name_stays_inside_the_hooks_shell_word() {
     let r = Repo::new("hook-quote");

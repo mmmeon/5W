@@ -486,6 +486,23 @@ fn a_file_archive_trunk_or_doc_outside_the_checkout_or_read_as_an_option_is_refu
 }
 
 #[test]
+fn a_queue_and_archive_differing_only_in_unicode_case_are_refused() {
+    let r = Repo::new("config-file-is-archive-unicode");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace("file = \"TASKS.md\"", "file = \"Ärger.md\"")
+            .replace("archive = \"DONE.md\"", "archive = \"ärger.md\""),
+    )
+    .unwrap();
+    let err = r.refuses(&r.main, &["ready"]);
+    assert!(
+        err.contains("file and archive must name two files"),
+        "{err}"
+    );
+}
+
+#[test]
 fn a_queue_and_archive_naming_one_file_is_refused() {
     let r = Repo::new("config-file-is-archive");
     let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
