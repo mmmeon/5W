@@ -125,12 +125,15 @@ pub fn hook_script(repo: &Repo, kind: &str) -> String {
 
 /// Where a hook of `kind` goes, and whose directory that is.
 pub struct HookAt {
+    /// The hook as `core.hooksPath` (or git's own hooks directory) spells it,
+    /// for messages.
     pub path: PathBuf,
-    /// The checkout or worktree it lies in, outside the git common dir:
-    /// `core.hooksPath` pointing into the tree (`.githooks`, `.husky`), which
-    /// whoever runs 5w may write. None: the owner's (`.git/hooks`, or a path
-    /// outside every checkout), where a hook may be a link on purpose.
-    root: Option<PathBuf>,
+    /// The checkout, worktree or git directory it lies in, resolved, and the
+    /// hook's place below it: `core.hooksPath` pointing into the tree
+    /// (`.githooks`, `.husky`) or into `.git` outside `<common>/hooks`, which
+    /// whoever runs 5w may write. None: the owner's (`<common>/hooks`, or a
+    /// path outside every checkout), where a hook may be a link on purpose.
+    root: Option<(PathBuf, PathBuf)>,
 }
 
 impl HookAt {
@@ -158,45 +161,124 @@ impl HookAt {
             ),
         };
         let path = dir.join(kind);
-        let root = if path.starts_with(&repo.common)
-            || repo
-                .common
-                .canonicalize()
-                .is_ok_and(|c| path.starts_with(c))
-        {
-            None
-        } else {
-            let mut roots = vec![repo.primary.clone()];
-            roots.extend(
-                git::worktrees(&repo.primary)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|w| w.path),
-            );
-            roots
+        // Which tree the path lies in is decided from the top down: each prefix
+        // is resolved, and the first that is a checkout, a worktree or the git
+        // directory is the root, the rest being what a caller may have planted
+        // links in. A path that reaches a checkout through a link above it
+        // (a linked home, `/tmp` on macOS) lands in that checkout all the same.
+        // The worktree root folder too, ahead of every worktree below it: a
+        // worktree replaced by a link (or gone, its place taken by one) is
+        // then a link below a root, which `judge` refuses, not a root of its own.
+        let mut roots = vec![repo.primary.clone(), repo.common.clone(), repo.wt_root()];
+        roots.extend(
+            git::worktrees(&repo.primary)
+                .unwrap_or_default()
                 .into_iter()
-                .flat_map(|r| [r.canonicalize().ok(), Some(r)])
-                .flatten()
-                .find(|r| path.starts_with(r))
-        };
+                .map(|w| w.path),
+        );
+        let roots: Vec<PathBuf> = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
+        let mut prefix = PathBuf::new();
+        let mut found = None;
+        for c in path.components() {
+            prefix.push(c);
+            if let Ok(real) = prefix.canonicalize()
+                && roots.contains(&real)
+            {
+                let rel = path.strip_prefix(&prefix).unwrap_or(&path).to_path_buf();
+                found = Some((real, rel));
+                break;
+            }
+        }
+        // Only `<common>/hooks` is the owner's: the rest of `.git` (`.git/5w`
+        // among it) is written by the caller.
+        let owner = repo
+            .common
+            .canonicalize()
+            .unwrap_or_else(|_| repo.common.clone())
+            .join("hooks");
+        let root = found.filter(|(r, rel)| !r.join(rel).starts_with(&owner));
         Ok(HookAt { path, root })
     }
 
-    /// In a checkout, refuse a symlink at the hook's path or on the way to it
-    /// below the checkout's root, and anything there but a regular file.
+    /// The hook's place for reading and writing: below the resolved root, so
+    /// no link above it is followed a second time.
+    pub fn real(&self) -> PathBuf {
+        match &self.root {
+            Some((r, rel)) => r.join(rel),
+            None => self.path.clone(),
+        }
+    }
+
+    /// In a checkout or the git directory, refuse a symlink at the hook's path
+    /// or on the way to it below the root, and anything there but a regular
+    /// file. Every message names the path as configured.
     pub fn judge(&self) -> Res<()> {
-        let Some(root) = &self.root else {
+        let Some((root, rel)) = &self.root else {
             return Ok(());
         };
-        let rel = self.path.strip_prefix(root).unwrap_or(&self.path);
         crate::util::refuse_linked_dirs(root, &rel.to_string_lossy())?;
-        if fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink()) {
-            let p = self.path.display();
-            bail!(
-                "{p} is a symlink in a checkout, which 5w neither reads nor writes through — call 5w from the script it points at, or remove it (`rm {p}`)"
-            );
+        let real = self.real();
+        let p = self.path.display();
+        self.not_a_dir()?;
+        match fs::symlink_metadata(&real) {
+            Ok(m) if m.file_type().is_symlink() => bail!(
+                "{p} is a symlink in a checkout or the git directory, which 5w neither reads nor writes through — call 5w from the script it points at, or remove it (`rm {p}`)"
+            ),
+            Ok(m) if m.is_dir() => {
+                bail!("{p} is a directory, not a regular file — remove it (`rm -r {p}`)")
+            }
+            Ok(m) if !m.is_file() => {
+                bail!("{p} is not a regular file (a FIFO or device?) — remove it (`rm {p}`)")
+            }
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => bail!("cannot read {p}: {e}"),
         }
-        crate::util::plain_file(&self.path).map(|_| ())
+    }
+
+    /// Something that is not a folder where the hooks folder should be.
+    fn not_a_dir(&self) -> Res<()> {
+        let Some((root, _)) = &self.root else {
+            return Ok(());
+        };
+        let real = self.real();
+        for a in real
+            .ancestors()
+            .skip(1)
+            .take_while(|a| *a != root.as_path())
+        {
+            if fs::symlink_metadata(a).is_ok_and(|m| !m.is_dir()) {
+                let (p, a) = (self.path.display(), a.display());
+                bail!(
+                    "{p} cannot be used: {a} is not a directory (a file or FIFO?) — remove it (`rm {a}`)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// For `doctor`: why 5w leaves a hook that is there as it is, in plain
+    /// words and not as a fault: None when there is none, or it is fine. A
+    /// link is only ever looked at, never read, so whether the script it points
+    /// at calls 5w cannot be said.
+    pub fn skipped(&self, kind: &str) -> Option<String> {
+        let (root, rel) = self.root.as_ref()?;
+        let p = self.path.display();
+        if let Err(e) = crate::util::refuse_linked_dirs(root, &rel.to_string_lossy()) {
+            return Some(format!("the {kind} hook is left as it is: {e}"));
+        }
+        if let Err(e) = self.not_a_dir() {
+            return Some(format!("the {kind} hook is left as it is: {e}"));
+        }
+        let m = fs::symlink_metadata(self.real()).ok()?;
+        if m.file_type().is_symlink() {
+            return Some(format!(
+                "the {kind} hook {p} is a symlink in a checkout or the git directory: 5w does not read or write through it, so leaves it as it is and cannot tell whether it calls 5w (if it does, nothing to do; for 5w to keep it current, replace the link with a file and `5w hook install`)"
+            ));
+        }
+        self.judge()
+            .err()
+            .map(|e| format!("the {kind} hook is left as it is: {e}"))
     }
 
     /// The hook's text, None when there is none or it cannot be judged safely.
@@ -205,7 +287,7 @@ impl HookAt {
             Some(_) => self
                 .judge()
                 .ok()
-                .and_then(|()| crate::util::read_nofollow(&self.path).ok()),
+                .and_then(|()| crate::util::read_nofollow(&self.real()).ok()),
             None => fs::read_to_string(&self.path).ok(),
         }
     }
@@ -216,11 +298,12 @@ impl HookAt {
     pub fn write(&self, script: &str) -> Res<()> {
         use std::os::unix::fs::PermissionsExt;
         self.judge()?;
-        if let Some(d) = self.path.parent() {
+        let real = self.real();
+        if let Some(d) = real.parent() {
             fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
         if self.root.is_some() {
-            return crate::util::write_file_mode(&self.path, script, Some(0o755));
+            return crate::util::write_file_mode(&real, script, Some(0o755));
         }
         fs::write(&self.path, script).map_err(|e| e.to_string())?;
         fs::set_permissions(&self.path, fs::Permissions::from_mode(0o755))
@@ -258,20 +341,45 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
             ),
         });
     }
-    for (kind, _) in stale_hooks(repo)? {
-        out.push(format!(
-            "the {kind} hook is from an older 5w — `5w update-files` refreshes it"
-        ));
+    let hooks = hooks_of(repo)?;
+    for (kind, hook) in &hooks {
+        if let Some(t) = hook.read()
+            && t.contains(HOOK_MARK)
+            && t != hook_script(repo, kind)
+        {
+            out.push(format!(
+                "the {kind} hook is from an older 5w — `5w update-files` refreshes it"
+            ));
+        }
+    }
+    // Only the hook 5w installs here: pre-commit in a checkout, pre-receive in
+    // a bare repository.
+    let here = if repo.bare {
+        "pre-receive"
+    } else {
+        "pre-commit"
+    };
+    if let Some((_, hook)) = hooks.iter().find(|(k, _)| *k == here)
+        && let Some(n) = hook.skipped(here)
+    {
+        out.push(n);
     }
     Ok(out)
+}
+
+/// Both hooks 5w installs, with where each is.
+fn hooks_of(repo: &Repo) -> Res<Vec<(&'static str, HookAt)>> {
+    ["pre-commit", "pre-receive"]
+        .into_iter()
+        .map(|k| Ok((k, HookAt::new(repo, k)?)))
+        .collect()
 }
 
 /// The hooks 5w installed that differ from this version's: what `update-files`
 /// rewrites, with where each is.
 pub fn stale_hooks(repo: &Repo) -> Res<Vec<(&'static str, PathBuf)>> {
     let mut out = Vec::new();
-    for kind in ["pre-commit", "pre-receive"] {
-        let hook = HookAt::new(repo, kind)?;
+    for (kind, hook) in hooks_of(repo)? {
         if let Some(t) = hook.read()
             && t.contains(HOOK_MARK)
             && t != hook_script(repo, kind)

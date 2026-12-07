@@ -1878,7 +1878,7 @@ pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
             Some(true) => {
                 let dir = path.parent().unwrap_or(path).to_path_buf();
                 require(repo, &[Part::Path(dir)], &rerun("uninstall"))?;
-                std::fs::remove_file(path).map_err(|e| e.to_string())?;
+                std::fs::remove_file(hook.real()).map_err(|e| e.to_string())?;
                 println!("hook: removed {}", path.display());
                 Ok(())
             }

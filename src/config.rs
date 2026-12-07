@@ -97,13 +97,14 @@ pub fn valid_name(key: &str, value: &str) -> Res<()> {
 }
 
 /// Whether the queue and its archive name one file, by their text (`./` and
-/// case aside): every write would put both documents in it.
+/// case aside; Unicode case is folded, normalization is not, std having none):
+/// every write would put both documents in it.
 pub fn same_file(a: &str, b: &str) -> bool {
     let parts = |p: &str| -> Vec<String> {
         std::path::Path::new(p)
             .components()
             .filter(|c| !matches!(c, std::path::Component::CurDir))
-            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
             .collect()
     };
     parts(a) == parts(b)

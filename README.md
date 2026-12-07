@@ -1367,11 +1367,21 @@ a symlink in the file's place either: those paths may be written by whoever runs
 with more reach. A FIFO or device in place of the lock, the failure record or the missed-archive
 marker is refused before it is opened (`rm` it), rather than waited on; only a swap in the instant
 between that check and the open can still make 5w wait. The hooks follow the same rule wherever
-`core.hooksPath` puts them inside a checkout or worktree (`.githooks`, `.husky`): `hook install`
-and `uninstall` refuse a symlink at the hook or on the way to it from the checkout's root, and
-`update-files` leaves such a hook as it is. The hooks directory git keeps in `.git`, or
-one outside every checkout, is the repository owner's, and a hook there may be a link on purpose:
-it is written where the link points.
+`core.hooksPath` puts them inside a checkout, a worktree or the git directory but not in its
+`hooks` (`.githooks`, `.husky`, `.git/5w`): `hook install` and `uninstall` refuse a symlink at the
+hook or on the way to it from the root, and `update-files` leaves such a hook as it is, which
+`doctor` notes. Which tree a path lies in is decided from the top down, resolving each folder on
+the way, so a path that reaches a checkout through a linked parent (a linked home or projects
+folder, `/tmp` on macOS, `~` under a linked `HOME`) is judged as that checkout. Only `<common git
+dir>/hooks`, or a `core.hooksPath` outside every checkout, is the repository owner's, and a hook
+there may be a link on purpose: it is written where the link points (the same through
+`<link>/.git/hooks`).
+
+5w installs the hook where `core.hooksPath` leads from the primary checkout, whatever worktree you
+run it in. A relative `core.hooksPath` is read by git from the worktree a commit runs in, so a
+linked worktree runs its own `.githooks`, which 5w did not install: `wt setup` and `update-files`
+in a worktree install and refresh the primary's. A `core.hooksPath` set with `git config
+--worktree` in a linked worktree is not where 5w installs: 5w reads the primary checkout's setting.
 
 Issues go to `mmmeon/5W`; `FIVEW_ISSUES=owner/repo` points them at a fork.
 
