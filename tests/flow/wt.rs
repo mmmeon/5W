@@ -64,6 +64,89 @@ fn wt_new_and_ship_carry_on_when_git_config_cannot_be_written() {
     );
 }
 
+/// A sandbox may mount `.git/worktrees` read-only: git keeps there the directory of
+/// each worktree it adds or removes. 5w refuses those before it changes anything.
+fn worktrees_read_only(r: &Repo) -> ReadOnly {
+    ReadOnly::new(r.main.join(".git/worktrees"))
+}
+
+fn is_read_only_refusal(err: &str) {
+    assert!(
+        err.contains(".git/worktrees") && err.contains("outside the sandbox"),
+        "{err}"
+    );
+}
+
+#[test]
+fn wt_new_and_add_refuse_before_making_a_branch_when_git_worktrees_is_read_only() {
+    let r = Repo::new("rowtnew");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.git(&r.main, &["branch", "s/c"]);
+    let ro = worktrees_read_only(&r);
+    is_read_only_refusal(&r.refuses(&r.main, &["wt", "new", "s/b"]));
+    assert_eq!(r.git(&r.main, &["branch", "--list", "s/b"]), "");
+    is_read_only_refusal(&r.refuses(&r.main, &["wt", "add", "s/c"]));
+    // Nothing is left to trip a retry where the directory can be written.
+    drop(ro);
+    r.ok(&r.main, &["wt", "new", "s/b"]);
+    r.ok(&r.main, &["wt", "add", "s/c"]);
+}
+
+#[test]
+fn wt_rm_refuses_before_dropping_submodules_or_links_when_git_worktrees_is_read_only() {
+    let (r, wt, _) = worktree_with_submodule("rowtrm");
+    let ro = worktrees_read_only(&r);
+    is_read_only_refusal(&r.refuses(&r.main, &["wt", "rm", "core/thing"]));
+    assert!(wt.join("sub/f").exists());
+    assert!(wt.join("cache/a").symlink_metadata().is_ok());
+    assert_eq!(r.git(&wt, &["status", "--porcelain"]), "");
+    drop(ro);
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
+}
+
+#[test]
+fn wt_prune_refuses_before_removing_anything_when_git_worktrees_is_read_only() {
+    let r = Repo::new("rowtprune");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.ok(&r.main, &["wt", "new", "s/b"]);
+    let (a, b) = (r.wt("s/a"), r.wt("s/b"));
+    let ro = worktrees_read_only(&r);
+    // Listing writes nothing, so it still runs.
+    let out = r.ok(&r.main, &["wt", "prune"]);
+    assert!(out.contains("s/a") && out.contains("s/b"), "{out}");
+    is_read_only_refusal(&r.refuses(&r.main, &["wt", "prune", "--yes"]));
+    for (br, dir) in [("s/a", &a), ("s/b", &b)] {
+        assert_ne!(r.git(&r.main, &["branch", "--list", br]), "");
+        assert!(dir.join("README").exists());
+    }
+    drop(ro);
+    r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(!a.exists() && !b.exists());
+}
+
+#[test]
+fn ship_refuses_before_landing_a_branch_whose_worktree_cannot_be_removed() {
+    let r = Repo::new("rowtship");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.commit_in(&r.wt("s/a"), "a", "a\n");
+    // A branch with no worktree left: shipping it touches no worktree.
+    r.ok(&r.main, &["wt", "new", "s/c"]);
+    r.commit_in(&r.wt("s/c"), "c", "c\n");
+    r.ok(&r.main, &["wt", "rm", "s/c"]);
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let ro = worktrees_read_only(&r);
+    is_read_only_refusal(&r.refuses(&r.main, &["ship", "s/a"]));
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    assert!(!r.main.join("a").exists());
+    assert_ne!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
+    r.ok(&r.main, &["ship", "s/c"]);
+    assert!(r.main.join("c").exists());
+    drop(ro);
+    r.ok(&r.main, &["ship", "s/a", "--sync"]);
+    assert!(r.main.join("a").exists());
+}
+
 #[test]
 fn reparent_fixes_a_stale_parent_and_refuses_what_is_not_a_lineage() {
     let r = Repo::new("reparent");

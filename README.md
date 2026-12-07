@@ -1101,6 +1101,20 @@ branch and its worktree, and `ship` still lands and deletes the branch (with `up
 records the missing parent; run it where the file can be written. `wt reparent` and `wt setup`
 exist only to write the config, so there they refuse, in one line naming the same fix.
 
+The same sandbox can mount `.git/worktrees` and `.git/hooks` read-only too, and what writes there
+cannot carry on without it: a worktree cannot be added or removed, nor a stale hook rewritten. So
+before it changes anything, 5w asks whether it can write the part of the git directory the command
+will need, and refuses in one line, naming the path, if not: `wt new`, `wt add`, `wt rm`, `wt prune
+--yes` and a `ship` of a branch with its own worktree need `.git/worktrees` (and, for a removal, the
+worktree's own directory there, which must not be a mount point); `update-files` and `hook install`
+need the hook files they would rewrite, `hook uninstall` the hooks directory; `wt setup` needs
+`.git/config`, and is refused before it installs the hook. A read-only `.git/config` alone refuses
+nothing else, as above. The probes write nothing: they ask the kernel whether the path is writable
+(`access`), and read the mount table. Without the check those commands stopped halfway — a branch
+made with no worktree, so a retry said it already existed; a worktree stripped of its submodules and
+links, then kept; a branch landed and its worktree left. Run the refused command outside the
+sandbox.
+
 `5w wt prune` lists the branches safe to drop, with their worktrees: no commits past the recorded
 parent (the trunk when none is recorded), no task in the queue or archive naming the branch — nor
 suggesting it: a task not closed keeps any `<area>/task-<id>`, which a worker creates long before
