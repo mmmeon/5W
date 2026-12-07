@@ -388,9 +388,35 @@ pub fn worktree_of(dir: &Path, branch: &str) -> Res<Option<PathBuf>> {
         .map(|w| w.path))
 }
 
-/// Any change at all, untracked files included.
+/// Any change at all, untracked files included, except an untracked path that is a
+/// device, FIFO or socket: git can never record one. A sandbox mounts `/dev/null`
+/// over stub paths (`.mcp.json`, `.bashrc`, …) for the life of a command; the
+/// directory lists each as a file, so git reports it untracked.
 pub fn dirty(dir: &Path) -> Res<bool> {
-    Ok(!git(dir, &["status", "--porcelain"])?.is_empty())
+    let out = git(
+        dir,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+    )?;
+    let mut entries = out.split('\0').filter(|e| !e.is_empty());
+    while let Some(e) = entries.next() {
+        let (code, path) = e.split_at(e.len().min(3));
+        if code.starts_with('R') || code.starts_with('C') {
+            entries.next(); // the path it was renamed or copied from
+        }
+        if !(code == "?? " && unrecordable(&dir.join(path))) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A device, FIFO or socket, not followed through a symlink.
+fn unrecordable(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| {
+        let t = m.file_type();
+        t.is_char_device() || t.is_block_device() || t.is_fifo() || t.is_socket()
+    })
 }
 
 /// An identity for everything `tip` adds over its merge-base with `base`, the
@@ -1606,6 +1632,8 @@ pub fn version() -> String {
 #[cfg(test)]
 mod tests {
     use super::busy;
+    use super::unrecordable;
+    use std::path::Path;
     #[test]
     fn a_busy_worktree_is_named_in_one_line() {
         let raw =
@@ -1619,5 +1647,22 @@ mod tests {
         assert!(!one.contains('\n'));
         let other = "git worktree remove /w/a: fatal: not a working tree".to_string();
         assert_eq!(busy("/w/a", other.clone()), other);
+    }
+    #[test]
+    fn a_sandbox_stub_is_not_a_change_and_a_file_is() {
+        // What a sandbox mounts over a stub path.
+        assert!(unrecordable(Path::new("/dev/null")));
+        let dir = std::env::temp_dir().join(format!("5w-unrecordable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty");
+        std::fs::write(&empty, "").unwrap();
+        assert!(!unrecordable(&empty));
+        assert!(!unrecordable(&dir));
+        // A link to a device is a link: git records it.
+        let link = dir.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        assert!(!unrecordable(&link));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
