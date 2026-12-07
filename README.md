@@ -1144,7 +1144,7 @@ config that does not parse never hands them a name a parsing one would refuse.
 
 | Key                                         |                                                                                       |
 | ------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `trunk`, `file`, `archive`, `commit_prefix` | where the queue and its archive live, how commits read; `file` and `archive` are relative paths inside the checkout (no `..`, no `.git` in any case, no leading `-`), `trunk` a name `git check-ref-format --branch` takes, without a leading `-` |
+| `trunk`, `file`, `archive`, `commit_prefix` | where the queue and its archive live, how commits read; `file` and `archive` are two different relative paths inside the checkout (no `..`, no `.git` in any case, no leading `-`), `trunk` a name `git check-ref-format --branch` takes, without a leading `-` |
 | `title_max`                                 | longest task line text before it is split into title and body (0: off)                |
 | `perennial`                                 | branches never shipped, rebased or deleted (git-town's list is honoured too)          |
 | `require_task`                              | refuse to ship a branch no task names                                                 |
@@ -1152,7 +1152,7 @@ config that does not parse never hands them a name a parsing one would refuse.
 | `[sections]`                                | `open`, `done` headings; created if missing                                           |
 | `[levels]`                                  | the tier text per complexity                                                          |
 | `[lanes.<name>]`                            | `kind`, `section`; `delegable`, `close`, `note`, `refuse` override the kind            |
-| `[worktrees]`                               | `root`, `links_file`, `install`, `install_marker`, `disposable`                       |
+| `[worktrees]`                               | `root`, `links_file` (a relative path inside the checkout, like `file`), `install`, `install_marker`, `disposable` |
 | `[delegate]`                                | `context`, `area_docs` (relative paths inside the checkout, no `..` or `.git`; an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
 | `[review]`                                  | `checklist`, printed under `5w review`                                                |
 | `[commands]`                                | how briefs spell the tools: `tasks`, `wt`, `ship`                                     |
@@ -1206,10 +1206,14 @@ A project using 5W drifts in three places, and each is covered:
   replacement would move (`-12 +3 lines`) and leaves the whole run undone, the pin included.
   `--force` replaces it anyway. `doctor` names `--force` wherever that is the command that would
   work, since its own advice must not cause the drift it reports.
-- **Names a config may give.** Releases after 0.1.3 refuse a `.5w.toml` whose `file` or `archive`
-  is absolute, holds `..` or `.git`, or starts with `-`, or whose `delegate.context` or `area_docs`
-  holds an absolute, `..` or `.git` path, so a repository with one stops loading on upgrade: move
-  the file or doc inside the checkout and commit its relative path under that key.
+- **Names a config may give.** Releases after 0.1.3 refuse a `.5w.toml` whose `file`, `archive`
+  or `worktrees.links_file` is absolute, holds `..` or `.git`, or starts with `-`, whose `file` and
+  `archive` name one file, whose `trunk` is a name `git check-ref-format --branch` refuses or one
+  starting with `-`, or whose `delegate.context` or `area_docs` holds an absolute, `..` or `.git`
+  path, so a repository with one stops loading on upgrade: move the file or doc inside the checkout
+  and commit its relative path under that key, or rename the trunk. On a server gating the trunk
+  (`5w hook install pre-receive`), push that fix before upgrading the server's 5w: the upgraded hook
+  reads such a config as broken and judges pushes by the last one it takes.
 
 Nothing checks for new releases in the background: agents often run offline, and a private
 repository should not call out on its own. Asking is explicit:
@@ -1262,8 +1266,14 @@ refuses a `.git/5w` or `reports` that is a symlink, lists only plain files, and 
 record and each report without following a symlink in its place. The queue and archive, `init`'s
 and `update-files`' files, the lock, the failure record and the reports are never written through
 a symlink in the file's place either: those paths may be written by whoever runs 5w, which can run
-with more reach. The hooks are the exception, written as plain files where git keeps them, since
-that directory is the repository owner's and a hook there may be a link on purpose.
+with more reach. A FIFO or device in place of the lock, the failure record or the missed-archive
+marker is refused before it is opened (`rm` it), rather than waited on; only a swap in the instant
+between that check and the open can still make 5w wait. The hooks follow the same rule wherever
+`core.hooksPath` puts them inside a checkout or worktree (`.githooks`, `.husky`): `hook install`
+and `uninstall` refuse a symlink at the hook or on the way to it from the checkout's root, and
+`update-files` leaves such a hook as it is. The hooks directory git keeps in `.git`, or
+one outside every checkout, is the repository owner's, and a hook there may be a link on purpose:
+it is written where the link points.
 
 Issues go to `mmmeon/5W`; `FIVEW_ISSUES=owner/repo` points them at a fork.
 

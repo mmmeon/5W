@@ -65,10 +65,10 @@ pub fn is_branch_name(name: &str) -> bool {
 /// Whether `value` may stand for `key` (an array key's entries one by one): every
 /// check `from_toml` makes of a string, so a config that does not parse is read
 /// for its names (`store::said`) by the same rules. The queue and archive are
-/// written and the docs a brief cites are read: each a relative path inside the
-/// checkout and outside any `.git` (case aside: some filesystems ignore it),
-/// the written ones never read as an option. The trunk reaches git as a
-/// branch name. Err: the refusal, `config: <key> ...`.
+/// written, and the links file and the docs a brief cites are read: each a
+/// relative path inside the checkout and outside any `.git` (case aside: some
+/// filesystems ignore it), the queue's three never read as an option. The trunk
+/// reaches git as a branch name. Err: the refusal, `config: <key> ...`.
 pub fn valid_name(key: &str, value: &str) -> Res<()> {
     let v = value;
     if !is_one_line(v) && !free_text(key) {
@@ -81,9 +81,11 @@ pub fn valid_name(key: &str, value: &str) -> Res<()> {
                 .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
     };
     match key {
-        "file" | "archive" if v.starts_with('-') || !in_checkout(v) => bail!(
-            "config: {key} must be a relative path inside the checkout, with no .. or .git and not starting with -: {v:?}"
-        ),
+        "file" | "archive" | "worktrees.links_file" if v.starts_with('-') || !in_checkout(v) => {
+            bail!(
+                "config: {key} must be a relative path inside the checkout, with no .. or .git and not starting with -: {v:?}"
+            )
+        }
         "trunk" if !is_branch_name(v) => bail!(
             "config: trunk must be a branch name git accepts (git check-ref-format --branch), not starting with -: {v:?}"
         ),
@@ -92,6 +94,19 @@ pub fn valid_name(key: &str, value: &str) -> Res<()> {
         ),
         _ => Ok(()),
     }
+}
+
+/// Whether the queue and its archive name one file, by their text (`./` and
+/// case aside): every write would put both documents in it.
+pub fn same_file(a: &str, b: &str) -> bool {
+    let parts = |p: &str| -> Vec<String> {
+        std::path::Path::new(p)
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect()
+    };
+    parts(a) == parts(b)
 }
 
 /// Keys whose text is prose or a command, never a ref, a path or refusal text:
@@ -750,6 +765,12 @@ impl Config {
                     Ok(l)
                 })
                 .collect::<Res<Vec<Lane>>>()?;
+        }
+        if same_file(&c.file, &c.archive) {
+            bail!(
+                "config: file and archive must name two files, not both {:?}",
+                c.file
+            );
         }
         if !c.lanes.iter().any(|l| l.name == c.default_lane) {
             let e = format!(

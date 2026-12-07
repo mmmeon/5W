@@ -172,6 +172,81 @@ fn init_and_update_files_write_nothing_through_a_symlink() {
 }
 
 #[test]
+fn a_hook_in_the_checkout_is_never_written_through_a_symlink() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("hook-links");
+    r.git(&r.main, &["config", "core.hooksPath", ".githooks"]);
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(r.main.join(".githooks")).unwrap();
+    let hook = r.main.join(".githooks/pre-commit");
+
+    // Dangling: nothing is created where it points.
+    symlink(outside.join("zshenv"), &hook).unwrap();
+    let err = r.refuses(&r.main, &["hook", "install"]);
+    assert!(
+        err.contains("pre-commit is a symlink in a checkout"),
+        "{err}"
+    );
+    assert!(!outside.join("zshenv").exists());
+    r.ok(&r.main, &["update-files"]);
+    assert!(!outside.join("zshenv").exists());
+
+    // Live, to an older 5w hook: not rewritten, not removed.
+    std::fs::remove_file(&hook).unwrap();
+    r.ok(&r.main, &["hook", "install"]);
+    let mode =
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&hook).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o755);
+    let old = std::fs::read_to_string(&hook)
+        .unwrap()
+        .replace(env!("CARGO_PKG_VERSION"), "0.0.9");
+    std::fs::write(outside.join("hook"), &old).unwrap();
+    std::fs::remove_file(&hook).unwrap();
+    symlink(outside.join("hook"), &hook).unwrap();
+    for cmd in [&["hook", "install"][..], &["hook", "uninstall"]] {
+        let err = r.refuses(&r.main, cmd);
+        assert!(err.contains("is a symlink in a checkout"), "{cmd:?}: {err}");
+    }
+    let up = r.ok(&r.main, &["update-files"]);
+    assert!(!up.contains("pre-commit hook"), "{up}");
+    assert_eq!(std::fs::read_to_string(outside.join("hook")).unwrap(), old);
+
+    // The hooks directory itself a link out of the checkout.
+    std::fs::remove_file(&hook).unwrap();
+    std::fs::remove_dir(r.main.join(".githooks")).unwrap();
+    symlink(&outside, r.main.join(".githooks")).unwrap();
+    std::fs::write(outside.join("pre-commit"), &old).unwrap();
+    let err = r.refuses(&r.main, &["hook", "install"]);
+    assert!(
+        err.contains(
+            ".githooks is a symlink; 5w writes .githooks/pre-commit only through real directories"
+        ),
+        "{err}"
+    );
+    r.ok(&r.main, &["update-files"]);
+    assert_eq!(
+        std::fs::read_to_string(outside.join("pre-commit")).unwrap(),
+        old
+    );
+
+    // The owner's hooks directory: a link there is theirs, and followed.
+    r.git(&r.main, &["config", "--unset", "core.hooksPath"]);
+    let own = r.root.join("own-hook");
+    std::fs::write(&own, &old).unwrap();
+    symlink(&own, r.main.join(".git/hooks/pre-commit")).unwrap();
+    assert!(
+        r.ok(&r.main, &["update-files"])
+            .contains("updated pre-commit hook")
+    );
+    assert!(
+        std::fs::read_to_string(&own)
+            .unwrap()
+            .contains(env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn a_quote_in_the_queue_name_stays_inside_the_hooks_shell_word() {
     let r = Repo::new("hook-quote");
     let cfg = std::fs::read_to_string(r.main.join(".5w.toml"))
