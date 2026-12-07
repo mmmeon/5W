@@ -135,6 +135,64 @@ fn doctor_finds_stale_installed_files_and_update_files_refreshes_them() {
     assert!(r.ok(&r.main, &["update-files"]).contains("up to date"));
 }
 
+/// A sandbox may mount `.git/hooks` read-only. `update-files` then refuses before it
+/// writes PROTOCOL.md or the pin, rather than stop at the hook with those rewritten.
+#[test]
+fn update_files_refuses_before_writing_when_a_stale_hook_is_read_only() {
+    let r = Repo::new("rohooks");
+    r.ok(&r.main, &["hook", "install"]);
+    let proto = std::fs::read_to_string(r.main.join("PROTOCOL.md")).unwrap();
+    let old = proto.replacen(env!("CARGO_PKG_VERSION"), "0.0.9", 1);
+    std::fs::write(r.main.join("PROTOCOL.md"), &old).unwrap();
+    r.git(&r.main, &["commit", "-qam", "old protocol"]);
+    let hook = r.main.join(".git/hooks/pre-commit");
+    let h = std::fs::read_to_string(&hook)
+        .unwrap()
+        .replace(env!("CARGO_PKG_VERSION"), "0.0.9");
+    std::fs::write(&hook, &h).unwrap();
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+
+    let ro = (
+        ReadOnly::new(hook.clone()),
+        ReadOnly::new(hook.parent().unwrap().into()),
+    );
+    let err = r.refuses(&r.main, &["update-files", "--pin"]);
+    assert!(
+        err.contains("pre-commit")
+            && err.contains(" && 5w update-files --pin` where it can be")
+            && err.contains("`cd "),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(r.main.join("PROTOCOL.md")).unwrap(),
+        old
+    );
+    assert_eq!(
+        std::fs::read_to_string(r.main.join(".5w.toml")).unwrap(),
+        cfg
+    );
+    // An up-to-date hook needs no write, so a read-only one does not refuse.
+    drop(ro);
+    r.ok(&r.main, &["update-files"]);
+    let _ro = (
+        ReadOnly::new(hook.clone()),
+        ReadOnly::new(hook.parent().unwrap().into()),
+    );
+    r.ok(&r.main, &["update-files"]);
+}
+
+/// A hook 5w did not install is refused as such, whether or not the directory takes
+/// a write: uninstalling it was never going to write there.
+#[test]
+fn hook_uninstall_of_a_foreign_hook_says_so_when_the_hooks_directory_is_read_only() {
+    let r = Repo::new("rohookforeign");
+    let hooks = r.main.join(".git/hooks");
+    std::fs::write(hooks.join("pre-commit"), "#!/bin/sh\nexit 0\n").unwrap();
+    let _ro = ReadOnly::new(hooks.clone());
+    let err = r.refuses(&r.main, &["hook", "uninstall"]);
+    assert!(err.contains("is not ours"), "{err}");
+}
+
 #[test]
 fn version_latest_reports_the_newest_release_and_changes_nothing() {
     let rel = Releases::new("latest");

@@ -1270,3 +1270,27 @@ impl Repo {
         out
     }
 }
+
+// --- a git dir mounted read-only in part --------------------------------------------------
+
+/// `path` made read-only (mode 0555, or 0444 for a file) until dropped, as a sandbox
+/// mounts parts of `.git`; restored even when the test fails, so the scratch
+/// directory can still be removed.
+pub struct ReadOnly(PathBuf, u32);
+
+impl ReadOnly {
+    pub fn new(path: PathBuf) -> ReadOnly {
+        use std::os::unix::fs::PermissionsExt;
+        let was = std::fs::metadata(&path).unwrap().permissions().mode();
+        let ro = if path.is_dir() { 0o555 } else { 0o444 };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(ro)).unwrap();
+        ReadOnly(path, was)
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+    }
+}

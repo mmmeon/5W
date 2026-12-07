@@ -7,6 +7,7 @@ use crate::bail;
 use crate::git;
 use crate::store::Repo;
 use crate::util::Res;
+use crate::writable::{self, Part};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -193,6 +194,12 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     if dir.exists() {
         bail!("{} already exists", dir.display());
     }
+    // The parent may have come from the current directory: the rerun names it.
+    let mut args = rest.to_vec();
+    if !args.iter().any(|a| a == "--from") {
+        args.extend(["--from".to_string(), parent.clone()]);
+    }
+    writable::require(repo, &adding(repo), &rerun(repo, "new", &args))?;
     crate::lint::say_note();
     // Branch off the parent's tip and record the lineage git-town reads. Not
     // `git town append`: that moves the current worktree onto the child.
@@ -229,6 +236,20 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
         dir.display()
     );
     Ok(())
+}
+
+/// What adding a worktree writes: git's directory for it under `.git/worktrees`, and
+/// its own under the worktree root.
+fn adding(repo: &Repo) -> [Part; 2] {
+    [
+        Part::Path(repo.common.join("worktrees")),
+        Part::Path(repo.wt_root()),
+    ]
+}
+
+/// `wt <cmd> <args>` as run, for a refusal to name.
+fn rerun(repo: &Repo, cmd: &str, args: &[String]) -> String {
+    writable::command_line(&format!("{} {cmd}", repo.cfg.cmd_wt), args)
 }
 
 /// The one line for a setting `.git/config` would not take, which a sandbox can mount
@@ -305,6 +326,11 @@ pub fn add_worktree(repo: &Repo, branch: &str, do_install: bool) -> Res<()> {
     if dir.exists() {
         bail!("{} already exists", dir.display());
     }
+    let mut args = vec![branch.to_string()];
+    if do_install {
+        args.push("--install".into());
+    }
+    writable::require(repo, &adding(repo), &rerun(repo, "add", &args))?;
     crate::lint::say_note();
     fs::create_dir_all(repo.wt_root()).map_err(|e| e.to_string())?;
     git::worktree_add(&repo.primary, &dir, branch)?;
@@ -598,6 +624,13 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         );
         return Ok(());
     }
+    // Only a branch with a worktree needs more than its refs; asked of each before
+    // the first goes.
+    let removals: Vec<Part> = go
+        .iter()
+        .filter_map(|(_, _, w)| w.clone().map(Part::Removal))
+        .collect();
+    writable::require(repo, &removals, &rerun(repo, "prune", &["--yes".into()]))?;
     crate::lint::say_note();
     for (b, tip, w) in &go {
         // Checked again at the moment of removal: anything that changed since the
@@ -614,7 +647,8 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
             bail!("{b} changed since it was checked ({why}); stopped, nothing more removed");
         }
         if let Some(dir) = w {
-            drop_submodules(dir, b, false)?;
+            let subs = submodules_to_drop(dir, b, false)?;
+            drop_submodules(dir, &subs, false)?;
             unlink(repo, dir)?;
             git::worktree_remove(p, dir, false)?;
         }
@@ -898,21 +932,27 @@ fn submodule_blocker(dir: &Path, subs: &[String]) -> Res<Option<(String, &'stati
     Ok(None)
 }
 
-/// Deinit the submodules checked out in `dir` and drop the worktree's copies of
-/// them. Unless `force`, a submodule with uncommitted or untracked files, or with
-/// commits no remote-tracking ref holds, refuses the lot.
-/// Force discards both: the submodule's working files and any such commits (they
-/// stay in the object store until git prunes them, but no ref names them).
-fn drop_submodules(dir: &Path, branch: &str, force: bool) -> Res<()> {
+/// The submodules checked out in `dir`, which go before the worktree can. Unless
+/// `force`, a submodule with uncommitted or untracked files, or with commits no
+/// remote-tracking ref holds, refuses the lot. Force discards both: the
+/// submodule's working files and any such commits (they stay in the object store
+/// until git prunes them, but no ref names them).
+fn submodules_to_drop(dir: &Path, branch: &str, force: bool) -> Res<Vec<String>> {
     let subs = git::populated_submodules(dir)?;
-    if subs.is_empty() {
-        return Ok(());
-    }
     if !force && let Some((path, why)) = submodule_blocker(dir, &subs)? {
         bail!(
             "submodule {path} in {} has {why}; push or clean them, or `5w wt rm {branch} --force` to discard them",
             dir.display()
         );
+    }
+    Ok(subs)
+}
+
+/// Deinit `subs`, checked out in `dir` (`submodules_to_drop`), and drop the
+/// worktree's copies of them.
+fn drop_submodules(dir: &Path, subs: &[String], force: bool) -> Res<()> {
+    if subs.is_empty() {
+        return Ok(());
     }
     git::submodule_deinit_all(dir, force)?;
     let modules = Path::new(&git::worktree_git_dir(dir)?).join("modules");
@@ -942,7 +982,17 @@ pub fn remove(repo: &Repo, branch: &str, force: bool) -> Res<()> {
     }
     // Git refuses a worktree holding submodules, so they go first — after a check
     // that nothing is lost with them, and before the links are stripped.
-    drop_submodules(&dir, branch, force)?;
+    let subs = submodules_to_drop(&dir, branch, force)?;
+    let mut args = vec![branch.to_string()];
+    if force {
+        args.push("--force".into());
+    }
+    writable::require(
+        repo,
+        &[Part::Removal(dir.clone())],
+        &rerun(repo, "rm", &args),
+    )?;
+    drop_submodules(&dir, &subs, force)?;
     let n = unlink(repo, &dir)?;
     if n > 0 {
         println!("wt: unlinked {n} artifact(s)");
@@ -1242,6 +1292,8 @@ fn discard_copy(repo: &Repo, branch: &str) -> Res<()> {
 }
 
 fn setup(repo: &Repo) -> Res<()> {
+    // Stopped before the hook goes in: what follows it is setup's whole job.
+    writable::require(repo, &[Part::Config], &rerun(repo, "setup", &[]))?;
     crate::lint::say_note();
     let p = &repo.primary;
     if let Err(e) = crate::lint::hook(repo, &["install".to_string()]) {

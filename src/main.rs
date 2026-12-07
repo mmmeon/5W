@@ -13,6 +13,7 @@ mod tasks;
 mod tokens;
 mod upkeep;
 mod util;
+mod writable;
 mod wt;
 
 use store::Repo;

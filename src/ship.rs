@@ -55,6 +55,8 @@ struct Opts {
     /// Record landings whatever `gate_trunk` says: a run whose trunk was gated
     /// before an earlier branch turned it off still reaches a gated server.
     record: bool,
+    /// The command as run, for a refusal to name.
+    rerun: String,
 }
 
 pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
@@ -67,6 +69,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         discard_ignored: false,
         message: None,
         record: false,
+        rerun: crate::writable::command_line(&repo.cfg.cmd_ship, args),
     };
     let (mut squash_flag, mut ff_flag) = (false, false);
     let mut i = 0;
@@ -129,10 +132,17 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     let (judged, note) = crate::lint::under_committed_rules(repo);
     crate::lint::hold_note(note);
     let repo = judged.as_ref().unwrap_or(repo);
+    let named = branch.is_some();
     let res = match accepted {
         true => ship_accepted(repo, o),
         false => match branch.or_else(|| git::current_branch(&repo.cwd)) {
-            Some(b) => ship(repo, &b, &o),
+            Some(b) => {
+                // The branch came from the current directory: the rerun names it.
+                if !named {
+                    o.rerun = crate::writable::command_line(&o.rerun, std::slice::from_ref(&b));
+                }
+                ship(repo, &b, &o)
+            }
             None => Err(format!(
                 "not on a branch: name the one to ship ({} ship --help)",
                 repo.cfg.cmd_tasks
@@ -265,6 +275,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         discard_ignored,
         ref message,
         record,
+        ref rerun,
     } = *o;
     let p = &repo.primary;
     let trunk = &repo.trunk;
@@ -444,20 +455,27 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         rebased: false,
     };
     let mut authorised = verify_reviewed(repo, &all, &rows, &branch, &v, &mut notices)?;
+    if behind && !sync {
+        bail!(
+            "{branch} is behind {trunk}: `{} {branch} --sync`",
+            repo.cfg.cmd_ship
+        );
+    }
+    if behind && branch_wt.is_none() {
+        bail!(
+            "--sync needs a worktree for {branch}: `{} add {branch}`",
+            repo.cfg.cmd_wt
+        );
+    }
+    // Eligible: before the first write (a rebase, or the landing), the worktree
+    // it removes once landed has to be removable. Under `--accepted` this stops
+    // the run here, with every branch before it landed whole.
+    if let Some(w) = branch_wt.as_ref().filter(|w| **w != *p) {
+        let removal = [crate::writable::Part::Removal(w.clone())];
+        crate::writable::require(repo, &removal, rerun)?;
+    }
 
-    if behind {
-        if !sync {
-            bail!(
-                "{branch} is behind {trunk}: `{} {branch} --sync`",
-                repo.cfg.cmd_ship
-            );
-        }
-        let Some(w) = &branch_wt else {
-            bail!(
-                "--sync needs a worktree for {branch}: `{} add {branch}`",
-                repo.cfg.cmd_wt
-            )
-        };
+    if behind && let Some(w) = &branch_wt {
         crate::lint::say_note();
         if queue_ahead {
             println!("ship: {trunk} is ahead only by queue commits");
@@ -703,7 +721,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         && let Err(e) = wt::remove(repo, &branch, false)
     {
         bail!(
-            "{branch} landed on {trunk}, but its worktree could not be removed ({e}); `{} rm {branch}` then `git branch -D {branch}`",
+            "{branch} landed on {trunk}, but its worktree could not be removed ({e}); `{} rm {branch}` then `git update-ref -d refs/heads/{branch}`",
             repo.cfg.cmd_wt
         );
     }
@@ -734,7 +752,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     }
     // Not `git branch -D`: that also rewrites `.git/config`, which may be read-only.
     git::delete_branch_at(p, &branch, &tip).map_err(|e| {
-        format!("{branch} landed on {trunk}, but its branch was not deleted ({e}); `git branch -D {branch}`")
+        format!("{branch} landed on {trunk}, but its branch was not deleted ({e}); `git update-ref -d refs/heads/{branch}`")
     })?;
     git::config_remove_section(p, &format!("git-town-branch.{branch}"));
     println!(

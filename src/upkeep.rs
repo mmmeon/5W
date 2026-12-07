@@ -155,15 +155,25 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
             ),
         });
     }
+    for (kind, _) in stale_hooks(repo)? {
+        out.push(format!(
+            "the {kind} hook is from an older 5w — `5w update-files` refreshes it"
+        ));
+    }
+    Ok(out)
+}
+
+/// The hooks 5w installed that differ from this version's: what `update-files`
+/// rewrites, with where each is.
+pub fn stale_hooks(repo: &Repo) -> Res<Vec<(&'static str, PathBuf)>> {
+    let mut out = Vec::new();
     for kind in ["pre-commit", "pre-receive"] {
         let path = hook_path(repo, kind)?;
         if let Ok(t) = fs::read_to_string(&path)
             && t.contains(HOOK_MARK)
             && t != hook_script(repo, kind)
         {
-            out.push(format!(
-                "the {kind} hook is from an older 5w — `5w update-files` refreshes it"
-            ));
+            out.push((kind, path));
         }
     }
     Ok(out)
@@ -201,6 +211,19 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
     {
         bail!("{why}");
     }
+    // A stale hook is rewritten last: asked about before the first write.
+    let hooks = stale_hooks(repo)?;
+    let parts: Vec<_> = hooks
+        .iter()
+        .map(|(_, p)| crate::writable::Part::Path(p.clone()))
+        .collect();
+    // It writes into this worktree: the rerun goes there first.
+    let rerun = format!(
+        "{} && {}",
+        crate::writable::command_line("cd", &[top.display().to_string()]),
+        crate::writable::command_line(&format!("{} update-files", repo.cfg.cmd_tasks), args)
+    );
+    crate::writable::require(repo, &parts, &rerun)?;
     if stale {
         fs::write(&proto, &want).map_err(|e| e.to_string())?;
         changed.push("PROTOCOL.md".to_string());
@@ -250,15 +273,9 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
             crate::review::FETCH_REFSPEC
         ));
     }
-    for kind in ["pre-commit", "pre-receive"] {
-        let path = hook_path(repo, kind)?;
-        if let Ok(t) = fs::read_to_string(&path)
-            && t.contains(HOOK_MARK)
-            && t != hook_script(repo, kind)
-        {
-            fs::write(&path, hook_script(repo, kind)).map_err(|e| e.to_string())?;
-            changed.push(format!("{kind} hook"));
-        }
+    for (kind, path) in hooks {
+        fs::write(&path, hook_script(repo, kind)).map_err(|e| e.to_string())?;
+        changed.push(format!("{kind} hook"));
     }
 
     if changed.is_empty() {

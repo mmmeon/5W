@@ -1104,6 +1104,26 @@ branch and its worktree, and `ship` still lands and deletes the branch (with `up
 records the missing parent; run it where the file can be written. `wt reparent` and `wt setup`
 exist only to write the config, so there they refuse, in one line naming the same fix.
 
+The same sandbox can mount `.git/worktrees` and `.git/hooks` read-only too, and what writes there
+cannot carry on without it: a worktree cannot be added or removed, nor a stale hook rewritten. So
+each command that writes there, once it has read its arguments and made its own checks (a usage
+error or an ineligible branch is refused as such), asks whether it can write what it is about to
+need, and refuses in one line naming the path, and the command to run where it can be, before its
+first write. `wt new` and `wt add` need `.git/worktrees` and the worktree root; `wt rm`, `wt prune
+--yes` for each branch it removes that has a worktree, and `ship` of a branch with its own worktree
+need, for that worktree, `.git/worktrees`, the worktree's own directory there, the worktree and the
+directory holding it, with no mount point at or under the worktree or its git directory (a sandbox
+mounts stub files at a project's root, and nothing removes a mount point). `wt prune --yes` of
+branches with no worktree needs only refs, and is not refused. `ship --accepted` asks of each
+branch in turn, before it rebases or lands it: the branches before it have landed whole, worktree
+and branch gone, and the run stops there with that branch untouched. `update-files` needs the
+hook files it would rewrite, `hook install` the hook, `hook uninstall` the hooks directory; `wt
+setup` needs `.git/config`, and is refused before it installs the hook. A read-only `.git/config`
+alone refuses nothing else, as above. The probes write nothing: they ask the kernel whether the
+path is writable (`access`), and read the mount table. Without them those commands stopped halfway:
+a branch made with no worktree, so a retry said it already existed; a worktree stripped of its
+submodules and links, then kept; a branch landed and its worktree left.
+
 `5w wt prune` lists the branches safe to drop, with their worktrees: no commits past the recorded
 parent (the trunk when none is recorded), no task in the queue or archive naming the branch — nor
 suggesting it: a task not closed keeps any `<area>/task-<id>`, which a worker creates long before
