@@ -123,3 +123,38 @@ fn a_fifo_for_the_failure_record_is_never_waited_on() {
     let shown = r.ok(&r.main, &["report", "show", "1"]);
     assert!(!shown.contains("Last failure 5w recorded"), "{shown}");
 }
+
+#[test]
+fn report_send_gh_off_a_terminal_never_runs_gh() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("report-gh");
+    r.ok(&r.main, &["report", "x"]);
+    // A gh that records being run, first on PATH.
+    let bin = r.root.join("fake-gh");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ran = r.root.join("gh-ran");
+    let gh = bin.join("gh");
+    std::fs::write(
+        &gh,
+        format!("#!/bin/sh\ntouch '{}'\necho https://x/1\n", ran.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), path_with_5w());
+    let args = ["report", "send", "1", "--gh"];
+    let mut c = Command::new(bin5w());
+    c.args(args).current_dir(&r.main);
+    env(&mut c, &r.root);
+    let err = refusal(&c.env("PATH", &path).output().unwrap(), &args);
+    assert!(
+        err.contains("needs a terminal") && err.contains("`5w report send 1 --print`"),
+        "{err}"
+    );
+    assert!(!ran.exists(), "{err}");
+    // A person at a terminal still sends with it.
+    let (ok, out) = at_a_terminal(&r, &r.main, &args, Some(&path));
+    assert!(
+        ok && ran.exists() && out.contains("created https://x/1"),
+        "{out}"
+    );
+}

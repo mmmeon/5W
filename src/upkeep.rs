@@ -169,7 +169,11 @@ impl HookAt {
         // The worktree root folder too, ahead of every worktree below it: a
         // worktree replaced by a link (or gone, its place taken by one) is
         // then a link below a root, which `judge` refuses, not a root of its own.
-        let mut roots = vec![repo.primary.clone(), repo.common.clone(), repo.wt_root()];
+        let mut roots = vec![
+            repo.primary.clone(),
+            repo.common.clone(),
+            repo.wt_root_named().0,
+        ];
         roots.extend(
             git::worktrees(&repo.primary)
                 .unwrap_or_default()

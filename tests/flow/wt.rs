@@ -620,8 +620,55 @@ fn hardened_wt_link_and_wt_install_read_only_git_config() {
     r.git(&r.main, &["config", "--add", "5w.link", "cache/*"]);
     let out = r.ok(&wt, &["wt", "link"]);
     assert!(linked() && !out.contains("is not read while"), "{out}");
-    r.ok(&wt, &["wt", "install"]);
+    // Run by a person: at a terminal (off one, outside a sandbox, it is refused below).
+    let (ok, out) = at_a_terminal(&r, &wt, &["wt", "install"], None);
+    assert!(ok, "{out}");
     assert!(wt.join("owner-ran").exists() && !wt.join("committed-ran").exists());
+}
+
+#[test]
+fn hardened_install_outside_a_sandbox_and_off_a_terminal_runs_nothing() {
+    let r = Repo::new("hardinstall");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    r.commit_in(&r.main, ".gitignore", "ran\n");
+    r.git(&r.main, &["config", "5w.install", "touch ran"]);
+    let why = "install not run: 5w is not sandboxed";
+    // The worktree is made, its install skipped, saying where to run it.
+    for (branch, args) in [
+        ("core/x", &["wt", "new", "core/x", "--install"][..]),
+        ("core/y", &["wt", "add", "core/y", "--install"]),
+    ] {
+        if args[1] == "add" {
+            r.git(&r.main, &["branch", branch]);
+        }
+        let out = r.ok(&r.main, args);
+        let wt = r.wt(branch);
+        assert!(wt.is_dir() && !wt.join("ran").exists(), "{out}");
+        let line = out.lines().find(|l| l.contains(why)).unwrap_or_default();
+        let fix = format!("run `5w wt install {}` inside the sandbox", wt.display());
+        assert!(line.contains(&fix), "{out}");
+    }
+    let wt = r.wt("core/x");
+    let err = r.refuses(&wt, &["wt", "install"]);
+    assert!(err.contains(why), "{err}");
+    // What a caller who owns .git can do to it does not read as a sandbox.
+    let git = r.main.join(".git");
+    let mode = |m: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o555);
+    let o = r.cli(&wt, &["wt", "install"]);
+    mode(0o755);
+    let err = refusal(&o, &["wt", "install"]);
+    assert!(err.contains(why) && !wt.join("ran").exists(), "{err}");
+    std::fs::create_dir(git.join("config.lock")).unwrap();
+    let err = r.refuses(&wt, &["wt", "install"]);
+    std::fs::remove_dir(git.join("config.lock")).unwrap();
+    assert!(err.contains(why) && !wt.join("ran").exists(), "{err}");
+    // A person at a terminal still installs.
+    let (ok, out) = at_a_terminal(&r, &wt, &["wt", "install"], None);
+    assert!(ok && wt.join("ran").exists(), "{out}");
 }
 
 #[test]
@@ -643,6 +690,10 @@ fn without_the_allowlist_the_checkout_sets_the_worktree_settings_as_before() {
     let wt = r.root.join("custom-wt/core-x");
     assert!(wt.join("cache/a").symlink_metadata().is_ok(), "{out}");
     assert!(wt.join("committed-ran").exists() && !wt.join("owner-ran").exists());
+    // Off a terminal and outside a sandbox, as without the allowlist it always did.
+    std::fs::remove_file(wt.join("committed-ran")).unwrap();
+    r.ok_with_relative_wt(&wt, &["wt", "install"]);
+    assert!(wt.join("committed-ran").exists());
     assert!(!r.root.join("owner-wt").exists(), "{out}");
     assert!(!out.contains("is not read while"), "{out}");
     assert!(!r.ok(&r.main, &["doctor"]).contains("is not read while"));

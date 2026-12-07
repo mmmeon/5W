@@ -22,7 +22,8 @@ usage: 5w report <what happened> [--expected <what you expected>] [--no-last]
   confusing message — under .git/5w/reports/. It attaches the last failure 5W
   recorded (command, message, version) unless --no-last. Nothing is sent.
 
-  send opens a prefilled issue in a browser; --gh creates it with the gh CLI;
+  send opens a prefilled issue in a browser; --gh creates it with the gh CLI
+  (at a terminal only);
   --print only prints the URL (what an agent without a browser should use).
   Read the report first: it may quote task text or branch names.
 
@@ -314,7 +315,15 @@ fn send(d: &Path, args: &[String]) -> Res<()> {
         url_encode(&title),
         url_encode(body)
     );
+    // `gh` posts with the owner's credentials: only for a person at a terminal,
+    // never for a caller piping 5w's output (an agent let out of its sandbox
+    // for this command). The browser files nothing until a person submits it.
+    let person = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let sent = match mode {
+        Some("--gh") if !person => bail!(
+            "--gh posts with your gh login and needs a terminal; `5w report send {} --print` prints the issue URL to open",
+            args[0]
+        ),
         Some("--gh") => {
             let o = Command::new("gh")
                 .args([
@@ -350,10 +359,13 @@ fn send(d: &Path, args: &[String]) -> Res<()> {
                     .unwrap_or(false);
             if !opened {
                 println!("{url}");
-                println!(
-                    "(open that URL to file the issue; or `5w report send {} --gh`)",
-                    args[0]
-                );
+                match person {
+                    true => println!(
+                        "(open that URL to file the issue; or `5w report send {} --gh`)",
+                        args[0]
+                    ),
+                    false => println!("(open that URL to file the issue)"),
+                }
                 return Ok(());
             }
             println!("opened a prefilled issue for {repo} — submit it in the browser");

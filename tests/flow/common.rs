@@ -1406,3 +1406,32 @@ pub fn allowlist(r: &Repo, lines: &[&str]) {
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     std::fs::write(dir.join("repos"), text).unwrap();
 }
+
+/// `5w args` in a pseudo-terminal, stdin and stdout both terminals as a
+/// person's are (util-linux `script`; BSD's on macOS), with `path` as PATH
+/// when given: whether it succeeded, and what it printed.
+pub fn at_a_terminal(r: &Repo, cwd: &Path, args: &[&str], path: Option<&str>) -> (bool, String) {
+    let quote = |a: &str| format!("'{}'", a.replace('\'', r"'\''"));
+    let line: Vec<String> = std::iter::once(bin5w().as_str())
+        .chain(args.iter().copied())
+        .map(quote)
+        .collect();
+    let line = line.join(" ");
+    let mut c = Command::new("script");
+    match cfg!(target_os = "macos") {
+        true => c.args(["-q", "/dev/null", "sh", "-c", &line]),
+        false => c.args(["-qec", &line, "/dev/null"]),
+    };
+    c.current_dir(cwd).stdin(std::process::Stdio::null());
+    env(&mut c, &r.root);
+    if let Some(p) = path {
+        c.env("PATH", p);
+    }
+    let o = c.output().expect("script(1), for a pseudo-terminal");
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    (o.status.success(), out)
+}
