@@ -43,6 +43,72 @@ pub fn is_one_line(v: &str) -> bool {
     !v.chars().any(char::is_control)
 }
 
+/// A name `git check-ref-format --branch` accepts, read without running git: no
+/// leading `-` (an option to every git command it reaches), not `HEAD`, and a
+/// valid ref under `refs/heads/`.
+pub fn is_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name != "HEAD"
+        && name != "@"
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.ends_with('.')
+        && !name
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b" ~^:?*[\\".contains(&b))
+        && name
+            .split('/')
+            .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
+}
+
+/// Whether `value` may stand for `key` (an array key's entries one by one): every
+/// check `from_toml` makes of a string, so a config that does not parse is read
+/// for its names (`store::said`) by the same rules. The queue and archive are
+/// written, and the links file and the docs a brief cites are read: each a
+/// relative path inside the checkout and outside any `.git` (case aside: some
+/// filesystems ignore it), the queue's three never read as an option. The trunk
+/// reaches git as a branch name. Err: the refusal, `config: <key> ...`.
+pub fn valid_name(key: &str, value: &str) -> Res<()> {
+    let v = value;
+    if !is_one_line(v) && !free_text(key) {
+        bail!("config: {key} must not hold a control character: {v:?}");
+    }
+    let in_checkout = |p: &str| {
+        crate::util::stays_inside(p)
+            && !std::path::Path::new(p)
+                .components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    };
+    match key {
+        "file" | "archive" | "worktrees.links_file" if v.starts_with('-') || !in_checkout(v) => {
+            bail!(
+                "config: {key} must be a relative path inside the checkout, with no .. or .git and not starting with -: {v:?}"
+            )
+        }
+        "trunk" if !is_branch_name(v) => bail!(
+            "config: trunk must be a branch name git accepts (git check-ref-format --branch), not starting with -: {v:?}"
+        ),
+        "delegate.context" | "delegate.area_docs" if !in_checkout(v) => bail!(
+            "config: {key} must hold relative paths inside the checkout, with no .. or .git: {v:?}"
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the queue and its archive name one file, by their text (`./` and
+/// case aside): every write would put both documents in it.
+pub fn same_file(a: &str, b: &str) -> bool {
+    let parts = |p: &str| -> Vec<String> {
+        std::path::Path::new(p)
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect()
+    };
+    parts(a) == parts(b)
+}
+
 /// Keys whose text is prose or a command, never a ref, a path or refusal text:
 /// they may hold tabs and run to several lines. Every other string is one line.
 fn free_text(key: &str) -> bool {
@@ -553,12 +619,10 @@ impl Config {
             }
         }
         let mut c = Config::default();
+        // Every string, an array's entries too, judged by `valid_name`.
         let s = |v: &Val, k: &str| -> Res<String> {
             match v {
-                Val::Str(s) if !is_one_line(s) && !free_text(k) => Err(format!(
-                    "config: {k} must not hold a control character: {s:?}"
-                )),
-                Val::Str(s) => Ok(s.clone()),
+                Val::Str(s) => valid_name(k, s).map(|()| s.clone()),
                 _ => Err(format!("config: {k} must be a string")),
             }
         };
@@ -702,6 +766,12 @@ impl Config {
                 })
                 .collect::<Res<Vec<Lane>>>()?;
         }
+        if same_file(&c.file, &c.archive) {
+            bail!(
+                "config: file and archive must name two files, not both {:?}",
+                c.file
+            );
+        }
         if !c.lanes.iter().any(|l| l.name == c.default_lane) {
             let e = format!(
                 "config: default_lane {} is not a configured lane",
@@ -756,6 +826,55 @@ mod tests {
         assert_eq!(c.lane("legacy").unwrap().kind, LaneKind::Manual);
         assert_eq!(c.levels[&1], "tiny");
         assert_eq!(c.brief_footer.as_deref(), Some("line one\nline \"two\"\n"));
+    }
+
+    #[test]
+    fn branch_names_are_judged_as_git_judges_them() {
+        for name in [
+            "main",
+            "release/1.x",
+            "a-b_c",
+            "x@y",
+            "-main",
+            "--upload-pack=x",
+            "HEAD",
+            "@",
+            "",
+            "a..b",
+            "a@{1}",
+            "a.",
+            "a/.b",
+            ".a",
+            "a.lock",
+            "a/b.lock/c",
+            "a//b",
+            "/a",
+            "a/",
+            "a b",
+            "a~1",
+            "a^",
+            "a:b",
+            "a?",
+            "a*",
+            "a[b",
+            "a\\b",
+            "a\tb",
+        ] {
+            let git = std::process::Command::new("git")
+                .args(["check-ref-format", "--branch", name])
+                .output()
+                .unwrap()
+                .status
+                .success();
+            let ours = is_branch_name(name);
+            // git takes `-x` as a branch name, and `@` as the current branch's;
+            // 5w takes neither, on purpose.
+            if name.starts_with('-') || name == "@" {
+                assert!(!ours, "{name:?}");
+            } else {
+                assert_eq!(ours, git, "{name:?}");
+            }
+        }
     }
 
     #[test]

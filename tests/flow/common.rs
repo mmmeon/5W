@@ -101,6 +101,29 @@ impl Repo {
         out
     }
 
+    /// `cli`, killed after `secs` seconds: a run that would wait forever (on a
+    /// FIFO, say) fails the test instead of hanging the suite.
+    pub fn cli_within(&self, secs: u64, cwd: &Path, args: &[&str]) -> Output {
+        let mut c = Command::new(bin5w());
+        c.args(args)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        env(&mut c, &self.root);
+        let mut child = c.spawn().unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > end {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("5w {args:?} still running after {secs}s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.wait_with_output().unwrap()
+    }
+
     pub fn ok(&self, cwd: &Path, args: &[&str]) -> String {
         let o = self.cli(cwd, args);
         let out = format!(
@@ -173,6 +196,12 @@ impl Repo {
             .unwrap_or("")
             .to_string()
     }
+}
+
+/// Make a FIFO at `path`: opening it blocks until its other end is opened.
+pub fn mkfifo(path: &Path) {
+    let o = Command::new("mkfifo").arg(path).output().unwrap();
+    assert!(o.status.success(), "mkfifo {}: {o:?}", path.display());
 }
 
 /// Check `o` is a refusal — exit 1 and exactly one line on stderr — and return that line.

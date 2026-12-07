@@ -993,6 +993,93 @@ fn an_archive_into_a_missing_directory_creates_it_and_moves_the_row() {
 }
 
 #[test]
+fn a_queue_edit_through_a_symlinked_directory_is_refused_and_writes_nothing_there() {
+    // The archive's directory is missing on the trunk, and a link in the
+    // checkout stands in its place.
+    let r = Repo::new("archive-linked-dir");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml"))
+        .unwrap()
+        .replace("archive = \"DONE.md\"", "archive = \"docs/CLOSED.md\"");
+    std::fs::write(r.main.join(".5w.toml"), cfg).unwrap();
+    r.git(&r.main, &["commit", "-qam", "archive into docs"]);
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, r.main.join("docs")).unwrap();
+    let (head, tasks) = (r.git(&r.main, &["rev-parse", "main"]), r.tasks());
+    let err = r.refuses(&r.main, &["archive"]);
+    assert!(
+        err.contains("docs is a symlink; 5w writes docs/CLOSED.md only through real directories"),
+        "{err}"
+    );
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
+    assert_eq!(r.tasks(), tasks);
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+    // The queue itself in a directory the checkout swapped for a link: the
+    // edit lands neither there nor on the trunk.
+    let r = Repo::new("queue-linked-dir");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml"))
+        .unwrap()
+        .replace("file = \"TASKS.md\"", "file = \"q/TASKS.md\"");
+    std::fs::create_dir_all(r.main.join("q")).unwrap();
+    std::fs::write(r.main.join(".5w.toml"), cfg).unwrap();
+    r.git(&r.main, &["mv", "TASKS.md", "q/TASKS.md"]);
+    r.git(&r.main, &["commit", "-qam", "queue in q"]);
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::rename(r.main.join("q/TASKS.md"), outside.join("TASKS.md")).unwrap();
+    std::fs::remove_dir(r.main.join("q")).unwrap();
+    std::os::unix::fs::symlink(&outside, r.main.join("q")).unwrap();
+    let before = std::fs::read_to_string(outside.join("TASKS.md")).unwrap();
+    let head = r.git(&r.main, &["rev-parse", "main"]);
+    let err = r.refuses(&r.main, &["add", "x"]);
+    assert!(
+        err.contains("q is a symlink; 5w writes q/TASKS.md only through real directories"),
+        "{err}"
+    );
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
+    assert_eq!(
+        std::fs::read_to_string(outside.join("TASKS.md")).unwrap(),
+        before
+    );
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+}
+
+#[test]
+fn a_fifo_or_symlink_for_the_lock_or_the_missed_marker_is_refused_not_waited_on() {
+    let r = Repo::new("lock-fifo");
+    let lock = r.main.join(".git/5w.lock");
+    let _ = std::fs::remove_file(&lock);
+    let head = r.git(&r.main, &["rev-parse", "main"]);
+    mkfifo(&lock);
+    let err = refusal(&r.cli_within(10, &r.main, &["add", "x"]), &["add", "x"]);
+    assert!(
+        err.contains("5w.lock is not a regular file") && err.contains("(`rm "),
+        "{err}"
+    );
+    std::fs::remove_file(&lock).unwrap();
+    let outside = r.root.join("outside-lock");
+    std::os::unix::fs::symlink(&outside, &lock).unwrap();
+    let err = r.refuses(&r.main, &["add", "x"]);
+    assert!(
+        err.contains("5w.lock is a symlink; 5w does not write through one — remove it (`rm "),
+        "{err}"
+    );
+    assert!(!outside.exists());
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
+    std::fs::remove_file(&lock).unwrap();
+
+    // The missed-archive marker: read by doctor and every queue command.
+    mkfifo(&r.main.join(".git/5w-missed-main"));
+    for cmd in [&["doctor"][..], &["ready"], &["add", "y"]] {
+        let o = r.cli_within(10, &r.main, cmd);
+        assert!(o.status.success(), "{cmd:?}: {o:?}");
+    }
+}
+
+#[test]
 fn an_archive_that_cannot_write_the_archive_file_writes_nothing() {
     let r = Repo::new("archive-unwritable");
     r.ok(&r.main, &["add", "first"]);

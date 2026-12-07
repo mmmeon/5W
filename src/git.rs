@@ -1277,6 +1277,12 @@ pub fn hooks_dir(dir: &Path) -> Option<String> {
     )
 }
 
+/// `core.hooksPath` as configured, `~` expanded and nothing resolved: unlike
+/// `hooks_dir`, which follows a symlink on the way and so hides it. None: unset.
+pub fn hooks_path_config(dir: &Path) -> Option<String> {
+    opt(dir, &["config", "--type=path", "--get", "core.hooksPath"]).filter(|s| !s.is_empty())
+}
+
 /// The root of the worktree `dir` stands in; `None` outside one.
 pub fn toplevel(dir: &Path) -> Option<String> {
     opt(dir, &["rev-parse", "--show-toplevel"])

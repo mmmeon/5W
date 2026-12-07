@@ -1785,7 +1785,7 @@ fn judge_row(
 
 // --- the hook ----------------------------------------------------------------------------
 
-use crate::upkeep::{HOOK_MARK, hook_path, hook_script};
+use crate::upkeep::{HOOK_MARK, HookAt, hook_script};
 
 /// A server installing its hook over a broken trunk config: say what it will take.
 fn broken_note(repo: &Repo, trunk: &str) {
@@ -1829,8 +1829,13 @@ pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
     {
         return Err(e.clone());
     }
-    let path = hook_path(repo, kind)?;
-    let ours = std::fs::read_to_string(&path).map(|s| s.contains(HOOK_MARK));
+    let hook = HookAt::new(repo, kind)?;
+    let path = &hook.path;
+    // In a checkout, a link at the hook or on the way to it is refused before
+    // it is read, so nothing is read, written or removed through it.
+    hook.judge()?;
+    let text = hook.read();
+    let ours = text.as_deref().map(|s| s.contains(HOOK_MARK));
     let rerun = |sub: &str| {
         crate::writable::command_line(
             &repo.cfg.cmd_tasks,
@@ -1840,33 +1845,24 @@ pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
     use crate::writable::{Part, require};
     match args.first().map(|s| s.as_str()) {
         Some("install") => {
+            let script = hook_script(repo, kind);
             match ours {
-                Ok(true)
-                    if std::fs::read_to_string(&path).ok().as_deref()
-                        == Some(hook_script(repo, kind).as_str()) =>
-                {
+                Some(true) if text.as_deref() == Some(script.as_str()) => {
                     let trunk = pin_trunk(repo, kind)?;
                     broken_note(repo, &trunk);
                     println!("hook: already installed at {}", path.display());
                     return Ok(());
                 }
-                Ok(true) => {} // ours, from another version: rewrite it
-                Ok(false) => bail!(
+                Some(true) => {} // ours, from another version: rewrite it
+                Some(false) => bail!(
                     "{} exists and is not ours; call 5w from it instead (see `5w hook` in the README)",
                     path.display()
                 ),
-                Err(_) => {}
+                None => {}
             }
             require(repo, &[Part::Path(path.clone())], &rerun("install"))?;
-            if let Some(d) = path.parent() {
-                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-            }
-            let script = hook_script(repo, kind);
-            std::fs::write(&path, script).map_err(|e| e.to_string())?;
+            hook.write(&script)?;
             let trunk = pin_trunk(repo, kind)?;
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| e.to_string())?;
             // Named by the trunk the hook judges: the pin just written wins over
             // what the broken config says.
             broken_note(repo, &trunk);
@@ -1874,15 +1870,15 @@ pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
             Ok(())
         }
         Some("uninstall") => match ours {
-            Ok(true) => {
-                let dir = path.parent().unwrap_or(&path).to_path_buf();
+            Some(true) => {
+                let dir = path.parent().unwrap_or(path).to_path_buf();
                 require(repo, &[Part::Path(dir)], &rerun("uninstall"))?;
-                std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+                std::fs::remove_file(path).map_err(|e| e.to_string())?;
                 println!("hook: removed {}", path.display());
                 Ok(())
             }
-            Ok(false) => bail!("{} is not ours; leaving it", path.display()),
-            Err(_) => {
+            Some(false) => bail!("{} is not ours; leaving it", path.display()),
+            None => {
                 println!("hook: none installed");
                 Ok(())
             }

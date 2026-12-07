@@ -154,9 +154,10 @@ pub(crate) fn restore_refusal(
 
 /// A name a trunk config that `from_toml` refuses gives `key` (the trunk, the
 /// queue's file and archive, the commit prefix), read as the config reads it: the
-/// last string `kv` gives it. One holding a control character, which no config
-/// takes, names nothing: the newest config on `tip`'s first-parent line whose
-/// value is one line says it instead. None: neither says one.
+/// last string `kv` gives it. One that no config takes (`config::valid_name`: a
+/// control character, a queue outside the checkout or in `.git`, a trunk git
+/// would read as an option) names nothing: the newest config on `tip`'s
+/// first-parent line whose value passes says it instead. None: neither says one.
 pub(crate) fn said(
     dir: &Path,
     kv: &[(String, Val)],
@@ -169,13 +170,14 @@ pub(crate) fn said(
             _ => None,
         })
     };
+    let valid = |v: &str| crate::config::valid_name(key, v).is_ok();
     let v = last(kv)?;
-    if crate::config::is_one_line(&v) {
+    if valid(&v) {
         return Some(v);
     }
     let says = |t: &str| crate::config::parse_toml(t).ok().map(|kv| last(&kv));
     let text = last_config_where(dir, tip?, |t| {
-        says(t).is_some_and(|v| v.as_deref().is_none_or(crate::config::is_one_line))
+        says(t).is_some_and(|v| v.as_deref().is_none_or(valid))
     })?;
     says(&text).flatten()
 }
@@ -197,10 +199,19 @@ pub(crate) fn broken_names(dir: &Path, text: &str, tip: Option<&str>) -> Config 
         .unwrap_or_default();
     let said = |key: &str| said(dir, &kv, tip, key);
     let d = Config::default();
+    let (mut file, mut archive) = (
+        said("file").unwrap_or(d.file.clone()),
+        said("archive").unwrap_or(d.archive.clone()),
+    );
+    // Each from a different config, or one beside a default, the two can name
+    // one file, which no config takes: both are the defaults then.
+    if crate::config::same_file(&file, &archive) {
+        (file, archive) = (d.file.clone(), d.archive.clone());
+    }
     Config {
         trunk: said("trunk"),
-        file: said("file").unwrap_or(d.file.clone()),
-        archive: said("archive").unwrap_or(d.archive.clone()),
+        file,
+        archive,
         commit_prefix: said("commit_prefix").unwrap_or(d.commit_prefix.clone()),
         ..d
     }
@@ -715,12 +726,23 @@ struct Lock(#[allow(dead_code)] fs::File);
 
 fn lock(repo: &Repo) -> Res<Lock> {
     let path = repo.common.join("5w.lock");
-    let f = fs::OpenOptions::new()
+    // A symlink, FIFO or device in its place is refused before the open: a FIFO
+    // would block it. Another 5w may create the file meanwhile, so the open
+    // still creates; something swapped in between the two is the race
+    // `util::read_nofollow` names.
+    crate::util::plain_file(&path)?;
+    let f = crate::util::write_options()
         .create(true)
         .truncate(false)
-        .write(true)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        bail!(
+            "{} is not a regular file — remove it (`rm {}`)",
+            path.display(),
+            path.display()
+        );
+    }
     f.lock()
         .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
     Ok(Lock(f))
@@ -830,6 +852,7 @@ fn begin(repo: &Repo) -> Res<(Lock, String, Option<PathBuf>, Copies, Copies)> {
     for name in [&repo.cfg.file, &repo.cfg.archive] {
         refuse_link(repo, checkout.as_deref(), &old, name)?;
         if let Some(w) = checkout.as_deref() {
+            crate::util::refuse_linked_dirs(w, name)?;
             refuse_working_link(repo, w, &old, name)?;
         }
     }
@@ -1053,11 +1076,11 @@ fn missed_path(repo: &Repo) -> PathBuf {
 /// earliest `old` of a marker already there.
 fn record_missed(repo: &Repo, old: &str, new: &str) {
     let path = missed_path(repo);
-    let first = fs::read_to_string(&path)
+    let first = crate::util::read_nofollow(&path)
         .ok()
         .and_then(|t| t.split_whitespace().next().map(String::from))
         .filter(|f| f.bytes().all(|b| b.is_ascii_hexdigit()) && !f.is_empty());
-    let _ = fs::write(
+    let _ = crate::util::write_file(
         &path,
         format!("{} {new}\n", first.as_deref().unwrap_or(old)),
     );
@@ -1086,7 +1109,7 @@ pub enum Missed {
 /// commits themselves archived reads as the miss; any write or `lint --staged`
 /// with the checkout caught up clears it first.
 pub fn missed_marker(repo: &Repo) -> Option<Missed> {
-    let text = fs::read_to_string(missed_path(repo)).ok()?;
+    let text = crate::util::read_nofollow(&missed_path(repo)).ok()?;
     let mut shas = text.split_whitespace();
     let (Some(from), Some(last)) = (shas.next(), shas.next()) else {
         return Some(Missed::Stale);
@@ -1880,6 +1903,10 @@ struct Tmp {
     /// The target's file name.
     file: String,
     name: String,
+    /// The checkout `name` is relative to.
+    root: PathBuf,
+    /// The target's mode, kept by the new file.
+    mode: Option<fs::Permissions>,
 }
 
 /// Temporary files are named `5w-write-<pid>-<n>-<file>` in the git dir when it
@@ -1907,7 +1934,10 @@ impl Pending {
                     c.name
                 )
             };
-            let target = resolve(&w.join(&c.name));
+            // Never through a symlink: `begin` refused one in the file's place,
+            // and a directory on the way is refused here, where it is written.
+            crate::util::refuse_linked_dirs(w, &c.name)?;
+            let target = w.join(&c.name);
             if target.is_dir() {
                 bail!("{}", fail(&"a directory is in its place"));
             }
@@ -1942,11 +1972,10 @@ impl Pending {
                 target,
                 file,
                 name: c.name.clone(),
+                root: w.to_path_buf(),
+                mode: mode.clone(),
             });
-            fs::write(&at, nw).map_err(|e| fail(&e))?;
-            if let Some(mode) = mode {
-                fs::set_permissions(&at, mode).map_err(|e| fail(&e))?;
-            }
+            write_new(&at, nw.as_bytes(), mode).map_err(|e| fail(&e))?;
         }
         Ok(p)
     }
@@ -1977,14 +2006,22 @@ impl Pending {
 
 impl Tmp {
     fn place(&self) -> std::io::Result<()> {
-        let r = match rename(&self.at, &self.target) {
+        // `prepare` judged the directories on the way before the commit; judge
+        // them again just before the rename. That narrows the window in which a
+        // directory swapped for a symlink moves the file elsewhere, it does not
+        // close it: only a rename relative to an open directory would.
+        let r = crate::util::refuse_linked_dirs(&self.root, &self.name)
+            .map_err(std::io::Error::other)
+            .and_then(|()| rename(&self.at, &self.target));
+        let r = match r {
             // One filesystem bind-mounted twice shares a device id yet refuses
             // the rename: copy beside the target and rename that.
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices && self.at != self.beside => {
                 if let Some(dir) = self.beside.parent() {
                     remove_stale(dir, &format!(".{}.{TMP}", self.file), "", 2);
                 }
-                let r = fs::copy(&self.at, &self.beside)
+                let r = fs::read(&self.at)
+                    .and_then(|b| write_new(&self.beside, &b, self.mode.clone()))
                     .and_then(|_| rename(&self.beside, &self.target));
                 if r.is_err() {
                     let _ = fs::remove_file(&self.beside);
@@ -2023,17 +2060,17 @@ impl Drop for Pending {
     }
 }
 
-/// Where a write to `path` lands: through a symlink, dangling or not, to the
-/// file it names, as a plain write would go.
-fn resolve(path: &Path) -> PathBuf {
-    let mut p = path.to_path_buf();
-    for _ in 0..40 {
-        match fs::read_link(&p) {
-            Ok(to) => p = p.parent().map_or(to.clone(), |d| d.join(&to)),
-            Err(_) => break,
-        }
+/// Write a temporary file that must not be there yet: never through a symlink
+/// someone left in its place, its mode (`mode`) set on the open file rather
+/// than by a path that could be swapped for a link meanwhile.
+fn write_new(path: &Path, bytes: &[u8], mode: Option<fs::Permissions>) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = crate::util::write_options().create_new(true).open(path)?;
+    f.write_all(bytes)?;
+    match mode {
+        Some(m) => f.set_permissions(m),
+        None => Ok(()),
     }
-    p
 }
 
 /// Remove the temporary files a killed run left in `dir`: exactly

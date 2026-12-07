@@ -224,24 +224,28 @@ fn init(repo: &Repo) -> Res<()> {
     let p = checkout.as_ref().unwrap_or(&repo.primary);
     let mut created = Vec::new();
     let cfg = p.join(store::CONFIG_FILE);
+    let tf = p.join(&repo.cfg.file);
+    let proto = p.join("PROTOCOL.md");
+    // Judged before anything is written: nothing goes through a symlink.
+    util::refuse_linked_dirs(p, &repo.cfg.file)?;
+    for f in [&cfg, &tf, &proto] {
+        util::refuse_link(f)?;
+    }
     if !cfg.exists() {
-        std::fs::write(
+        util::write_file(
             &cfg,
             TEMPLATE_CONFIG
                 .replace("{trunk}", &trunk)
                 .replace("{version}", upkeep::VERSION),
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         created.push(store::CONFIG_FILE.to_string());
     }
-    let tf = p.join(&repo.cfg.file);
     if !tf.exists() {
-        std::fs::write(&tf, TEMPLATE_TASKS).map_err(|e| e.to_string())?;
+        util::write_file(&tf, TEMPLATE_TASKS)?;
         created.push(repo.cfg.file.clone());
     }
-    let proto = p.join("PROTOCOL.md");
     if !proto.exists() {
-        std::fs::write(&proto, upkeep::protocol_text()).map_err(|e| e.to_string())?;
+        util::write_file(&proto, upkeep::protocol_text())?;
         created.push("PROTOCOL.md".to_string());
     }
     if created.is_empty() {

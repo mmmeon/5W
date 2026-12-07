@@ -37,6 +37,13 @@ pub fn dir() -> Option<PathBuf> {
     Some(PathBuf::from(common).join("5w"))
 }
 
+/// Refuse a symlink in place of `d` or its reports directory: a report written,
+/// read or removed through one lands wherever it points.
+pub(crate) fn refuse_linked(d: &Path) -> Res<()> {
+    crate::util::refuse_link(d)?;
+    crate::util::refuse_link(&d.join("reports"))
+}
+
 fn now() -> (u64, String) {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -78,7 +85,7 @@ fn environment() -> String {
 /// Record a failure for a later report. Best effort: never fails the command.
 pub fn record_failure(args: &[String], message: &str) {
     let Some(d) = dir() else { return };
-    if fs::create_dir_all(&d).is_err() {
+    if refuse_linked(&d).is_err() || fs::create_dir_all(&d).is_err() {
         return;
     }
     let (_, stamp) = now();
@@ -88,7 +95,7 @@ pub fn record_failure(args: &[String], message: &str) {
         quoted.join(" "),
         message.trim_end()
     );
-    let _ = fs::write(d.join("last-failure.md"), body);
+    let _ = crate::util::write_file(&d.join("last-failure.md"), body);
 }
 
 /// Install a panic hook that records the crash and says how to report it.
@@ -119,6 +126,8 @@ pub fn reports(d: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = fs::read_dir(d.join("reports"))
         .map(|rd| {
             rd.flatten()
+                // Only files: a symlink here would show or send what it points at.
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|x| x == "md"))
                 .collect()
@@ -165,6 +174,7 @@ pub fn run(args: &[String]) -> Res<()> {
     let Some(d) = dir() else {
         bail!("5w report keeps reports in the repository's .git — run it inside one")
     };
+    refuse_linked(&d)?;
     let sub = args.first().map(|s| s.as_str());
     if let Some(cmd @ ("list" | "ls" | "show" | "rm" | "send")) = sub {
         let rest = &args[1..];
@@ -196,7 +206,7 @@ pub fn run(args: &[String]) -> Res<()> {
                 println!("(no reports)");
             }
             for (i, p) in all.iter().enumerate() {
-                let text = fs::read_to_string(p).unwrap_or_default();
+                let text = crate::util::read_nofollow(p).unwrap_or_default();
                 let sent = if text.contains("\nSent: ") {
                     " (sent)"
                 } else {
@@ -209,7 +219,7 @@ pub fn run(args: &[String]) -> Res<()> {
         Some("show") => {
             print!(
                 "{}",
-                fs::read_to_string(pick(&d, args.get(1))?).map_err(|e| e.to_string())?
+                crate::util::read_nofollow(&pick(&d, args.get(1))?).map_err(|e| e.to_string())?
             );
             Ok(())
         }
@@ -251,7 +261,8 @@ fn create(d: &Path, args: &[String]) -> Res<()> {
         body += &format!("\n## Expected\n\n{e}\n");
     }
     let last = d.join("last-failure.md");
-    if attach_last && let Ok(l) = fs::read_to_string(&last) {
+    // Never through a symlink: the record would quote what it points at.
+    if attach_last && let Ok(l) = crate::util::read_nofollow(&last) {
         body += &format!("\n## Last failure 5w recorded\n\n{l}");
     }
     body += &format!("\n## Environment\n\n{}- reported: {stamp}\n", environment());
@@ -268,7 +279,14 @@ fn create(d: &Path, args: &[String]) -> Res<()> {
         path = rdir.join(format!("{secs}-{nanos:09}-{k}.md"));
         k += 1;
     }
-    fs::write(&path, &body).map_err(|e| e.to_string())?;
+    {
+        use std::io::Write;
+        crate::util::write_options()
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(body.as_bytes()))
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
     let n = reports(d)
         .iter()
         .position(|p| *p == path)
@@ -283,7 +301,7 @@ fn create(d: &Path, args: &[String]) -> Res<()> {
 
 fn send(d: &Path, args: &[String]) -> Res<()> {
     let path = pick(d, args.first())?;
-    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = crate::util::read_nofollow(&path).map_err(|e| e.to_string())?;
     let repo = std::env::var("FIVEW_ISSUES").unwrap_or_else(|_| DEFAULT_REPO.to_string());
     let title = title_of(&text);
     let body = text
@@ -344,6 +362,6 @@ fn send(d: &Path, args: &[String]) -> Res<()> {
         Some(m) => bail!("unknown send mode {m} (--gh or --print)"),
     };
     let (_, stamp) = now();
-    let _ = fs::write(&path, format!("{text}\nSent: {stamp} {sent}\n"));
+    let _ = crate::util::write_file(&path, format!("{text}\nSent: {stamp} {sent}\n"));
     Ok(())
 }

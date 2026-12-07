@@ -111,7 +111,9 @@ submit, a rejection and a re-submit move no branch and cost no queue commit.
   every field either side changed (a close wins over edits made while open), and a row both sides
   added under one id is renumbered past both sides' highest id; any other change in a merge is a queue
   edit inside it.
-  Branches carry no queue changes. Both are plain files, never symlinks — on the trunk or in its checkout.
+  Branches carry no queue changes. Both are plain files, never symlinks — on the trunk or in its checkout —
+  and no directory on the way to either is a symlink. Each is a relative path inside the checkout, with
+  no `..` and no `.git` component, not starting with `-`, and the two are different files.
 - Message: `chore(tasks): <verb> #<id>` — `add`, `accept`, `close`, `reopen`, `unarchive`, and
   `submit` or `reject` where a queue edited by hand carries them; the commit changes no other row.
 - Several edits may share one commit (`5w batch`), each row edited at most once in it. Its subject

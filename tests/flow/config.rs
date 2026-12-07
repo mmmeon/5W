@@ -354,6 +354,184 @@ fn a_config_value_with_a_control_character_is_a_one_line_refusal_naming_its_key(
 }
 
 #[test]
+fn a_file_archive_trunk_or_doc_outside_the_checkout_or_read_as_an_option_is_refused() {
+    let r = Repo::new("config-names");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let at = |line: &str| cfg.lines().position(|l| l == line).unwrap() + 1;
+    let docs = "area_docs = [\"README.md\", \"DESIGN.md\"]";
+    for (line, bad, key) in [
+        ("file = \"TASKS.md\"", "file = \"/tmp/TASKS.md\"", "file"),
+        ("file = \"TASKS.md\"", "file = \"../TASKS.md\"", "file"),
+        ("file = \"TASKS.md\"", "file = \"q/../../TASKS.md\"", "file"),
+        ("file = \"TASKS.md\"", "file = \"-TASKS.md\"", "file"),
+        (
+            "archive = \"DONE.md\"",
+            "archive = \"/tmp/DONE.md\"",
+            "archive",
+        ),
+        (
+            "archive = \"DONE.md\"",
+            "archive = \"../DONE.md\"",
+            "archive",
+        ),
+        (
+            "archive = \"DONE.md\"",
+            "archive = \"--output=DONE.md\"",
+            "archive",
+        ),
+        (
+            "file = \"TASKS.md\"",
+            "file = \".git/hooks/pre-push\"",
+            "file",
+        ),
+        ("file = \"TASKS.md\"", "file = \".GIT/commondir\"", "file"),
+        (
+            "archive = \"DONE.md\"",
+            "archive = \"./.git/config.worktree\"",
+            "archive",
+        ),
+        (
+            "archive = \"DONE.md\"",
+            "archive = \"sub/.Git/DONE.md\"",
+            "archive",
+        ),
+        (
+            "links_file = \".worktree-links\"",
+            "links_file = \"../links\"",
+            "worktrees.links_file",
+        ),
+        (
+            "links_file = \".worktree-links\"",
+            "links_file = \"/etc/passwd\"",
+            "worktrees.links_file",
+        ),
+        (
+            "links_file = \".worktree-links\"",
+            "links_file = \".git/config\"",
+            "worktrees.links_file",
+        ),
+        (
+            "links_file = \".worktree-links\"",
+            "links_file = \"-links\"",
+            "worktrees.links_file",
+        ),
+        ("trunk = \"main\"", "trunk = \"-main\"", "trunk"),
+        ("trunk = \"main\"", "trunk = \"--upload-pack=x\"", "trunk"),
+        ("trunk = \"main\"", "trunk = \"ma..in\"", "trunk"),
+        ("trunk = \"main\"", "trunk = \"ma in\"", "trunk"),
+        (
+            "context = []",
+            "context = [\"../outside.md\"]",
+            "delegate.context",
+        ),
+        ("context = []", "context = [\"/etc/\"]", "delegate.context"),
+        (
+            "context = []",
+            "context = [\".git/config\"]",
+            "delegate.context",
+        ),
+        (
+            docs,
+            "area_docs = [\"README.md\", \"../x.md\"]",
+            "delegate.area_docs",
+        ),
+    ] {
+        std::fs::write(r.main.join(".5w.toml"), cfg.replace(line, bad)).unwrap();
+        let want = format!("config line {}: {key} must ", at(line));
+        for cmd in [&["ready"][..], &["doctor"], &["add", "x"]] {
+            let err = r.refuses(&r.main, cmd);
+            assert!(err.contains(&want), "{bad} {cmd:?}: {want:?} in {err:?}");
+        }
+    }
+    // Inside the checkout, a directory included, they read as before.
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace("archive = \"DONE.md\"", "archive = \"./docs/DONE.md\"")
+            .replace("context = []", "context = [\"plan/\", \"./x.md\"]"),
+    )
+    .unwrap();
+    r.ok(&r.main, &["ready"]);
+
+    // init writes nothing into .git for a config that names a file there.
+    for (n, name) in [
+        ".git/hooks/pre-push",
+        ".git/commondir",
+        ".Git/config.worktree",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Repo::uninit(&format!("config-init-dot-git-{n}"), "main");
+        let hooks = std::fs::read_dir(r.main.join(".git/hooks"))
+            .unwrap()
+            .count();
+        std::fs::write(r.main.join(".5w.toml"), format!("file = \"{name}\"\n")).unwrap();
+        let err = r.refuses(&r.main, &["init"]);
+        assert!(
+            err.contains("file must be a relative path"),
+            "{name}: {err}"
+        );
+        let at = r.main.join(name.replacen(".Git", ".git", 1));
+        assert!(!at.exists(), "{name}: written");
+        assert_eq!(
+            std::fs::read_dir(r.main.join(".git/hooks"))
+                .unwrap()
+                .count(),
+            hooks,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_queue_and_archive_naming_one_file_is_refused() {
+    let r = Repo::new("config-file-is-archive");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    for bad in ["archive = \"TASKS.md\"", "archive = \"./tasks.md\""] {
+        std::fs::write(
+            r.main.join(".5w.toml"),
+            cfg.replace("archive = \"DONE.md\"", bad),
+        )
+        .unwrap();
+        for cmd in [&["ready"][..], &["add", "x"]] {
+            let err = r.refuses(&r.main, cmd);
+            assert!(
+                err.contains("file and archive must name two files"),
+                "{bad} {cmd:?}: {err}"
+            );
+        }
+    }
+
+    // Committed on the trunk, the queue named by the broken config and the
+    // archive by none that passes (so the default, the same file): a repair
+    // reads the defaults for both, and the edit lands in the queue.
+    let r = Repo::new("config-file-is-archive-committed");
+    r.ok(&r.main, &["add", "first"]);
+    let cfg = cfg
+        .replace("file = \"TASKS.md\"", "file = \"DONE.md\"")
+        .replace("archive = \"DONE.md\"", "archive = \"../DONE.md\"");
+    std::fs::write(r.main.join(".5w.toml"), cfg).unwrap();
+    r.git(
+        &r.main,
+        &["commit", "-qam", "break the config", "--no-verify"],
+    );
+    let head = r.git(&r.main, &["rev-parse", "main"]);
+    let out = r.ok(&r.main, &["add", "more"]);
+    assert!(out.contains(".5w.toml on main is broken"), "{out}");
+    assert_ne!(r.git(&r.main, &["rev-parse", "main"]), head);
+    assert!(
+        r.git(&r.main, &["show", "main:TASKS.md"]).contains("more"),
+        "{out}"
+    );
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    let ready = r.cli(&r.main, &["ready"]);
+    assert!(
+        !String::from_utf8_lossy(&ready.stderr).contains("duplicate ids"),
+        "{ready:?}"
+    );
+}
+
+#[test]
 fn a_committed_config_value_with_a_control_character_is_read_by_the_last_one_line_value() {
     // The last: every config since the rename is broken too (a key this 5w does
     // not know), so the last that reads still says TASKS.md.
@@ -565,4 +743,94 @@ fn a_main_git_directory_that_names_another_common_directory_is_refused() {
         "{err}"
     );
     assert!(!marker.exists());
+}
+
+#[test]
+fn a_committed_name_outside_the_checkout_or_read_as_an_option_is_never_used_by_a_repair() {
+    // Committed on the trunk, so queue commands and ship open in repair mode and
+    // read the broken config's names: one 5w refuses is read as the last config
+    // whose value passes says it (here the default's DONE.md and main).
+    for (n, bad) in [
+        "archive = \"{outside}/sub/DONE.md\"",
+        "archive = \"../outside/DONE.md\"",
+        "archive = \".git/DONE.md\"",
+        "file = \"../outside/TASKS.md\"",
+        "trunk = \"--output={outside}/pwned\"",
+        "trunk = \"-main\"",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Repo::new(&format!("config-bad-name-committed-{n}"));
+        let outside = r.root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let bad = bad.replace("{outside}", &outside.display().to_string());
+        let key = bad.split(' ').next().unwrap();
+        r.ok(&r.main, &["add", "first"]);
+        r.ok(&r.main, &["add", "code"]);
+        r.ok(&r.main, &["wt", "new", "f/code"]);
+        let o = r.cli(&r.main, &["wt", "path", "f/code"]);
+        let wt = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+        r.commit_in(&wt, "code.txt", "x\n");
+        r.ok(&r.main, &["submit", "2", "f/code"]);
+        let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+        let line = cfg
+            .lines()
+            .find(|l| l.starts_with(&format!("{key} = ")))
+            .unwrap();
+        std::fs::write(r.main.join(".5w.toml"), cfg.replace(line, &bad)).unwrap();
+        r.git(
+            &r.main,
+            &["commit", "-qam", "break the config", "--no-verify"],
+        );
+        let trace = r.root.join("trace");
+        let run = |args: &[&str]| {
+            let mut c = Command::new(bin5w());
+            c.args(args).current_dir(&r.main);
+            env(&mut c, &r.root);
+            c.env("GIT_TRACE", &trace);
+            let o = c.output().unwrap();
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        };
+        let outs: Vec<_> = [
+            &["ready"][..],
+            &["done", "1", "--self"],
+            &["archive"],
+            &["add", "more"],
+            &["accept", "2"],
+            &["ship", "f/code", "--sync"],
+        ]
+        .map(|cmd| (cmd, run(cmd)))
+        .into();
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            0,
+            "{bad}: written outside"
+        );
+        assert!(!r.main.join(".git/DONE.md").exists(), "{bad}");
+        let git = std::fs::read_to_string(&trace).unwrap();
+        assert!(
+            !git.contains("outside") && !git.contains(".git/DONE.md") && !git.contains(" -main"),
+            "{bad}: reached git:\n{git}"
+        );
+        for (cmd, out) in &outs {
+            assert!(
+                out.contains(".5w.toml on main is broken"),
+                "{bad} {cmd:?}: {out}"
+            );
+        }
+        // The row went where the last config that passes keeps it.
+        assert!(
+            r.git(&r.main, &["show", "main:DONE.md"]).contains("first"),
+            "{bad}"
+        );
+        assert!(
+            r.git(&r.main, &["show", "main:TASKS.md"]).contains("more"),
+            "{bad}"
+        );
+    }
 }
