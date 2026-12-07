@@ -37,6 +37,11 @@ kind = "decision"
 refuse = "a decision only the owner can make. The reasoning belongs in QUESTIONS.md."
 
 [worktrees]
+# Hardened (an allowlist in ~/.config/5w/repos), these four are read from git config instead:
+#   git config 5w.worktreeRoot ../ara-wt
+#   git config 5w.install 'SHARP_IGNORE_GLOBAL_LIBVIPS=1 pnpm install --prefer-offline'
+#   git config 5w.installMarker pnpm-lock.yaml
+#   git config --add 5w.link <pattern>    # a line of .worktree-links each
 root = "../ara-wt"
 links_file = ".worktree-links"
 # sharp prefers a system libvips and then tries to compile — client/FINDINGS.md #638.

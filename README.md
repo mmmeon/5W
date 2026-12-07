@@ -72,6 +72,21 @@ any other in one line naming the file — so a `.git` planted in a directory the
 or a gitfile naming one, is refused rather than used. Without the file every repository is allowed,
 as before. Write it by hand: no 5w command writes it, `init` included.
 
+While the file exists 5w is also *hardened*: the worktree settings that pick where it writes and
+what it runs are read only from the repository's own `.git/config`, which the owner keeps — never
+from `.5w.toml`, which a branch landed with `ship --force` can change, nor from the links file in
+the checkout, which the caller edits. `git config 5w.worktreeRoot <dir>` (in place of
+`worktrees.root`), `git config 5w.install <command>` and `git config 5w.installMarker <file>` (in
+place of `worktrees.install` and `install_marker`), and `git config --add 5w.link <pattern>`, a
+value each, in place of the lines of `.worktree-links`. The root, wherever it comes from (the
+default `../<repo>-wt`, `5w.worktreeRoot`, `$FIVEW_WT_ROOT`), must then be a directory directly
+inside the repository's parent directory — `..` taken by name, then symlinks resolved — and not
+the repository itself; any other is refused in one line naming the fix. A `.5w.toml` or links file
+that still sets one of these, with git config not setting it, gets one line (from `wt new`, `wt add`,
+`wt link`, `wt install`, and as a `doctor` note) naming the `git config` command. No 5w command
+writes these keys, `init` and `wt setup` included. Without the allowlist they are not read, and
+`.5w.toml` and the links file work as described below.
+
 ## The file
 
 ```
@@ -1106,7 +1121,11 @@ on the trunk: a task submitted a day after the work was finished is measured fro
 
 Worktrees go in `worktrees.root` (default `../<repo>-wt`, or `$FIVEW_WT_ROOT`, ignored when empty); a relative root,
 from either, is read from the primary checkout whatever directory 5w runs in (a subdirectory, another
-worktree), and its `..` is resolved as written (symlinks are kept) so every path 5w prints is clean. `.worktree-links`
+worktree), and its `..` is resolved as written (symlinks are kept) so every path 5w prints is clean.
+A root that is the repository itself, or `/`, is refused. Hardened (an allowlist in
+`~/.config/5w/repos`, above), the root, the install command and the link list come from git config
+instead (`5w.worktreeRoot`, `5w.install`, `5w.installMarker`, `5w.link`) and the root must sit
+beside the repository. `.worktree-links`
 lists gitignored paths or globs to symlink in from the primary — `.env`, a dev database, large
 samples. **Links are shared, not copied**; a branch that must change one copies it. Globs expand
 file by file so a directory with tracked content is never shadowed. A link is local by

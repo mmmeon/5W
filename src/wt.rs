@@ -58,8 +58,16 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         return dispatch(repo, cmd, rest);
     }
     let (judged, note) = crate::lint::under_committed_rules(repo);
-    crate::lint::hold_note(note);
-    crate::lint::noted(dispatch(judged.as_ref().unwrap_or(repo), cmd, rest))
+    let repo = judged.as_ref().unwrap_or(repo);
+    // Said as the uncommitted config is: before the first change, or on the refusal's line.
+    let moved = matches!(cmd.as_str(), "new" | "add" | "link" | "install")
+        .then(|| moved_note(repo))
+        .flatten();
+    crate::lint::hold_note(match (note, moved) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    });
+    crate::lint::noted(dispatch(repo, cmd, rest))
 }
 
 fn dispatch(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
@@ -204,7 +212,8 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     if !git::branch_exists(&repo.primary, &parent) {
         bail!("parent branch {parent} does not exist");
     }
-    let dir = repo.wt_root().join(slug(&branch));
+    let root = repo.wt_root()?;
+    let dir = root.join(slug(&branch));
     if dir.exists() {
         bail!("{} already exists", dir.display());
     }
@@ -213,7 +222,7 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     if !args.iter().any(|a| a == "--from") {
         args.extend(["--from".to_string(), parent.clone()]);
     }
-    writable::require(repo, &adding(repo), &rerun(repo, "new", &args))?;
+    writable::require(repo, &adding(repo, &root), &rerun(repo, "new", &args))?;
     crate::lint::say_note();
     // Branch off the parent's tip and record the lineage git-town reads. Not
     // `git town append`: that moves the current worktree onto the child.
@@ -232,7 +241,7 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
             "feature",
         )
     });
-    fs::create_dir_all(repo.wt_root()).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     git::worktree_add(&repo.primary, &dir, &branch)?;
     link(repo, &dir)?;
     if seen.iter().any(|s| s == "--install") {
@@ -254,10 +263,10 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
 
 /// What adding a worktree writes: git's directory for it under `.git/worktrees`, and
 /// its own under the worktree root.
-fn adding(repo: &Repo) -> [Part; 2] {
+fn adding(repo: &Repo, root: &Path) -> [Part; 2] {
     [
         Part::Path(repo.common.join("worktrees")),
-        Part::Path(repo.wt_root()),
+        Part::Path(root.to_path_buf()),
     ]
 }
 
@@ -340,7 +349,8 @@ pub fn add_worktree(repo: &Repo, branch: &str, do_install: bool) -> Res<()> {
     if let Some(p) = git::worktree_of(&repo.primary, branch)? {
         bail!("{branch} already has a worktree at {}", p.display());
     }
-    let dir = repo.wt_root().join(slug(branch));
+    let root = repo.wt_root()?;
+    let dir = root.join(slug(branch));
     if dir.exists() {
         bail!("{} already exists", dir.display());
     }
@@ -348,9 +358,9 @@ pub fn add_worktree(repo: &Repo, branch: &str, do_install: bool) -> Res<()> {
     if do_install {
         args.push("--install".into());
     }
-    writable::require(repo, &adding(repo), &rerun(repo, "add", &args))?;
+    writable::require(repo, &adding(repo, &root), &rerun(repo, "add", &args))?;
     crate::lint::say_note();
-    fs::create_dir_all(repo.wt_root()).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     git::worktree_add(&repo.primary, &dir, branch)?;
     link(repo, &dir)?;
     if do_install {
@@ -527,7 +537,8 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
             .filter_map(|e| e.branch),
     );
     let busy = busy_branches(repo)?;
-    let root = fs::canonicalize(repo.wt_root()).unwrap_or(repo.wt_root());
+    let root = repo.wt_root()?;
+    let root = fs::canonicalize(&root).unwrap_or(root);
     let wts = git::worktrees(p)?;
     let primary = fs::canonicalize(p).unwrap_or(p.clone());
     let cwd = fs::canonicalize(&repo.cwd).unwrap_or(repo.cwd.clone());
@@ -790,8 +801,15 @@ pub fn is_link_path(repo: &Repo, path: &str) -> bool {
     })
 }
 
+/// The link list: `worktrees.links_file` in the primary checkout, or, hardened
+/// (`git::hardened`), only the owner's `5w.link` values — the caller edits the
+/// checkout's file.
 fn patterns(repo: &Repo) -> Vec<String> {
-    let Ok(s) = fs::read_to_string(repo.primary.join(&repo.cfg.links_file)) else {
+    let s = match git::hardened() {
+        Some(_) => git::config_all(&repo.primary, "5w.link"),
+        None => fs::read_to_string(repo.primary.join(&repo.cfg.links_file)).ok(),
+    };
+    let Some(s) = s else {
         return vec![];
     };
     s.lines()
@@ -880,13 +898,86 @@ fn unlink(repo: &Repo, dest: &Path) -> Res<usize> {
     Ok(n)
 }
 
+/// The install command and its marker: `worktrees.install` and
+/// `worktrees.install_marker`, or, hardened (`git::hardened`), only the owner's
+/// `5w.install` and `5w.installMarker` — a committed command is run by whoever
+/// next installs.
+fn install_settings(repo: &Repo) -> (Option<String>, Option<String>) {
+    match git::hardened() {
+        Some(_) => {
+            let get = |k| git::config(&repo.primary, k).filter(|v| !v.trim().is_empty());
+            (get("5w.install"), get("5w.installMarker"))
+        }
+        None => (repo.cfg.install.clone(), repo.cfg.install_marker.clone()),
+    }
+}
+
+/// Hardened, the worktree settings the checkout still sets and git config does
+/// not: one line naming the `git config` command for each, which the owner runs
+/// (the value is not repeated: the checkout's copy is the caller's to write).
+pub fn moved_note(repo: &Repo) -> Option<String> {
+    let file = git::hardened()?;
+    let p = &repo.primary;
+    let unset = |k: &str| git::config_all(p, k).is_none_or(|v| v.trim().is_empty());
+    let links = fs::read_to_string(p.join(&repo.cfg.links_file)).is_ok_and(|s| {
+        s.lines()
+            .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+    });
+    let mut keys = Vec::new();
+    let mut fixes = Vec::new();
+    for (set, key, git_key, fix) in [
+        (
+            repo.cfg.wt_root.is_some(),
+            "worktrees.root",
+            "5w.worktreeRoot",
+            "git config 5w.worktreeRoot <dir>",
+        ),
+        (
+            repo.cfg.install.is_some(),
+            "worktrees.install",
+            "5w.install",
+            "git config 5w.install <command>",
+        ),
+        (
+            repo.cfg.install_marker.is_some(),
+            "worktrees.install_marker",
+            "5w.installMarker",
+            "git config 5w.installMarker <file>",
+        ),
+        (
+            links,
+            repo.cfg.links_file.as_str(),
+            "5w.link",
+            "git config --add 5w.link <pattern> (a line each)",
+        ),
+    ] {
+        if set && unset(git_key) {
+            keys.push(key);
+            fixes.push(format!("`{fix}`"));
+        }
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} is not read while {} exists — the owner sets it in git config: {}",
+        keys.join(", "),
+        file.display(),
+        fixes.join(", ")
+    ))
+}
+
 pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
-    let Some(cmd) = &repo.cfg.install else {
-        println!("wt: no worktrees.install configured, nothing to install");
+    let (cmd, marker) = install_settings(repo);
+    let Some(cmd) = cmd else {
+        match git::hardened() {
+            Some(_) => println!("wt: no 5w.install in git config, nothing to install"),
+            None => println!("wt: no worktrees.install configured, nothing to install"),
+        }
         return Ok(());
     };
     let mut dirs = Vec::new();
-    match &repo.cfg.install_marker {
+    match &marker {
         None => dirs.push(dest.to_path_buf()),
         Some(marker) => {
             let mut stack = vec![(dest.to_path_buf(), 0)];
@@ -920,7 +1011,7 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
         println!("wt: {cmd}  (in {})", d.display());
         let st = Command::new("sh")
             .arg("-c")
-            .arg(cmd)
+            .arg(&cmd)
             .current_dir(&d)
             .status()
             .map_err(|e| e.to_string())?;

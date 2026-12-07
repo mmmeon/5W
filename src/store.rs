@@ -298,6 +298,25 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// `p` (already `normalize`d) through every symlink: its longest existing
+/// prefix canonicalized, the rest appended as written.
+fn resolve(p: &Path) -> PathBuf {
+    let mut head = p.to_path_buf();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(real) = fs::canonicalize(&head) {
+            return tail.iter().rev().fold(real, |acc, n| acc.join(n));
+        }
+        match (head.file_name().map(|n| n.to_os_string()), head.parent()) {
+            (Some(n), Some(up)) => {
+                tail.push(n);
+                head = up.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
 impl Repo {
     pub fn open() -> Res<Repo> {
         Repo::open_with(Broken::Refuse)
@@ -665,32 +684,70 @@ impl Repo {
 
     /// Worktree root for new branches, with `.` and `..` resolved lexically so every path
     /// printed under it is clean. Lexical, not `fs::canonicalize`: symlinks stay as written.
-    /// A relative root, from `$FIVEW_WT_ROOT` or `worktrees.root`, is read from the primary
-    /// checkout whatever the current directory, so checks and `git worktree add` agree.
-    pub fn wt_root(&self) -> PathBuf {
+    /// A relative root, from `$FIVEW_WT_ROOT`, `5w.worktreeRoot` or `worktrees.root`, is read
+    /// from the primary checkout whatever the current directory, so checks and `git worktree
+    /// add` agree.
+    ///
+    /// Hardened (`git::hardened`), the checkout's `worktrees.root` is not read — a branch
+    /// landed with `ship --force` could move it — and the root must be a directory directly
+    /// beside the repository, `..` taken by name and then symlinks resolved. Always refused:
+    /// the repository itself and `/`, which no worktree layout uses.
+    pub fn wt_root(&self) -> Res<PathBuf> {
+        let hardened = git::hardened();
         // An empty or blank value counts as unset: joined on, it would put worktrees in the primary.
-        let root = match std::env::var_os("FIVEW_WT_ROOT") {
-            Some(r) if !r.to_string_lossy().trim().is_empty() => self.primary.join(r),
-            _ => self.configured_wt_root(),
+        let set = |r: &str| !r.trim().is_empty();
+        let (root, from) = match std::env::var_os("FIVEW_WT_ROOT") {
+            Some(r) if set(&r.to_string_lossy()) => (self.primary.join(r), Some("FIVEW_WT_ROOT")),
+            _ => match hardened {
+                Some(_) => match git::config(&self.primary, "5w.worktreeRoot").filter(|r| set(r)) {
+                    Some(r) => (self.primary.join(r), Some("5w.worktreeRoot")),
+                    None => (self.default_wt_root(), None),
+                },
+                None => match &self.cfg.wt_root {
+                    Some(r) => (self.primary.join(r), Some("worktrees.root")),
+                    None => (self.default_wt_root(), None),
+                },
+            },
         };
-        normalize(&root)
+        let root = normalize(&root);
+        let real = resolve(&root);
+        let parent = self.primary.parent();
+        let bad = if real == self.primary {
+            Some("is the repository itself")
+        } else if real.parent().is_none() {
+            Some("is the filesystem root")
+        } else if hardened.is_some() && real.parent() != parent {
+            Some("is not a directory directly inside the repository's parent directory")
+        } else {
+            None
+        };
+        let Some(why) = bad else {
+            return Ok(root);
+        };
+        let fix = match from {
+            Some("FIVEW_WT_ROOT") => "unset FIVEW_WT_ROOT, or point it at",
+            Some("worktrees.root") => "point worktrees.root in .5w.toml at",
+            _ => "`git config 5w.worktreeRoot <dir>` with",
+        };
+        bail!(
+            "worktree root {} ({}) {why}; {fix} a directory beside the repository, e.g. {}",
+            root.display(),
+            from.unwrap_or("the default"),
+            self.default_wt_root().display()
+        )
     }
 
-    fn configured_wt_root(&self) -> PathBuf {
-        match &self.cfg.wt_root {
-            Some(r) => self.primary.join(r),
-            None => {
-                let name = self
-                    .primary
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or("repo".into());
-                self.primary
-                    .parent()
-                    .unwrap_or(&self.primary)
-                    .join(format!("{name}-wt"))
-            }
-        }
+    /// `../<repo>-wt`: beside the repository, named for it.
+    fn default_wt_root(&self) -> PathBuf {
+        let name = self
+            .primary
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or("repo".into());
+        self.primary
+            .parent()
+            .unwrap_or(&self.primary)
+            .join(format!("{name}-wt"))
     }
 
     pub fn is_perennial(&self, branch: &str) -> bool {

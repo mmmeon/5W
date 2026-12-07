@@ -1503,6 +1503,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::upkeep::notes(repo)?);
     notes.extend(crate::wt::copy_notes(repo));
     notes.extend(crate::wt::stack_notes(repo));
+    notes.extend(crate::wt::moved_note(repo));
     notes.extend(heavy_doc_notes(repo, &tasks));
     notes.extend(section_notes(repo, &tasks));
     if long > 0 {
