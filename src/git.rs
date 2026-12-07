@@ -204,16 +204,21 @@ fn allowlist() -> Option<PathBuf> {
     Some(base.join("5w").join("repos"))
 }
 
+/// The allowlist, when it exists: hardened mode. Then the worktree settings
+/// that pick where 5w writes and what it runs — the root, the install command
+/// and its marker, the link list — come only from git config, never from the
+/// checkout (`store::Repo::wt_root`, `wt::install`, `wt::patterns`).
+pub fn hardened() -> Option<PathBuf> {
+    allowlist().filter(|f| f.symlink_metadata().is_ok())
+}
+
 /// Without an allowlist every repository is allowed. With one, only those it
 /// names: a line each, the repository's directory or its git directory,
 /// absolute or under `~/`; `#` starts a comment. Kept by hand by the owner.
 fn allowed(common: &Path) -> Res<()> {
-    let Some(file) = allowlist() else {
+    let Some(file) = hardened() else {
         return Ok(());
     };
-    if file.symlink_metadata().is_err() {
-        return Ok(());
-    }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     for line in text.lines() {

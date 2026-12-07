@@ -72,6 +72,35 @@ any other in one line naming the file — so a `.git` planted in a directory the
 or a gitfile naming one, is refused rather than used. Without the file every repository is allowed,
 as before. Write it by hand: no 5w command writes it, `init` included.
 
+While the file exists 5w is also *hardened*: the worktree settings that pick where it writes and
+what it runs are read only from git config (the repository's own `.git/config`, which the owner
+keeps) — never from `.5w.toml`, which a branch landed with `ship --force` can change, nor from the
+links file in the checkout, which the caller edits. **From the moment the file exists until you set
+these keys, worktrees go in the default `../<repo>-wt`, nothing is linked and nothing is
+installed.** Before or right after creating it, run in the primary checkout, as your `.5w.toml` and
+links file had them:
+
+```sh
+git config 5w.worktreeRoot ../<repo>-wt       # was worktrees.root
+git config 5w.install '<command>'             # was worktrees.install
+git config 5w.installMarker <file>            # was worktrees.install_marker
+git config --add 5w.link '<pattern>'          # once per line of .worktree-links
+```
+
+Worktrees already made under another root keep working — git's own records locate them for `wt
+path`, `wt ls`, `wt rm` and `ship` — but `wt prune` keeps each as "outside worktrees.root" until
+`5w.worktreeRoot` names that root. The root, wherever it comes from (the default, `5w.worktreeRoot`,
+`$FIVEW_WT_ROOT`), must be a directory directly inside the repository's parent directory — `..`
+taken by name, then symlinks resolved — and not the repository itself; any other is refused in one
+line naming the fix, by `wt new` and `wt add` before the branch is made, and by `doctor` as a
+problem. `wt prune` then removes no worktree and keeps each such branch, saying why, but still
+removes branches that have none: it cannot tell which worktrees are 5w's without a root it trusts.
+A `.5w.toml` or links file that still sets one of these, with git config not setting it, gets one
+line (from `wt new`, `wt add`, `wt link`, `wt install`, and as a `doctor` note) naming the `git
+config` command — never the value the checkout holds. No 5w command writes these keys, `init` and
+`wt setup` included. Without the allowlist they are not read, and `.5w.toml` and the links file
+work as described below.
+
 ## The file
 
 ```
@@ -1106,18 +1135,22 @@ on the trunk: a task submitted a day after the work was finished is measured fro
 
 Worktrees go in `worktrees.root` (default `../<repo>-wt`, or `$FIVEW_WT_ROOT`, ignored when empty); a relative root,
 from either, is read from the primary checkout whatever directory 5w runs in (a subdirectory, another
-worktree), and its `..` is resolved as written (symlinks are kept) so every path 5w prints is clean. `.worktree-links`
+worktree), and its `..` is resolved as written (symlinks are kept) so every path 5w prints is clean.
+`wt new` and `wt add` refuse a root that is `/` or leads through a symlink to nothing, before the
+branch is made. Hardened (an allowlist in `~/.config/5w/repos`, above), the root, the install
+command and the link list come from git config instead (`5w.worktreeRoot`, `5w.install`,
+`5w.installMarker`, `5w.link`) and the root must sit beside the repository. `.worktree-links`
 lists gitignored paths or globs to symlink in from the primary — `.env`, a dev database, large
 samples. **Links are shared, not copied**; a branch that must change one copies it. Globs expand
 file by file so a directory with tracked content is never shadowed. A link is local by
 definition, so `submit`, `ship` (even with `--force`) and `lint` over a range refuse a change that
-adds a symlink at a path `.worktree-links` lists, or whose target is absolute and inside the
+adds a symlink at a path `.worktree-links` lists (hardened: a `5w.link` pattern), or whose target is absolute and inside the
 primary checkout or the worktrees root: one line naming the first three paths and a count, and the
 fix (`git rm --cached <path>`, then add it to `.gitignore`). A relative symlink, or an absolute one
 pointing elsewhere, is untouched. `wt link` and `wt new` only warn when a path they link is not
 gitignored: refusing would block a worktree for a missing ignore rule, while the refusal at
 `submit` already stops the commit, and the warning arrives when the mistake becomes likely. `node_modules` is never linked;
-set `worktrees.install` to run a real install per worktree.
+set `worktrees.install` (hardened: `git config 5w.install`) to run a real install per worktree.
 
 `wt rm` (and the removal at the end of `ship`, and `wt prune`) takes a worktree holding checked-out submodules, which
 git itself refuses to remove: it checks first, recursively into nested submodules (named `sub/inner`), that each submodule has no uncommitted or untracked
@@ -1250,7 +1283,7 @@ config that does not parse never hands them a name a parsing one would refuse.
 | `[sections]`                                | `open`, `done` headings; created if missing                                           |
 | `[levels]`                                  | the tier text per complexity                                                          |
 | `[lanes.<name>]`                            | `kind`, `section`; `delegable`, `close`, `note`, `refuse` override the kind            |
-| `[worktrees]`                               | `root`, `links_file` (a relative path inside the checkout, like `file`), `install`, `install_marker`, `disposable` |
+| `[worktrees]`                               | `root`, `links_file` (a relative path inside the checkout, like `file`), `install`, `install_marker`, `disposable`; hardened, only `disposable` is read (the rest from git config: see the allowlist above) |
 | `[delegate]`                                | `context`, `area_docs` (relative paths inside the checkout, no `..` or `.git`; an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
 | `[review]`                                  | `checklist`, printed under `5w review`                                                |
 | `[commands]`                                | how briefs spell the tools: `tasks`, `wt`, `ship`                                     |

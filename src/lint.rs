@@ -237,7 +237,11 @@ pub fn local_links(repo: &Repo, from: &str, to: &str) -> Res<Vec<String>> {
     let raw = git::raw_tree_diff(&repo.cwd, from, to)?;
     let mut f = raw.split('\0');
     let mut found = Vec::new();
-    let roots = [repo.primary.clone(), repo.wt_root()];
+    // A root 5w refuses (hardened) holds no worktree of its own to link into.
+    let roots: Vec<_> = [Ok(repo.primary.clone()), repo.wt_root_to_read()]
+        .into_iter()
+        .flatten()
+        .collect();
     while let Some(meta) = f.next() {
         let Some(meta) = meta.strip_prefix(':') else {
             break;

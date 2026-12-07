@@ -1377,6 +1377,10 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
             repo.trunk
         ));
     }
+    // A root `wt new` refuses: every worktree is blocked until it is fixed.
+    if let Err(e) = repo.wt_root() {
+        say(e);
+    }
     let ids: HashSet<u64> = tasks.iter().chain(&archived).map(|t| t.id).collect();
     let cfg = &repo.cfg;
     let mut long = 0;
@@ -1503,6 +1507,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::upkeep::notes(repo)?);
     notes.extend(crate::wt::copy_notes(repo));
     notes.extend(crate::wt::stack_notes(repo));
+    notes.extend(crate::wt::moved_note(repo));
     notes.extend(heavy_doc_notes(repo, &tasks));
     notes.extend(section_notes(repo, &tasks));
     if long > 0 {
