@@ -128,7 +128,9 @@ fn message(repo: &Repo, e: &Event) -> String {
 }
 
 /// An event from a commit's message; `None` for a commit that is not one, so a
-/// ref someone else wrote under the namespace is ignored rather than trusted.
+/// ref someone else wrote under the namespace is ignored rather than trusted —
+/// one whose `Branch` is not a branch name or whose `At` is not hex included,
+/// since both reach git.
 fn parse(commit: &str, time: i64, text: &str) -> Option<Event> {
     let mut kind = None;
     let (mut id, mut branch, mut at, mut rework) = (None, None, None, None);
@@ -146,6 +148,14 @@ fn parse(commit: &str, time: i64, text: &str) -> Option<Event> {
             }
             _ => {}
         }
+    }
+    let hex = |v: &String| !v.is_empty() && v.bytes().all(|b| b.is_ascii_hexdigit());
+    if branch
+        .as_deref()
+        .is_some_and(|b| !crate::config::is_branch_name(b))
+        || at.as_ref().is_some_and(|a| !hex(a))
+    {
+        return None;
     }
     Some(Event {
         kind: kind?,

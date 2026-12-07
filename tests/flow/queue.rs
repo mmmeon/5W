@@ -1150,3 +1150,221 @@ fn ask_carries_the_raising_tasks_area() {
     r.ok(&r.main, &["ask", "2", "or this?"]);
     assert!(!r.line(4).contains('@'), "{}", r.line(4));
 }
+
+/// Everything under `dir`, so a test can say nothing was written there.
+fn snapshot(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            out.push(e.path());
+            if e.file_type().unwrap().is_dir() {
+                stack.push(e.path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A branch named like an option, planted as a ref, and a `[~]` row naming it:
+/// the row's `branch:` is prose, so it never reaches git (`--output=` would
+/// have `rev-list` write a file), and doctor says what is wrong with it.
+fn planted_option_branch(name: &str) -> (Repo, PathBuf, String, String) {
+    let r = Repo::new(name);
+    r.ok(&r.main, &["add", "one"]);
+    let victim = r.root.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    let bad = format!("--output={}/x", victim.display());
+    r.git(
+        &r.main,
+        &["update-ref", &format!("refs/heads/{bad}"), "HEAD"],
+    );
+    let sha = r.git(&r.main, &["rev-parse", "HEAD"]);
+    let row = r.line(1);
+    let t = r
+        .tasks()
+        .replace(&row, &format!("- [~] #1 one branch:{bad} submitted:{sha}"));
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    (r, victim, bad, sha)
+}
+
+#[test]
+fn review_never_hands_a_branch_field_named_like_an_option_to_git() {
+    let (r, victim, bad, _) = planted_option_branch("optbranch-review");
+    let out = r.ok(&r.main, &["review"]);
+    assert_eq!(snapshot(&victim), Vec::<PathBuf>::new(), "{out}");
+    // The word is the title's prose now, not the branch in brackets.
+    assert!(!out.contains("[--output"), "{out}");
+    let doctor = r.fails(&r.main, &["doctor"]);
+    assert!(
+        doctor.contains(&format!("#1's branch:{bad} is not a valid branch name"))
+            && doctor.contains("`5w set 1 branch <name>`")
+            && doctor.contains("reword the title in TASKS.md"),
+        "{doctor}"
+    );
+}
+
+#[test]
+fn no_command_hands_a_branch_field_named_like_an_option_to_git() {
+    let (r, victim, bad, sha) = planted_option_branch("optbranch-all");
+    r.ok(&r.main, &["add", "two"]);
+    r.ok(&r.main, &["wt", "new", "f/two"]);
+    r.commit_in(&r.wt("f/two"), "two.txt", "x\n");
+    let check = |args: &[&str], cwd: &Path| {
+        let o = r.cli(cwd, args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_ne!(o.status.code(), Some(101), "5w {args:?} panicked: {err}");
+        // doctor, lint and ci list their findings, a line each.
+        if !o.status.success() && !["doctor", "lint", "ci"].contains(&args[0]) {
+            refusal(&o, args);
+        }
+        assert_eq!(
+            snapshot(&victim),
+            Vec::<PathBuf>::new(),
+            "5w {args:?}: {err}"
+        );
+        format!("{}{err}", String::from_utf8_lossy(&o.stdout))
+    };
+    let run = |args: &[&str]| check(args, &r.main);
+    // The row names no branch: submit asks for one rather than take the flag.
+    let out = run(&["submit", "1"]);
+    assert!(out.contains("name the branch"), "{out}");
+    for args in [
+        &["review"][..],
+        &["ready"],
+        &["ls"],
+        &["show", "1"],
+        &["lint", "--staged"],
+        &["accept", "1", "--at", &sha],
+        &["ship", "f/two"],
+        &["audit", "--since", &sha],
+        &["ci"],
+    ] {
+        run(args);
+    }
+    // Committed, the row is a protocol violation, and still never reaches git.
+    r.git(&r.main, &["commit", "-qam", "bad row", "--no-verify"]);
+    for args in [
+        &["lint", "HEAD~1..HEAD"][..],
+        &["ci", "--base", "HEAD~1", "--head", "HEAD"],
+    ] {
+        let out = run(args);
+        assert!(
+            out.contains(&format!("branch:{bad} is not a valid branch name")),
+            "5w {args:?}: {out}"
+        );
+    }
+    for args in [
+        &["review"][..],
+        &["ready"],
+        &["doctor"],
+        &["ci", "--branch", &bad],
+        &["ci", "--ref", &format!("refs/heads/{bad}")],
+    ] {
+        run(args);
+    }
+    // No review event ever recorded the flag as the branch.
+    let refs = r.git(&r.main, &["for-each-ref", "refs/5w/"]);
+    for line in refs.lines() {
+        let sha = line.split(' ').next().unwrap();
+        let msg = r.git(&r.main, &["log", "--format=%B", sha]);
+        assert!(!msg.contains("--output"), "{msg}");
+    }
+}
+
+#[test]
+fn a_review_event_naming_an_option_as_its_branch_is_not_an_event() {
+    let r = Repo::new("optbranch-event");
+    r.ok(&r.main, &["add", "one"]);
+    let victim = r.root.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    let bad = format!("--output={}/x", victim.display());
+    r.git(
+        &r.main,
+        &["update-ref", &format!("refs/heads/{bad}"), "HEAD"],
+    );
+    let sha = r.git(&r.main, &["rev-parse", "HEAD"]);
+    let tree = r.git(&r.main, &["rev-parse", "HEAD^{tree}"]);
+    let msg = format!("x\n\nReview: submit\nTask: 1\nBranch: {bad}\nAt: {sha}\n");
+    let mut c = Command::new("git");
+    c.args(["commit-tree", &tree, "-p", &sha, "-m", &msg])
+        .current_dir(&r.main);
+    env(&mut c, &r.root);
+    let event = String::from_utf8_lossy(&c.output().unwrap().stdout)
+        .trim()
+        .to_string();
+    r.git(&r.main, &["update-ref", "refs/5w/review/1", &event]);
+    for args in [&["review"][..], &["ls"], &["show", "1"], &["ready"]] {
+        let out = r.ok(&r.main, args);
+        assert!(!out.contains("--output"), "5w {args:?}: {out}");
+        assert_eq!(snapshot(&victim), Vec::<PathBuf>::new(), "5w {args:?}");
+    }
+}
+
+/// A title word that reads as a `branch:` field but names no branch is refused
+/// by every writer, in one line, with nothing committed: lint, doctor and ci
+/// would reject the commit (`bad_branch`).
+#[test]
+fn no_writer_puts_a_branch_lookalike_in_a_title() {
+    let r = Repo::new("branchword");
+    r.ok(&r.main, &["add", "one"]);
+    let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+    for args in [
+        &["add", "explain the branch:-q option"][..],
+        &["add", "branch:--x"],
+        &["add", "explain", "branch:-q"],
+        &["ask", "1", "should branch:--x be allowed"],
+        &["set", "1", "branch", "-q"],
+    ] {
+        let e = r.refuses(&r.main, args);
+        assert!(
+            e.contains("branch:-q") || e.contains("branch:--x") || e.contains("\"-q\""),
+            "5w {args:?}: {e}"
+        );
+    }
+    let (ok, out) = r.batch("add \"see branch:-q here\"\n");
+    assert!(!ok, "{out}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), head);
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+}
+
+/// Whatever title `add` takes, doctor, lint and ci take the commit it made.
+#[test]
+fn what_add_accepts_doctor_lint_and_ci_accept() {
+    let r = Repo::new("addaccepts");
+    let start = r.git(&r.main, &["rev-parse", "HEAD"]);
+    let mut accepted = 0;
+    for title in [
+        "branch: alone",
+        "a (branch:-q) in brackets",
+        "xbranch:-q glued",
+        "branch:",
+        "the branch:x? way",
+        "rework the branch:: thing",
+        "@ alone and ! and > and needs: and from:",
+        "submitted: and reviewed: bare",
+    ] {
+        let o = r.cli(&r.main, &["add", title]);
+        if o.status.success() {
+            accepted += 1;
+        } else {
+            refusal(&o, &["add", title]);
+        }
+    }
+    assert!(accepted >= 5, "{}", r.tasks());
+    r.ok(&r.main, &["doctor"]);
+    r.ok(&r.main, &["lint", &format!("{start}..main")]);
+    r.ok(
+        &r.main,
+        &[
+            "ci",
+            "--base",
+            &start,
+            "--head",
+            "main",
+            "--ref",
+            "refs/heads/main",
+        ],
+    );
+}

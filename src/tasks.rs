@@ -1423,6 +1423,13 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
                 want
             ));
         }
+        if let Some(b) = &t.bad_branch {
+            say(format!(
+                "#{}'s {}",
+                t.id,
+                queue::bad_branch_problem(b, t.id, &cfg.cmd_tasks, &cfg.file)
+            ));
+        }
         if t.state == State::Review {
             match &t.branch {
                 None => say(format!("#{} is submitted with no branch", t.id)),
@@ -1521,6 +1528,9 @@ fn validate_field(repo: &Repo, w: &str, ids: &HashSet<u64>, this: Option<u64>) -
     let k = queue::classify(w);
     match k {
         Kind::Area | Kind::Level => {}
+        Kind::Text if queue::branch_lookalike(w) => {
+            bail!("not a valid branch name: {:?}", &w[7..]);
+        }
         Kind::Branch => {
             if !git::is_branch_name(&repo.primary, &w[7..]) {
                 bail!("not a valid branch name: {:?}", &w[7..]);
@@ -1644,10 +1654,10 @@ fn add(repo: &Repo, args: &[String]) -> Res<()> {
         }
     }
     for tok in queue::tokenize(&text) {
-        if tok.kind != Kind::Text {
+        let w = &text[tok.start..tok.end];
+        if tok.kind != Kind::Text || queue::branch_lookalike(w) {
             bail!(
-                "text contains {:?}, which reads as a field — pass fields as separate arguments",
-                &text[tok.start..tok.end]
+                "text contains {w:?}, which reads as a field — pass fields as separate arguments, or reword it"
             );
         }
     }
@@ -1863,6 +1873,11 @@ fn submit(repo: &Repo, args: &[String]) -> Res<()> {
 /// the row `[ ]` until it closes (`review::overlay`).
 pub fn submit_at(repo: &Repo, t: &Task, branch: &str, tip: &str) -> Res<()> {
     let id = t.id;
+    if !crate::config::is_branch_name(branch) {
+        bail!(
+            "not a valid branch name: {branch:?}; rename the branch (`git branch -m -- <old> <new>`), then submit"
+        );
+    }
     if let Some(fix) = repo.origin_only_fix() {
         bail!("{fix}");
     }

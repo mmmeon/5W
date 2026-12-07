@@ -3405,8 +3405,16 @@ fn ci_events_refuse_in_one_line() {
     r.ok(&r.main, &["add", "w"]);
     r.git(&r.main, &["branch", "a/x"]);
     r.git(&r.main, &["branch", "b/z"]);
+    // git will not make it, but a ref can be planted.
+    r.git(&r.main, &["update-ref", "refs/heads/--dash", "HEAD"]);
     let sha = r.git(&r.main, &["rev-parse", "HEAD"]);
     for (args, want) in [
+        (
+            &[
+                "ci", "--event", "submit", "--branch", "--dash", "--task", "4",
+            ][..],
+            "not a valid branch name",
+        ),
         (
             &["ci", "--event", "merge", "--branch", "a/x"][..],
             "--event is submit or accept",

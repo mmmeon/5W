@@ -740,7 +740,21 @@ fn a_sync_never_opens_a_submodule_through_a_gitfile_naming_another_repository() 
 
 #[test]
 fn a_refused_sync_puts_the_branch_back_without_recursing_into_a_submodule() {
-    let r = Repo::new("syncrecurse");
+    refused_sync_without_recursing("syncrecurse", false);
+}
+
+/// `submodule.recurse=false` is a `-c` on 5w's own command line, which git
+/// exports to its children as GIT_CONFIG_PARAMETERS; clearing the inherited
+/// variable from 5w's environment must not take it away. Run with an inherited
+/// `core.fsmonitor` that would touch a marker: it must not run, and the sync
+/// must still not recurse.
+#[test]
+fn clearing_inherited_git_config_leaves_the_no_recurse_setting_in_force() {
+    refused_sync_without_recursing("syncrecurse-env", true);
+}
+
+fn refused_sync_without_recursing(name: &str, inherited: bool) {
+    let r = Repo::new(name);
     let sub_at = |dir: &Path, sha: &str| {
         r.git(&dir.join("sub"), &["checkout", "-q", sha]);
         r.git(dir, &["add", "sub"]);
@@ -799,8 +813,34 @@ fn a_refused_sync_puts_the_branch_back_without_recursing_into_a_submodule() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     let args = ["ship", "f/a", "--sync"];
-    let o = r.cli(&r.main, &args);
+    let injected_marker = r.root.join("injected-ran");
+    let o = if inherited {
+        let injected = r.root.join("injected.sh");
+        std::fs::write(
+            &injected,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", injected_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&injected, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut c = Command::new(bin5w());
+        c.args(args).current_dir(&r.main);
+        env(&mut c, &r.root);
+        c.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.fsmonitor")
+            .env("GIT_CONFIG_VALUE_0", &injected)
+            .env(
+                "GIT_CONFIG_PARAMETERS",
+                format!("'core.fsmonitor'='{}'", injected.display()),
+            );
+        c.output().unwrap()
+    } else {
+        r.cli(&r.main, &args)
+    };
     let err = refusal(&o, &args);
+    assert!(
+        !injected_marker.exists(),
+        "an inherited core.fsmonitor ran: {err}"
+    );
     assert!(
         std::fs::read_to_string(wt.join("sub/.git"))
             .unwrap()
@@ -1435,4 +1475,27 @@ fn a_fold_writes_no_empty_archive() {
         r.git(&r.main, &["ls-tree", "--name-only", "main", "DONE.md"]),
         ""
     );
+}
+
+/// git exports `GIT_CONFIG_PARAMETERS` to a hook when the commit ran with `-c`.
+/// The 5w that hook calls drops it from its own git calls, and still lints the
+/// staged index it is handed.
+#[test]
+fn the_pre_commit_hook_lints_under_a_commit_run_with_dash_c() {
+    let r = Repo::new("hookdashc");
+    r.ok(&r.main, &["hook", "install", "pre-commit"]);
+    r.ok(&r.main, &["add", "one"]);
+    let p = r.main.join("TASKS.md");
+    let s = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(&p, s.replace("- [ ] #1", "- [ ] #1 @moved")).unwrap();
+    std::fs::write(r.main.join("code.rs"), "fn main() {}\n").unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    let mut c = Command::new("git");
+    c.args(["-c", "core.hooksPath=.git/hooks", "commit", "-q", "-m", "x"])
+        .current_dir(&r.main);
+    env(&mut c, &r.root);
+    let o = c.output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "the hook did not run: {err}");
+    assert!(err.contains("a queue edit is its own commit"), "{err}");
 }

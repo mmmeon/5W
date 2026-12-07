@@ -176,17 +176,31 @@ fn flags(
     Ok((branch, seen, from))
 }
 
+/// A name both git and the queue take as a branch: git's `check-ref-format`
+/// lets `@` and `-x` through, which a `branch:` field never holds, so such a
+/// branch could never be submitted or shipped.
+fn shippable_name(repo: &Repo, branch: &str) -> Res<()> {
+    if !crate::config::is_branch_name(branch)
+        || git::check_branch_name(&repo.primary, branch).is_err()
+    {
+        bail!("not a valid branch name: {branch}");
+    }
+    Ok(())
+}
+
 fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     let (branch, seen, from) = flags(repo, "new", rest, &["--from", "--install"])?;
     let branch = branch.ok_or("usage: 5w wt new <branch> [--from <parent>] [--install]")?;
-    git::check_branch_name(&repo.primary, &branch)
-        .map_err(|_| format!("not a valid branch name: {branch}"))?;
+    shippable_name(repo, &branch)?;
     if git::branch_exists(&repo.primary, &branch) {
         bail!("branch {branch} already exists (use: 5w wt add {branch})");
     }
     let parent = from
         .or_else(|| git::current_branch(&repo.cwd))
         .unwrap_or_else(|| repo.trunk.clone());
+    if !crate::config::is_branch_name(&parent) {
+        bail!("parent {parent:?} is not a branch name 5w takes; name another with --from");
+    }
     if !git::branch_exists(&repo.primary, &parent) {
         bail!("parent branch {parent} does not exist");
     }
@@ -269,6 +283,9 @@ fn reparent(repo: &Repo, branch: &str, parent: &str) -> Res<()> {
     if !git::branch_exists(p, branch) {
         bail!("branch {branch} does not exist");
     }
+    if !crate::config::is_branch_name(parent) {
+        bail!("parent {parent:?} is not a branch name 5w takes; name another");
+    }
     if !git::branch_exists(p, parent) {
         bail!("parent branch {parent} does not exist");
     }
@@ -316,6 +333,7 @@ fn add(repo: &Repo, rest: &[String]) -> Res<()> {
 }
 
 pub fn add_worktree(repo: &Repo, branch: &str, do_install: bool) -> Res<()> {
+    shippable_name(repo, branch)?;
     if !git::branch_exists(&repo.primary, branch) {
         bail!("no such branch: {branch}");
     }

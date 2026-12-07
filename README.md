@@ -601,6 +601,22 @@ Hand edits are checked, not trusted:
   hook's; `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES` are kept only inside a
   pre-receive quarantine, where the pushed objects are. A `GIT_DIR`, `GIT_WORK_TREE` or
   `GIT_COMMON_DIR` naming another repository than the one 5w runs in is refused.
+  The git 5w runs also does without `GIT_CONFIG` (which redirects every `git config` read and
+  write), `GIT_CONFIG_COUNT` with its `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`,
+  `GIT_CONFIG_PARAMETERS` (which git itself exports to a hook when the commit ran with `-c`),
+  `GIT_EXEC_PATH`, `GIT_EXTERNAL_DIFF`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `GIT_EDITOR`,
+  `GIT_SEQUENCE_EDITOR`, `GIT_PAGER`, `GIT_TEMPLATE_DIR` and every `GIT_TRACE*` (each names a file
+  git appends to): settings passed that way are not honoured, but for one. A `safe.directory`
+  passed through `GIT_CONFIG_COUNT` (as a sandbox does for a checkout another user owns) is handed
+  back to git with `-c`: it only lets git open a repository, and runs nothing. Without one, such a
+  checkout is refused naming `git config --global --add safe.directory <path>`. That narrows what
+  the environment reaches, it does not close it: git still reads the global config `HOME`,
+  `XDG_CONFIG_HOME` or `GIT_CONFIG_GLOBAL` names and the system one, as an identity or signing setup
+  needs. Revisions, branch and path names reach git after `--end-of-options` (and paths after
+  `--`), so one that starts with `-` is a name, not a flag; where a command takes no
+  `--end-of-options` the value is the argument of an option, or never starts with `-`. A queue
+  row's `branch:` that is not a branch name is no branch at all, and no title may hold such a word;
+  `wt new`, `wt add`, a `--from` parent and `submit` take only a name a `branch:` field could hold.
 
 A hook is a convenience, not a gate: `--no-verify` skips it. When adopting 5W on an existing queue,
 lint from the adoption commit onward — earlier rows predate `submitted:` and `reviewed:`.

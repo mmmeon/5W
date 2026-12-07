@@ -2395,3 +2395,44 @@ fn a_git_dir_naming_another_repository_is_refused() {
             .success()
     );
 }
+
+/// A revision given on the command line that reads like a git option is a
+/// revision or a refusal: `--output=<path>` never has git write the file.
+#[test]
+fn a_revision_argument_named_like_an_option_writes_nothing() {
+    let r = Repo::new("optrev");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "f/one"]);
+    r.commit_in(&r.wt("f/one"), "one.txt", "x\n");
+    r.ok(&r.main, &["submit", "1", "f/one"]);
+    let victim = r.root.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    let flag = format!("--output={}/y", victim.display());
+    let range = format!("{flag}..main");
+    // Planted, so the name resolves and reaches git if anything lets it.
+    let planted = format!("--output={}/x", victim.display());
+    r.git(
+        &r.main,
+        &["update-ref", &format!("refs/heads/{planted}"), "HEAD~1"],
+    );
+    let planted_range = format!("{planted}..main");
+    for args in [
+        &["lint", &flag][..],
+        &["lint", &range],
+        &["lint", &planted_range],
+        &["accept", "1", "--at", &flag],
+        &["accept", "1", "--at", &planted],
+        &["audit", "--since", &flag],
+        &["audit", "--since", &planted],
+        &["ci", "--base", &flag, "--head", "main"],
+        &["ci", "--base", "main", "--head", &flag],
+        &["ci", "--base", &planted, "--head", "main"],
+        &["ci", "--base", "main", "--head", &planted],
+    ] {
+        let o = r.cli(&r.main, args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_ne!(o.status.code(), Some(101), "5w {args:?} panicked: {err}");
+        let written: Vec<_> = std::fs::read_dir(&victim).unwrap().flatten().collect();
+        assert!(written.is_empty(), "5w {args:?} wrote {written:?}: {err}");
+    }
+}

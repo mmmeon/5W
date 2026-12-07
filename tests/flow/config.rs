@@ -1,6 +1,8 @@
 //! init, finding the repository and the trunk, and reading .5w.toml.
 
 use crate::common::*;
+use std::path::PathBuf;
+use std::process::Command;
 
 #[test]
 fn init_takes_the_checked_out_branch_as_the_trunk() {
@@ -783,12 +785,12 @@ fn a_committed_name_outside_the_checkout_or_read_as_an_option_is_never_used_by_a
             &r.main,
             &["commit", "-qam", "break the config", "--no-verify"],
         );
-        let trace = r.root.join("trace");
+        let (path, trace) = recording_git(&r.root);
         let run = |args: &[&str]| {
             let mut c = Command::new(bin5w());
             c.args(args).current_dir(&r.main);
             env(&mut c, &r.root);
-            c.env("GIT_TRACE", &trace);
+            c.env("PATH", &path);
             let o = c.output().unwrap();
             format!(
                 "{}{}",
@@ -833,4 +835,228 @@ fn a_committed_name_outside_the_checkout_or_read_as_an_option_is_never_used_by_a
             "{bad}"
         );
     }
+}
+
+/// A script that touches the returned marker, and the marker.
+fn touching_hook(r: &Repo, name: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let marker = r.root.join(format!("{name}-ran"));
+    let hook = r.root.join(format!("{name}.sh"));
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (hook, marker)
+}
+
+#[test]
+fn config_the_environment_injects_never_runs_in_a_git_call() {
+    let r = Repo::new("envconfig");
+    let (hook, marker) = touching_hook(&r, "envhook");
+    let hook = hook.to_str().unwrap();
+    let quoted = format!("'core.fsmonitor'='{hook}'");
+    let settings: [Vec<(&str, &str)>; 2] = [
+        vec![
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+            ("GIT_CONFIG_VALUE_0", hook),
+        ],
+        vec![("GIT_CONFIG_PARAMETERS", quoted.as_str())],
+    ];
+    for env_vars in &settings {
+        let run = |mut c: Command| {
+            env(&mut c, &r.root);
+            c.current_dir(&r.main).envs(env_vars.iter().copied());
+            c.output().unwrap()
+        };
+        // The environment does what it says to git itself ...
+        let mut g = Command::new("git");
+        g.args(["status", "--porcelain"]);
+        run(g);
+        assert!(
+            marker.exists(),
+            "git ignored {env_vars:?}: nothing to prove"
+        );
+        std::fs::remove_file(&marker).unwrap();
+        // ... and not to the git 5w runs.
+        for args in [&["doctor"][..], &["ready"], &["wt", "ls"]] {
+            let mut c = Command::new(bin5w());
+            c.args(args);
+            let o = run(c);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert_ne!(o.status.code(), Some(101), "5w {args:?} panicked: {err}");
+            assert!(!marker.exists(), "5w {args:?} ran {env_vars:?}: {err}");
+        }
+    }
+}
+
+/// An identity handed to git only through `GIT_CONFIG_GLOBAL`, as direnv or a
+/// CI job does, is the one 5w's commits are made with.
+#[test]
+fn an_identity_from_git_config_global_makes_the_queue_commits() {
+    let r = Repo::uninit("globalident", "main");
+    let global = r.root.join("ci-gitconfig");
+    std::fs::write(&global, "[user]\n\tname = ci\n\temail = ci@example.com\n").unwrap();
+    let run = |args: &[&str]| {
+        let mut c = Command::new(bin5w());
+        c.args(args).current_dir(&r.main);
+        env(&mut c, &r.root);
+        for k in [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+        ] {
+            c.env_remove(k);
+        }
+        c.env("GIT_CONFIG_GLOBAL", &global);
+        let o = c.output().unwrap();
+        let out = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(o.status.success(), "5w {args:?}: {out}");
+    };
+    run(&["init"]);
+    run(&["add", "one"]);
+    assert_eq!(
+        r.git(&r.main, &["log", "-1", "--format=%an %ae"]),
+        "ci ci@example.com"
+    );
+}
+
+/// `GIT_CONFIG` points every `git config` read and write at the file it names:
+/// a parent recorded by `wt new` goes in the repository's own config.
+#[test]
+fn git_config_in_the_environment_redirects_no_config_write() {
+    let r = Repo::new("gitconfigenv");
+    let victim = r.root.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    let elsewhere = victim.join("config");
+    // git itself honours it.
+    let mut g = Command::new("git");
+    g.args(["config", "x.y", "z"]).current_dir(&r.main);
+    env(&mut g, &r.root);
+    g.env("GIT_CONFIG", &elsewhere);
+    assert!(g.output().unwrap().status.success());
+    assert!(
+        elsewhere.exists(),
+        "git ignored GIT_CONFIG: nothing to prove"
+    );
+    std::fs::remove_file(&elsewhere).unwrap();
+    let mut c = Command::new(bin5w());
+    c.args(["wt", "new", "f/a"]).current_dir(&r.main);
+    env(&mut c, &r.root);
+    c.env("GIT_CONFIG", &elsewhere);
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!elsewhere.exists(), "5w wrote the config GIT_CONFIG named");
+    assert_eq!(
+        r.git(&r.main, &["config", "git-town-branch.f/a.parent"]),
+        "main"
+    );
+}
+
+/// `GIT_TRACE` and its kin name a file git appends to: never one 5w's git writes.
+#[test]
+fn git_trace_in_the_environment_writes_nothing() {
+    let r = Repo::new("gittraceenv");
+    let victim = r.root.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    let vars = [
+        "GIT_TRACE",
+        "GIT_TRACE_SETUP",
+        "GIT_TRACE_PERFORMANCE",
+        "GIT_TRACE2",
+        "GIT_TRACE2_EVENT",
+        "GIT_TRACE2_PERF",
+    ];
+    let mut c = Command::new(bin5w());
+    c.args(["doctor"]).current_dir(&r.main);
+    env(&mut c, &r.root);
+    for v in vars {
+        c.env(v, victim.join(v));
+    }
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let written: Vec<_> = std::fs::read_dir(&victim).unwrap().flatten().collect();
+    assert!(written.is_empty(), "{written:?}");
+}
+
+/// A sandbox that hands git `safe.directory` through `GIT_CONFIG_COUNT`, for a
+/// checkout another user owns, still has 5w work there; without it the
+/// refusal names the cause and the fix.
+#[test]
+fn safe_directory_from_the_environment_still_opens_a_repository_owned_by_another() {
+    // A quote in its path, which git's message also quotes with.
+    let r = Repo::new("safedir'q");
+    let run = |extra: &[(&str, &str)]| {
+        let mut c = Command::new(bin5w());
+        c.args(["doctor"]).current_dir(&r.main);
+        env(&mut c, &r.root);
+        // Only what the case passes: a sandbox running the suite may export
+        // its own `GIT_CONFIG_*` safe.directory.
+        for (k, _) in std::env::vars_os() {
+            let k8 = k.to_string_lossy();
+            if [
+                "GIT_CONFIG_KEY_",
+                "GIT_CONFIG_VALUE_",
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_PARAMETERS",
+            ]
+            .iter()
+            .any(|p| k8.starts_with(p))
+            {
+                c.env_remove(k);
+            }
+        }
+        c.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .envs(extra.iter().copied());
+        c.output().unwrap()
+    };
+    let o = run(&[
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "safe.directory"),
+        ("GIT_CONFIG_VALUE_0", "*"),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let fix = format!(
+        "git config --global --add safe.directory {}",
+        r.main.display()
+    );
+    let e = refusal(&run(&[]), &["doctor"]);
+    assert!(e.contains("dubious ownership") && e.contains(&fix), "{e}");
+    // In whatever language the user's git speaks.
+    let e = refusal(
+        &run(&[("LC_ALL", "en_US.UTF-8"), ("LANGUAGE", "de")]),
+        &["doctor"],
+    );
+    assert!(e.contains("dubious ownership") && e.contains(&fix), "{e}");
+    // A count far past the pairs there is read as git reads it: from 0, up to
+    // the first pair missing. Promptly, and the one past the gap is not taken.
+    let start = std::time::Instant::now();
+    let huge = [
+        ("GIT_CONFIG_COUNT", "18446744073709551615"),
+        ("GIT_CONFIG_KEY_0", "safe.directory"),
+        ("GIT_CONFIG_VALUE_0", "*"),
+    ];
+    let o = run(&huge);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let gap = [
+        ("GIT_CONFIG_COUNT", "18446744073709551615"),
+        ("GIT_CONFIG_KEY_0", "core.x"),
+        ("GIT_CONFIG_VALUE_0", "y"),
+        ("GIT_CONFIG_KEY_2", "safe.directory"),
+        ("GIT_CONFIG_VALUE_2", "*"),
+    ];
+    refusal(&run(&gap), &["doctor"]);
+    // Not digits alone, as git would not read it: nothing forwarded.
+    for count in [" 1", "+1", "1 "] {
+        let o = run(&[
+            ("GIT_CONFIG_COUNT", count),
+            ("GIT_CONFIG_KEY_0", "safe.directory"),
+            ("GIT_CONFIG_VALUE_0", "*"),
+        ]);
+        refusal(&o, &["doctor"]);
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
 }

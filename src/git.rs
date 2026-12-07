@@ -75,6 +75,7 @@ fn ctx() -> Res<&'static Ctx> {
 /// allowlist does not name it or its common directory points git at another.
 fn discover() -> Result<Ctx, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let refused = std::cell::RefCell::new(None);
     // The one call that finds a repository the way git does — ceilings, the
     // owner's safe.directory — and only to name it: rev-parse reads config but
     // runs nothing, and what it names is checked before anything else runs.
@@ -85,11 +86,19 @@ fn discover() -> Result<Ctx, String> {
             c.env_remove(k);
         }
         c.env("GIT_NO_LAZY_FETCH", "1");
-        c.stdin(Stdio::null()).stderr(Stdio::null());
-        c.output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        // git's own words, whatever the user's language: `dubious` reads them.
+        // LC_ALL=C also outranks LANGUAGE.
+        c.env("LC_ALL", "C");
+        c.stdin(Stdio::null());
+        c.output().ok().and_then(|o| {
+            let err = String::from_utf8_lossy(&o.stderr);
+            if let Some(why) = dubious(&err) {
+                *refused.borrow_mut() = Some(why);
+            }
+            o.status
+                .success()
+                .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+        })
     };
     let out = run(
         &cwd,
@@ -103,7 +112,12 @@ fn discover() -> Result<Ctx, String> {
             "--show-cdup",
         ],
     )
-    .ok_or("not inside a git repository")?;
+    .ok_or_else(|| {
+        refused
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| "not inside a git repository".into())
+    })?;
     let mut lines = out.lines();
     let (Some(git_dir), Some(common), Some(bare)) = (lines.next(), lines.next(), lines.next())
     else {
@@ -159,6 +173,20 @@ fn discover() -> Result<Ctx, String> {
         }
     }
     Ok(Ctx { common, bare })
+}
+
+/// git's refusal of a repository another user owns, as one line naming the fix.
+/// The path is the rest of git's line up to its closing quote: a path may hold
+/// a `'` itself.
+fn dubious(stderr: &str) -> Option<String> {
+    let rest = stderr
+        .split("detected dubious ownership in repository at '")
+        .nth(1)?;
+    let line = rest.lines().next()?;
+    let path = &line[..line.rfind('\'')?];
+    Some(format!(
+        "git will not open {path}: another user owns it (dubious ownership); the owner trusts it with `git config --global --add safe.directory {path}`"
+    ))
 }
 
 /// The owner's repository allowlist: `$XDG_CONFIG_HOME/5w/repos`, else
@@ -455,7 +483,50 @@ fn raw_bytes(
 fn git_cmd() -> Command {
     let mut c = Command::new("git");
     c.args(["-c", "submodule.recurse=false"]);
+    for dir in safe_directories() {
+        let mut v = std::ffi::OsString::from("safe.directory=");
+        v.push(dir);
+        c.arg("-c").arg(v);
+    }
+    harden(&mut c);
     c
+}
+
+/// The `safe.directory` values the environment passes git through
+/// `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`, as a
+/// sandbox does for a checkout owned by another user. `harden` clears those
+/// variables; this one key is handed back on the command line, where git
+/// honours it too. It only lets git open a repository, never runs anything,
+/// and each value is one argv element after `-c`, so it cannot carry another
+/// setting. `GIT_CONFIG_PARAMETERS` is not read for it: its quoting is git's own.
+///
+/// Read once a run. The count is digits only; the pairs are read from index 0
+/// and stop at the first one missing its key or value, so a huge count costs
+/// no more than the pairs that are there.
+fn safe_directories() -> &'static [std::ffi::OsString] {
+    static DIRS: std::sync::OnceLock<Vec<std::ffi::OsString>> = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| {
+        let n = std::env::var("GIT_CONFIG_COUNT")
+            .ok()
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..n {
+            let (Some(k), Some(v)) = (
+                std::env::var_os(format!("GIT_CONFIG_KEY_{i}")),
+                std::env::var_os(format!("GIT_CONFIG_VALUE_{i}")),
+            ) else {
+                break;
+            };
+            if k.to_str()
+                .is_some_and(|k| k.eq_ignore_ascii_case("safe.directory"))
+            {
+                out.push(v);
+            }
+        }
+        out
+    })
 }
 
 fn raw_at(
@@ -545,6 +616,53 @@ const SCOPE: [&str; 5] = [
     "GIT_INDEX_FILE",
     "GIT_NAMESPACE",
 ];
+
+/// What the environment can make git read, run or write other than the
+/// repository's own config: config injected by variable or redirected for
+/// every `git config` (`GIT_CONFIG`), the directory git loads its helpers from,
+/// and the programs it would start for a diff, a transport, a password or an
+/// editor. `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` stay: HOME and
+/// XDG_CONFIG_HOME name a global config as surely, and they are how a CI or
+/// direnv setup hands git an identity or signing settings.
+const CODE: [&str; 12] = [
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PAGER",
+    "GIT_TEMPLATE_DIR",
+];
+
+/// Clear `CODE`, every `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`, and every
+/// `GIT_TRACE*` (each names a file git appends to) from the environment of a
+/// git call. `GIT_CONFIG_PARAMETERS` is what git itself exports to a hook when
+/// it was run with `-c`; a hook-invoked 5w loses it too, which costs nothing:
+/// every call here names its repository outright and reads that repository's
+/// own config files.
+fn harden(c: &mut Command) {
+    for k in CODE {
+        c.env_remove(k);
+    }
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy();
+        let numbered = |p: &str| {
+            k.strip_prefix(p)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        };
+        if numbered("GIT_CONFIG_KEY_")
+            || numbered("GIT_CONFIG_VALUE_")
+            || k.starts_with("GIT_TRACE")
+        {
+            c.env_remove(&*k);
+        }
+    }
+}
 
 /// Inside receive-pack's quarantine: GIT_OBJECT_DIRECTORY is the path git says
 /// holds the objects being pushed, a directory inside the repository's own
@@ -724,6 +842,7 @@ pub fn branch_exists(dir: &Path, b: &str) -> bool {
             "show-ref",
             "--verify",
             "--quiet",
+            "--end-of-options",
             &format!("refs/heads/{b}"),
         ],
     )
@@ -738,6 +857,7 @@ pub fn rev(dir: &Path, r: &str) -> Option<String> {
             "rev-parse",
             "--verify",
             "--quiet",
+            "--end-of-options",
             &format!("{r}^{{commit}}"),
         ],
     )
@@ -921,10 +1041,17 @@ fn no_sub_status(dir: &Path) -> &'static str {
 /// driver or `-diff` must not hide content, `diff.context=0` must not drop the
 /// context, `diff.ignoreSubmodules` must not drop a gitlink.
 pub fn change_id(dir: &Path, base: &str, tip: &str) -> Res<String> {
-    let mb = git(dir, &["merge-base", base, tip])?;
+    let mb = git(dir, &["merge-base", "--end-of-options", base, tip])?;
     let (ok, diff, stderr) = raw_bytes(
         dir,
-        &pinned_diff(&["-p", "--binary", "--full-index", &mb, tip]),
+        &pinned_diff(&[
+            "-p",
+            "--binary",
+            "--full-index",
+            "--end-of-options",
+            &mb,
+            tip,
+        ]),
         &PINNED_ENV,
         None,
     )?;
@@ -1189,7 +1316,11 @@ fn pinned<'a>(cmd: &'a str, args: &[&'a str]) -> Vec<&'a str> {
 pub fn parent_of(dir: &Path, branch: &str) -> Option<String> {
     opt(
         dir,
-        &["config", &format!("git-town-branch.{branch}.parent")],
+        &[
+            "config",
+            "--end-of-options",
+            &format!("git-town-branch.{branch}.parent"),
+        ],
     )
     .filter(|s| !s.is_empty())
 }
@@ -1231,7 +1362,7 @@ pub fn commit_tree_parents(
     message: &str,
     env: &[(&str, &str)],
 ) -> Res<String> {
-    let mut args = vec!["commit-tree".to_string(), tree.to_string()];
+    let mut args = vec!["commit-tree".to_string()];
     for p in parents {
         args.push("-p".into());
         args.push((*p).to_string());
@@ -1242,7 +1373,7 @@ pub fn commit_tree_parents(
             None => args.push("-S".into()),
         }
     }
-    args.extend(["-F".to_string(), "-".to_string()]);
+    args.extend(["-F", "-", "--end-of-options", tree].map(String::from));
     let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
     let o = raw(dir, &refs, env, Some(&format!("{}\n", message.trim_end())))?;
     if !o.ok {
@@ -1303,62 +1434,73 @@ pub fn is_branch_name(dir: &Path, name: &str) -> bool {
 
 /// Commits in `range`, counted.
 pub fn count(dir: &Path, range: &str) -> Res<String> {
-    git(dir, &["rev-list", "--count", range])
+    git(dir, &["rev-list", "--count", "--end-of-options", range])
 }
 
 /// Commits in `range`, counted; `None` when either end is unknown.
 pub fn count_opt(dir: &Path, range: &str) -> Option<String> {
-    opt(dir, &["rev-list", "--count", range])
+    opt(dir, &["rev-list", "--count", "--end-of-options", range])
 }
 
 /// `git diff --shortstat` over `range`, as one line.
 pub fn shortstat(dir: &Path, range: &str) -> Option<String> {
-    opt(dir, &["diff", "--shortstat", range])
+    opt(dir, &["diff", "--shortstat", "--end-of-options", range])
 }
 
 /// The blob staged at `path` in `dir`'s index.
 pub fn staged(dir: &Path, path: &str) -> Option<String> {
-    opt(dir, &["show", &format!(":{path}")])
+    opt(dir, &["show", "--end-of-options", &format!(":{path}")])
 }
 
 /// The committer time of `sha`, seconds since the epoch.
 pub fn commit_time(dir: &Path, sha: &str) -> Res<String> {
-    git(dir, &["log", "-1", "--format=%ct", sha])
+    git(dir, &["log", "-1", "--format=%ct", "--end-of-options", sha])
 }
 
 /// The first-parent line of `range`, newest first.
 pub fn first_parents(dir: &Path, range: &str) -> Res<String> {
-    git(dir, &["rev-list", "--first-parent", range])
+    git(
+        dir,
+        &["rev-list", "--first-parent", "--end-of-options", range],
+    )
 }
 
 /// A config value; `None` when the key is unset.
 pub fn config(dir: &Path, key: &str) -> Option<String> {
-    opt(dir, &["config", key])
+    opt(dir, &["config", "--end-of-options", key])
 }
 
 /// Every value of a multi-valued config key, one per line.
 pub fn config_all(dir: &Path, key: &str) -> Option<String> {
-    opt(dir, &["config", "--get-all", key])
+    opt(dir, &["config", "--get-all", "--end-of-options", key])
 }
 
 /// Every key matching `pattern`, as `<key> <value>` lines.
 pub fn config_matching(dir: &Path, pattern: &str) -> Option<String> {
-    opt(dir, &["config", "--get-regexp", pattern])
+    opt(
+        dir,
+        &["config", "--get-regexp", "--end-of-options", pattern],
+    )
 }
 
 /// Set a config key in this repository.
 pub fn config_set(dir: &Path, key: &str, value: &str) -> Res<()> {
-    git(dir, &["config", key, value]).map(|_| ())
+    git(dir, &["config", "--end-of-options", key, value]).map(|_| ())
 }
 
 /// Add another value to a multi-valued config key, keeping the ones there.
 pub fn config_add(dir: &Path, key: &str, value: &str) -> Res<()> {
-    git(dir, &["config", "--add", key, value]).map(|_| ())
+    git(dir, &["config", "--add", "--end-of-options", key, value]).map(|_| ())
 }
 
 /// Drop a whole config section, if it is there.
 pub fn config_remove_section(dir: &Path, section: &str) {
-    let _ = raw(dir, &["config", "--remove-section", section], &[], None);
+    let _ = raw(
+        dir,
+        &["config", "--remove-section", "--end-of-options", section],
+        &[],
+        None,
+    );
 }
 
 /// What `origin/HEAD` points at, as a full ref name.
@@ -1405,25 +1547,33 @@ pub fn queue_log(dir: &Path, rev: &str, paths: &[&str], patch: bool) -> Res<Stri
         true => ["-p", "-U0", "--format=%x01%x025w %H %ct %s"].as_slice(),
         false => ["--full-diff", "--name-only", "--format=%x01%H"].as_slice(),
     });
-    args.extend([rev, "--"]);
+    args.extend(["--end-of-options", rev, "--"]);
     args.extend(paths);
     git(dir, &args)
 }
 
 /// The file `rev` holds at `path`; `None` when it holds none.
 pub fn show_file(dir: &Path, rev: &str, path: &str) -> Option<String> {
-    opt(dir, &["show", &format!("{rev}:{path}")])
+    opt(dir, &["show", "--end-of-options", &format!("{rev}:{path}")])
 }
 
 /// `git show <spec>` as it ran, for a caller that reads the failure or needs
 /// its own environment. `spec` is a revision, or `<rev>:<path>`, or `:<path>`.
 pub fn show_raw(dir: &Path, spec: &str, env: &[(&str, &str)]) -> Res<Out> {
-    raw(dir, &["show", spec], env, None)
+    raw(dir, &["show", "--end-of-options", spec], env, None)
 }
 
 /// Whether `rev` holds anything at `path`.
 pub fn has_file(dir: &Path, rev: &str, path: &str) -> bool {
-    ok(dir, &["cat-file", "-e", &format!("{rev}:{path}")])
+    ok(
+        dir,
+        &[
+            "cat-file",
+            "-e",
+            "--end-of-options",
+            &format!("{rev}:{path}"),
+        ],
+    )
 }
 
 /// The names staged for commit, as `git diff --cached --name-only` prints them.
@@ -1438,7 +1588,17 @@ pub fn index_entries(dir: &Path, pathspec: &str) -> Option<String> {
 
 /// The tree entry `rev` holds for exactly `name`.
 pub fn tree_entry(dir: &Path, rev: &str, name: &str) -> Option<String> {
-    opt(dir, &["ls-tree", "--full-tree", rev, "--", name])
+    opt(
+        dir,
+        &[
+            "ls-tree",
+            "--full-tree",
+            "--end-of-options",
+            rev,
+            "--",
+            name,
+        ],
+    )
 }
 
 /// A path inside the git directory (`MERGE_HEAD`, `hooks`), whether or not it exists.
@@ -1448,32 +1608,45 @@ pub fn git_path(dir: &Path, name: &str) -> Option<String> {
 
 /// The commits of `range`, oldest first.
 pub fn rev_list_reverse(dir: &Path, range: &str) -> Res<String> {
-    git(dir, &["rev-list", "--reverse", range])
+    git(dir, &["rev-list", "--reverse", "--end-of-options", range])
 }
 
 /// Whether `a` is an ancestor of `b` — `b` itself counts.
 pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
-    ok(dir, &["merge-base", "--is-ancestor", a, b])
+    ok(
+        dir,
+        &["merge-base", "--is-ancestor", "--end-of-options", a, b],
+    )
 }
 
 /// The best common ancestor of `a` and `b`.
 pub fn merge_base(dir: &Path, a: &str, b: &str) -> Res<String> {
-    git(dir, &["merge-base", a, b])
+    git(dir, &["merge-base", "--end-of-options", a, b])
 }
 
 /// The best common ancestor of `a` and `b`; `None` when they share none.
 pub fn merge_base_opt(dir: &Path, a: &str, b: &str) -> Option<String> {
-    opt(dir, &["merge-base", a, b])
+    opt(dir, &["merge-base", "--end-of-options", a, b])
 }
 
 /// Every best common ancestor of `a` and `b`, one per line.
 pub fn merge_bases(dir: &Path, a: &str, b: &str) -> Option<String> {
-    opt(dir, &["merge-base", "--all", a, b])
+    opt(dir, &["merge-base", "--all", "--end-of-options", a, b])
 }
 
 /// `<commit> <parent>...` for one commit.
 pub fn commit_parents(dir: &Path, commit: &str) -> Res<String> {
-    git(dir, &["rev-list", "--parents", "-n", "1", commit])
+    git(
+        dir,
+        &[
+            "rev-list",
+            "--parents",
+            "-n",
+            "1",
+            "--end-of-options",
+            commit,
+        ],
+    )
 }
 
 /// Every path a commit changed against its first parent, a root commit included.
@@ -1486,6 +1659,7 @@ pub fn changed_names(dir: &Path, commit: &str) -> Res<String> {
             "--name-only",
             "-r",
             "--root",
+            "--end-of-options",
             commit,
         ],
     )
@@ -1493,14 +1667,25 @@ pub fn changed_names(dir: &Path, commit: &str) -> Res<String> {
 
 /// One commit's subject line.
 pub fn subject(dir: &Path, commit: &str) -> Res<String> {
-    git(dir, &["log", "-1", "--format=%s", commit])
+    git(
+        dir,
+        &["log", "-1", "--format=%s", "--end-of-options", commit],
+    )
 }
 
 /// The newest commit on `rev`'s first-parent line that touched `path`.
 pub fn last_touch(dir: &Path, rev: &str, path: &str) -> Option<String> {
     opt(
         dir,
-        &["log", "--first-parent", "--format=%H", rev, "--", path],
+        &[
+            "log",
+            "--first-parent",
+            "--format=%H",
+            "--end-of-options",
+            rev,
+            "--",
+            path,
+        ],
     )
 }
 
@@ -1511,12 +1696,22 @@ pub fn check_branch_name(dir: &Path, name: &str) -> Res<String> {
 
 /// Create `branch` at `from`.
 pub fn create_branch(dir: &Path, branch: &str, from: &str) -> Res<()> {
-    git(dir, &["branch", branch, from]).map(|_| ())
+    git(dir, &["branch", "--end-of-options", branch, from]).map(|_| ())
 }
 
 /// Check `branch` out in a worktree at `path`.
 pub fn worktree_add(dir: &Path, path: &Path, branch: &str) -> Res<()> {
-    let r = git(dir, &["worktree", "add", &path.to_string_lossy(), branch]).map(|_| ());
+    let r = git(
+        dir,
+        &[
+            "worktree",
+            "add",
+            "--end-of-options",
+            &path.to_string_lossy(),
+            branch,
+        ],
+    )
+    .map(|_| ());
     forget_trees();
     r
 }
@@ -1528,9 +1723,12 @@ pub fn worktree_add(dir: &Path, path: &Path, branch: &str) -> Res<()> {
 /// A locked worktree is still refused: that takes `--force` twice.
 pub fn worktree_remove(dir: &Path, path: &Path) -> Res<()> {
     let p = path.to_string_lossy();
-    let r = git(dir, &["worktree", "remove", "--force", &p])
-        .map(|_| ())
-        .map_err(|e| busy(&p, e));
+    let r = git(
+        dir,
+        &["worktree", "remove", "--force", "--end-of-options", &p],
+    )
+    .map(|_| ())
+    .map_err(|e| busy(&p, e));
     forget_trees();
     r
 }
@@ -1698,7 +1896,14 @@ fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
     };
     let mut lists = vec![list(&["ls-files", "--stage", "-z"])?];
     for rev in revs {
-        lists.push(list(&["ls-tree", "-r", "-z", rev, "--"])?);
+        lists.push(list(&[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--end-of-options",
+            rev,
+            "--",
+        ])?);
     }
     let names = module_names(at, top);
     let real = |p: &Path| std::fs::canonicalize(p).ok();
@@ -1836,7 +2041,13 @@ pub fn worktree_git_dir(dir: &Path) -> Res<PathBuf> {
 pub fn delete_branch_at(dir: &Path, branch: &str, tip: &str) -> Res<()> {
     git(
         dir,
-        &["update-ref", "-d", &format!("refs/heads/{branch}"), tip],
+        &[
+            "update-ref",
+            "-d",
+            "--end-of-options",
+            &format!("refs/heads/{branch}"),
+            tip,
+        ],
     )
     .map(|_| ())
 }
@@ -1860,7 +2071,16 @@ pub fn branch_refs(dir: &Path) -> Res<String> {
 
 /// `<commit> <parent>...` for every commit on a branch but not on `rev`.
 pub fn tips_outside(dir: &Path, rev: &str) -> Option<String> {
-    opt(dir, &["rev-list", "--parents", "--branches", "--not", rev])
+    opt(
+        dir,
+        &[
+            "rev-list",
+            "--parents",
+            "--branches",
+            "--end-of-options",
+            &format!("^{rev}"),
+        ],
+    )
 }
 
 /// Each path changed between `from` and `to` (the worktree when `to` is None),
@@ -1874,6 +2094,7 @@ pub fn raw_diff(dir: &Path, from: &str, to: Option<&str>) -> Res<String> {
         "--full-index",
         "--no-abbrev",
         no_sub_status(dir),
+        "--end-of-options",
         from,
     ];
     args.extend(to);
@@ -1979,14 +2200,20 @@ pub fn status_with_ignored(dir: &Path) -> Res<String> {
 /// The names changed between `from` and `to`, NUL-separated, under the diff
 /// settings `pinned_diff` fixes so a repository's own config cannot move them.
 pub fn diff_names(dir: &Path, from: &str, to: &str) -> Res<String> {
-    git(dir, &pinned_diff(&["--name-only", "-z", from, to]))
+    git(
+        dir,
+        &pinned_diff(&["--name-only", "-z", "--end-of-options", from, to]),
+    )
 }
 
 /// The `--raw -z` records of the paths changed between `from` and `to`, under the
 /// same pinned settings as `diff_names`: `:<old mode> <new mode> <old> <new> <status>`
 /// NUL, the name, NUL.
 pub fn raw_tree_diff(dir: &Path, from: &str, to: &str) -> Res<String> {
-    git(dir, &pinned_diff(&["--raw", "-z", "--no-abbrev", from, to]))
+    git(
+        dir,
+        &pinned_diff(&["--raw", "-z", "--no-abbrev", "--end-of-options", from, to]),
+    )
 }
 
 /// The names the index differs in from `rev`, NUL-separated, under the same
@@ -1994,7 +2221,10 @@ pub fn raw_tree_diff(dir: &Path, from: &str, to: &str) -> Res<String> {
 pub fn staged_names_from(dir: &Path, rev: &str, env: &[(&str, &str)]) -> Res<Out> {
     raw(
         dir,
-        &pinned("diff", &["--cached", "--name-only", "-z", rev]),
+        &pinned(
+            "diff",
+            &["--cached", "--name-only", "-z", "--end-of-options", rev],
+        ),
         env,
         None,
     )
@@ -2003,13 +2233,18 @@ pub fn staged_names_from(dir: &Path, rev: &str, env: &[(&str, &str)]) -> Res<Out
 /// Replay `branch`'s commits above `upstream` onto `onto`, in `dir`'s worktree.
 pub fn rebase_onto(dir: &Path, onto: &str, upstream: &str) -> Res<Out> {
     subs_kept(&locate(dir)?, &[onto, "HEAD"])?;
-    raw(dir, &["rebase", "--onto", onto, upstream], &[], None)
+    raw(
+        dir,
+        &["rebase", "--onto", onto, "--end-of-options", upstream],
+        &[],
+        None,
+    )
 }
 
 /// Replay the checked-out branch onto `onto`.
 pub fn rebase(dir: &Path, onto: &str) -> Res<Out> {
     subs_kept(&locate(dir)?, &[onto, "HEAD"])?;
-    raw(dir, &["rebase", onto], &[], None)
+    raw(dir, &["rebase", "--end-of-options", onto], &[], None)
 }
 
 /// Abandon a rebase in progress, leaving the branch where it started.
@@ -2021,7 +2256,14 @@ pub fn rebase_abort(dir: &Path) {
 pub fn reset_hard(dir: &Path, sha: &str) {
     let _ = raw(
         dir,
-        &["reset", "--hard", "--no-recurse-submodules", "--quiet", sha],
+        &[
+            "reset",
+            "--hard",
+            "--no-recurse-submodules",
+            "--quiet",
+            "--end-of-options",
+            sha,
+        ],
         &[],
         None,
     );
@@ -2029,18 +2271,43 @@ pub fn reset_hard(dir: &Path, sha: &str) {
 
 /// Fast-forward the checked-out branch to `commit`, or fail saying why.
 pub fn ff_merge(dir: &Path, commit: &str) -> Res<Out> {
-    raw(dir, &["merge", "--ff-only", "--quiet", commit], &[], None)
+    raw(
+        dir,
+        &["merge", "--ff-only", "--quiet", "--end-of-options", commit],
+        &[],
+        None,
+    )
 }
 
 /// The tree `rev` names.
 pub fn tree_of(dir: &Path, rev: &str) -> Res<String> {
-    git(dir, &["rev-parse", &format!("{rev}^{{tree}}")])
+    git(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{tree}}"),
+        ],
+    )
 }
 
 /// Move `name` to `new`, but only while it still points at `old`; `reason` goes
 /// in the reflog. An empty `old` asks for a ref that does not exist yet.
 pub fn update_ref(dir: &Path, name: &str, new: &str, old: &str, reason: &str) -> Res<()> {
-    git(dir, &["update-ref", "-m", reason, name, new, old]).map(|_| ())
+    git(
+        dir,
+        &[
+            "update-ref",
+            "-m",
+            reason,
+            "--end-of-options",
+            name,
+            new,
+            old,
+        ],
+    )
+    .map(|_| ())
 }
 
 /// The empty tree's id, asked of git rather than written down: the hash depends
@@ -2073,12 +2340,12 @@ pub fn review_log(dir: &Path, name: &str, not: &[&str]) -> Res<String> {
         "--reverse",
         "--first-parent",
         "--format=%H%x00%ct%x00%B%x01",
+        "--end-of-options",
         name,
     ];
-    for n in not {
-        args.push("--not");
-        args.push(n);
-    }
+    // `^<rev>` rather than `--not`, which after `--end-of-options` is a name.
+    let not: Vec<String> = not.iter().map(|n| format!("^{n}")).collect();
+    args.extend(not.iter().map(String::as_str));
     git(dir, &args)
 }
 
@@ -2094,35 +2361,53 @@ pub fn review_events(dir: &Path, trunk: &str) -> Res<String> {
             "--format=%H%x00%ct%x00%B%x01",
             "--glob=refs/5w/review/",
             "--glob=refs/5w/log/",
-            "--not",
-            trunk,
+            "--end-of-options",
+            &format!("^{trunk}"),
         ],
     )
 }
 
 /// Drop `name`, but only while it still points at `old`.
 pub fn delete_ref(dir: &Path, name: &str, old: &str) -> Res<()> {
-    git(dir, &["update-ref", "-d", name, old]).map(|_| ())
+    git(dir, &["update-ref", "-d", "--end-of-options", name, old]).map(|_| ())
 }
 
 /// A commit's author: name, email and date, a line each.
 pub fn author_of(dir: &Path, commit: &str) -> Res<String> {
-    git(dir, &["log", "-1", "--format=%an%n%ae%n%aI", commit])
+    git(
+        dir,
+        &[
+            "log",
+            "-1",
+            "--format=%an%n%ae%n%aI",
+            "--end-of-options",
+            commit,
+        ],
+    )
 }
 
 /// The commits of `range`, oldest first, as `git log` walks them.
 pub fn log_shas(dir: &Path, range: &str) -> Res<String> {
-    git(dir, &["log", "--reverse", "--format=%H", range])
+    git(
+        dir,
+        &["log", "--reverse", "--format=%H", "--end-of-options", range],
+    )
 }
 
 /// One commit's whole message.
 pub fn message_of(dir: &Path, commit: &str) -> Res<String> {
-    git(dir, &["log", "-1", "--format=%B", commit])
+    git(
+        dir,
+        &["log", "-1", "--format=%B", "--end-of-options", commit],
+    )
 }
 
 /// One commit's subject line; `None` when it names no commit.
 pub fn subject_opt(dir: &Path, commit: &str) -> Option<String> {
-    opt(dir, &["log", "-1", "--format=%s", commit])
+    opt(
+        dir,
+        &["log", "-1", "--format=%s", "--end-of-options", commit],
+    )
 }
 
 /// Whether this clone's history is cut at a boundary.
@@ -2132,17 +2417,36 @@ pub fn is_shallow(dir: &Path) -> bool {
 
 /// What a symbolic ref points at, as a full ref name.
 pub fn symbolic_ref(dir: &Path, name: &str) -> Option<String> {
-    opt(dir, &["symbolic-ref", "-q", name])
+    opt(dir, &["symbolic-ref", "-q", "--end-of-options", name])
 }
 
 /// `given` as git spells it in full; `None` when it names no ref.
 pub fn full_ref(dir: &Path, given: &str) -> Option<String> {
-    opt(dir, &["rev-parse", "--symbolic-full-name", given])
+    opt(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--symbolic-full-name",
+            "--end-of-options",
+            given,
+        ],
+    )
 }
 
 /// The blob `rev` holds at `path`, by object id.
 pub fn blob_id(dir: &Path, rev: &str, path: &str) -> Option<String> {
-    opt(dir, &["rev-parse", &format!("{rev}:{path}")])
+    opt(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{rev}:{path}"),
+        ],
+    )
 }
 
 /// Whether this repository has any branch at all.
@@ -2164,7 +2468,8 @@ pub fn remotes(dir: &Path) -> Option<String> {
 pub fn push_remote(dir: &Path, trunk: &str) -> Option<String> {
     let all = remotes(dir)?;
     let known = |r: &str| all.lines().any(|l| l == r);
-    let cfg = |k: &str| opt(dir, &["config", "--get", k]).filter(|v| !v.is_empty());
+    let cfg =
+        |k: &str| opt(dir, &["config", "--get", "--end-of-options", k]).filter(|v| !v.is_empty());
     if let Some(r) = cfg(&format!("branch.{trunk}.remote")).filter(|r| known(r)) {
         return Some(r);
     }
@@ -2181,26 +2486,36 @@ pub fn push_remote(dir: &Path, trunk: &str) -> Option<String> {
 /// The commits of `span`, oldest first, with what the trunk already holds cut
 /// away when `not` names it.
 pub fn rev_list_reverse_not(dir: &Path, span: &str, not: Option<&str>) -> Res<String> {
-    let mut args = vec!["rev-list", "--reverse", span];
-    if let Some(t) = not {
-        args.extend(["--not", t]);
-    }
+    let not = not.map(|t| format!("^{t}"));
+    let mut args = vec!["rev-list", "--reverse", "--end-of-options", span];
+    args.extend(not.as_deref());
     git(dir, &args)
 }
 
 /// The commits of `range`, newest first.
 pub fn rev_list(dir: &Path, range: &str) -> Res<String> {
-    git(dir, &["rev-list", range])
+    git(dir, &["rev-list", "--end-of-options", range])
 }
 
 /// Every commit of `span` as `<sha> <tree> <parent>...\t<subject>`.
 pub fn rev_list_shape(dir: &Path, span: &str) -> Res<String> {
-    git(dir, &["rev-list", "--format=%H %T %P%x09%s", span])
+    git(
+        dir,
+        &[
+            "rev-list",
+            "--format=%H %T %P%x09%s",
+            "--end-of-options",
+            span,
+        ],
+    )
 }
 
 /// One commit's body — its message past the subject.
 pub fn body_of(dir: &Path, commit: &str) -> Option<String> {
-    opt(dir, &["log", "-1", "--format=%b", commit])
+    opt(
+        dir,
+        &["log", "-1", "--format=%b", "--end-of-options", commit],
+    )
 }
 
 /// The tree git would make of `a` and `b`, conflicts left in it.
@@ -2216,7 +2531,12 @@ pub fn merge_tree(dir: &Path, a: &str, b: &str) -> Res<Out> {
         git_dir,
         work_tree: None,
     };
-    let (ok, stdout, stderr) = raw_at(&at, &["merge-tree", "--write-tree", a, b], &[], None)?;
+    let (ok, stdout, stderr) = raw_at(
+        &at,
+        &["merge-tree", "--write-tree", "--end-of-options", a, b],
+        &[],
+        None,
+    )?;
     Ok(Out {
         ok,
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -2236,17 +2556,20 @@ pub fn object_kinds(dir: &Path, input: &str) -> Res<Out> {
 
 /// A blob's bytes, by object id.
 pub fn blob(dir: &Path, oid: &str) -> Res<String> {
-    git(dir, &["cat-file", "blob", oid])
+    git(dir, &["cat-file", "blob", "--end-of-options", oid])
 }
 
 /// One commit object as git stores it: its headers, then its message.
 pub fn commit_object(dir: &Path, sha: &str) -> Res<String> {
-    git(dir, &["cat-file", "commit", sha])
+    git(dir, &["cat-file", "commit", "--end-of-options", sha])
 }
 
 /// `diff_names`, for a caller that reads a missing end as no names.
 pub fn diff_names_opt(dir: &Path, from: &str, to: &str) -> Option<String> {
-    opt(dir, &pinned_diff(&["--name-only", "-z", from, to]))
+    opt(
+        dir,
+        &pinned_diff(&["--name-only", "-z", "--end-of-options", from, to]),
+    )
 }
 
 /// What HEAD points at, as a full ref name; `None` when it is detached.
@@ -2261,7 +2584,17 @@ pub fn is_bare(dir: &Path) -> Option<String> {
 
 /// The first-parent line of `commit` that touched `path`, newest first.
 pub fn first_parents_of(dir: &Path, commit: &str, path: &str) -> Option<String> {
-    opt(dir, &["rev-list", "--first-parent", commit, "--", path])
+    opt(
+        dir,
+        &[
+            "rev-list",
+            "--first-parent",
+            "--end-of-options",
+            commit,
+            "--",
+            path,
+        ],
+    )
 }
 
 /// The first-parent line below `rev`, at most `max` commits of it.
@@ -2272,6 +2605,7 @@ pub fn first_parents_max(dir: &Path, rev: &str, max: usize) -> Option<String> {
             "rev-list",
             "--first-parent",
             &format!("--max-count={max}"),
+            "--end-of-options",
             rev,
         ],
     )
@@ -2279,27 +2613,46 @@ pub fn first_parents_max(dir: &Path, rev: &str, max: usize) -> Option<String> {
 
 /// Whether `a` and `b` hold the same thing at `path`.
 pub fn same_at(dir: &Path, a: &str, b: &str, path: &str) -> bool {
-    ok(dir, &["diff", "--quiet", a, b, "--", path])
+    ok(
+        dir,
+        &["diff", "--quiet", "--end-of-options", a, b, "--", path],
+    )
 }
 
 /// `git show <spec>`, for a caller that has built the spec itself.
 pub fn show_spec(dir: &Path, spec: &str) -> Option<String> {
-    opt(dir, &["show", spec])
+    opt(dir, &["show", "--end-of-options", spec])
 }
 
 /// The object `spec` names, if this repository has it and it is one object.
 pub fn verify(dir: &Path, spec: &str) -> Option<String> {
-    opt(dir, &["rev-parse", "--verify", "--quiet", spec])
+    opt(
+        dir,
+        &["rev-parse", "--verify", "--quiet", "--end-of-options", spec],
+    )
 }
 
 /// Whether `rev` names a commit this repository has.
 pub fn has_commit(dir: &Path, rev: &str) -> bool {
-    ok(dir, &["cat-file", "-e", &format!("{rev}^{{commit}}")])
+    ok(
+        dir,
+        &[
+            "cat-file",
+            "-e",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
 }
 
 /// A blob's bytes as they are, for a caller that reads the failure.
 pub fn blob_raw(dir: &Path, oid: &str) -> Res<Out> {
-    raw(dir, &["cat-file", "blob", oid], &[], None)
+    raw(
+        dir,
+        &["cat-file", "blob", "--end-of-options", oid],
+        &[],
+        None,
+    )
 }
 
 /// The unmerged index entries for `name`, a stage each.
@@ -2316,6 +2669,7 @@ pub fn last_touch_short(dir: &Path, rev: &str, path: &str) -> Option<String> {
             "-1",
             "--first-parent",
             "--format=%h",
+            "--end-of-options",
             rev,
             "--",
             path,
@@ -2345,7 +2699,16 @@ fn indexed(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Res<String> {
 
 /// Fill the index `env` names from `rev`'s tree.
 pub fn read_tree(dir: &Path, rev: &str, env: &[(&str, &str)]) -> Res<String> {
-    indexed(dir, &["read-tree", "--no-recurse-submodules", rev], env)
+    indexed(
+        dir,
+        &[
+            "read-tree",
+            "--no-recurse-submodules",
+            "--end-of-options",
+            rev,
+        ],
+        env,
+    )
 }
 
 /// Put one entry in that index, as `<mode>,<blob>,<path>`.

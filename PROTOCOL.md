@@ -19,7 +19,8 @@ If `5w` is installed, use it instead of editing.
 - Fields follow the title, space-separated, any order: `@area`, `!1`–`!4` complexity, `>lane`,
   `needs:#a,#b`, `from:#n` (the task that raised this one; traced, never blocking), `branch:<name>`,
   `rework:"<reason>"`, `via:<how>`, `answer:"<text>"`, `submitted:<sha>`, `reviewed:<sha>`. A field
-  value holds no spaces; `rework` and `answer` are double-quoted with `\"` for a quote.
+  value holds no spaces; `rework` and `answer` are double-quoted with `\"` for a quote. A `branch:`
+  value must be a branch name, never one starting with `-`: any other is an error, and no branch.
 - Lanes are named in `.5w.toml`, each with a kind: `agent` (anything can do it), `restricted`
   (needs a machine, an account or a secret), `manual` (a person, by hand, outside the repository),
   `decision` (the owner's call). A `decision` lane closes `via:decided`, every other `via:self`.

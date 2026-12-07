@@ -947,3 +947,85 @@ fn wt_rm_never_runs_git_in_the_repository_a_submodule_gitfile_names() {
         "the other repository's files were touched"
     );
 }
+
+#[test]
+fn a_branch_named_like_a_flag_is_a_name_or_a_refusal_never_an_option() {
+    let r = Repo::new("flagname");
+    // git itself will not make such a branch, but a ref can be planted.
+    r.git(&r.main, &["update-ref", "refs/heads/--force", "HEAD"]);
+    // HEAD moves on: read as `--force`, the name would cut core/x from HEAD.
+    r.git(&r.main, &["commit", "-q", "--allow-empty", "-m", "x"]);
+    let before = r.git(&r.main, &["for-each-ref", "refs/heads"]);
+    for args in [
+        &["wt", "new", "--force"][..],
+        &["wt", "new", "-x/y"],
+        &["wt", "new", "core/x", "--from", "-x"],
+        &["wt", "add", "--force"],
+        &["wt", "add", "--", "--force"],
+        &["wt", "rm", "--force"],
+        &["wt", "rm", "--", "--force"],
+        &["ship", "--force"],
+        &["ship", "--", "--force"],
+    ] {
+        let o = r.cli(&r.main, args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_ne!(o.status.code(), Some(101), "5w {args:?} panicked: {err}");
+        assert!(
+            r.git(&r.main, &["for-each-ref", "refs/heads"]) == before,
+            "5w {args:?} changed the branches: {err}"
+        );
+    }
+    assert!(!r.root.join("wt").join("--force").exists());
+    // Named as a parent it is refused: a child of it could never ship.
+    let e = r.refuses(&r.main, &["wt", "new", "core/x", "--from", "--force"]);
+    assert!(e.contains("is not a branch name 5w takes"), "{e}");
+    assert!(
+        !r.git(&r.main, &["for-each-ref", "refs/heads"])
+            .contains("core/x")
+    );
+    // A revision argument is a name, not a flag: a planted `--tip` at the
+    // submitted commit resolves (read as an option, rev-parse would refuse it).
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "core/y"]);
+    r.commit_in(&r.wt("core/y"), "y.txt", "y\n");
+    // Submitted as the planted branch it is refused: the event would name it.
+    let e = r.refuses(&r.main, &["submit", "1", "--force"]);
+    assert!(e.contains("not a valid branch name"), "{e}");
+    r.ok(&r.main, &["submit", "1", "core/y"]);
+    let tip = r.git(&r.main, &["rev-parse", "core/y"]);
+    r.git(&r.main, &["update-ref", "refs/heads/--tip", &tip]);
+    r.ok(&r.main, &["accept", "1", "--at", "--tip"]);
+    assert!(
+        r.line(1).contains(&format!("reviewed:{tip}")),
+        "{}",
+        r.line(1)
+    );
+    // Nor is a name the queue refuses recorded as a parent after the fact:
+    // `@`, planted, which git reads as HEAD (a dash name is an unknown flag there).
+    r.git(&r.main, &["update-ref", "refs/heads/@", "HEAD~1"]);
+    let e = r.refuses(&r.main, &["wt", "reparent", "core/y", "@"]);
+    assert!(e.contains("is not a branch name 5w takes"), "{e}");
+    assert_eq!(
+        r.git(&r.main, &["config", "git-town-branch.core/y.parent"]),
+        "main"
+    );
+    // Nothing was attached, deleted or rebased by being read as an option.
+}
+
+/// A name git takes but the queue does not (`@`, which git reads as HEAD) never
+/// becomes a branch through 5w: it could not be submitted or shipped.
+#[test]
+fn wt_takes_only_a_branch_name_the_queue_takes() {
+    let r = Repo::new("atname");
+    let before = r.git(&r.main, &["for-each-ref", "refs/heads"]);
+    for args in [
+        &["wt", "new", "@"][..],
+        &["wt", "new", "-q"],
+        &["wt", "add", "@"],
+    ] {
+        let e = r.refuses(&r.main, args);
+        assert!(e.contains("not a valid branch name"), "5w {args:?}: {e}");
+    }
+    assert_eq!(r.git(&r.main, &["for-each-ref", "refs/heads"]), before);
+    assert!(!r.root.join("wt").join("@").exists());
+}
