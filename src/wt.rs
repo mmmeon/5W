@@ -593,7 +593,7 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         if let Some(dir) = w {
             drop_submodules(dir, b, false)?;
             unlink(repo, dir)?;
-            git::worktree_remove(p, dir, false)?;
+            git::worktree_remove(p, dir)?;
         }
         // Deleted only if the branch still points where it was checked.
         git::delete_branch_at(p, b, tip)?;
@@ -936,7 +936,7 @@ pub fn remove(repo: &Repo, branch: &str, force: bool) -> Res<()> {
     if n > 0 {
         println!("wt: unlinked {n} artifact(s)");
     }
-    git::worktree_remove(&repo.primary, &dir, force)?;
+    git::worktree_remove(&repo.primary, &dir)?;
     println!("wt: removed {} (branch {branch} kept)", dir.display());
     Ok(())
 }

@@ -454,6 +454,77 @@ fn with_an_allowlist_only_the_repositories_it_names_run() {
     // An empty allowlist names nothing.
     allowlist(&r, &[]);
     r.refuses(&r.main, &["ready"]);
+    // `~` alone is the home directory, here the repository's.
+    allowlist(&r, &["~"]);
+    let mut c = Command::new(bin5w());
+    c.arg("ready").current_dir(&r.main);
+    env(&mut c, &r.root);
+    let o = c.env("HOME", &main).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn a_checkout_whose_git_directory_is_kept_elsewhere_is_refused() {
+    let r = Repo::new("sepgit");
+    // Its own .git is where it should be, and 5w runs from inside it too, as
+    // a server's hooks do.
+    r.ok(&r.main.join(".git"), &["ready"]);
+    // `git init --separate-git-dir`: the checkout's .git is a gitfile naming
+    // a git directory elsewhere, whose parent is not the checkout.
+    let w = r.root.join("w");
+    let store = r.root.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    r.git(
+        &r.root,
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            &format!("--separate-git-dir={}", store.join("g.git").display()),
+            w.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(w.join("README"), "hi\n").unwrap();
+    r.git(&w, &["add", "README"]);
+    r.git(&w, &["commit", "-qm", "init"]);
+    let head = r.git(&w, &["rev-parse", "HEAD"]);
+    let err = r.refuses(&w, &["init"]);
+    assert!(
+        err.contains("is not the .git directory of the checkout"),
+        "{err}"
+    );
+    assert_eq!(r.git(&w, &["rev-parse", "HEAD"]), head);
+    assert_eq!(r.git(&w, &["status", "--porcelain"]), "");
+    assert_eq!(
+        std::fs::read_dir(&store).unwrap().count(),
+        1,
+        "5w wrote beside the git directory"
+    );
+    // A submodule's checkout, whose git directory is kept under its
+    // superproject's .git.
+    let up = r.root.join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    r.git(&up, &["init", "-q", "-b", "main"]);
+    r.commit_in(&up, "f", "1\n");
+    r.git(
+        &r.main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            up.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    let err = r.refuses(&r.main.join("sub"), &["init"]);
+    assert!(
+        err.contains("is not the .git directory of the checkout"),
+        "{err}"
+    );
+    assert!(!r.main.join("sub/TASKS.md").exists());
 }
 
 #[test]
