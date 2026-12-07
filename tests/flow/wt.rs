@@ -515,7 +515,7 @@ fn commit_worktrees_settings(r: &Repo, extra: &str) {
 fn hardened_a_committed_root_does_not_move_where_worktrees_go() {
     let r = Repo::new("hardroot");
     allowlist(&r, &[r.main.to_str().unwrap()]);
-    commit_worktrees_settings(&r, "root = \"../..\"");
+    commit_worktrees_settings(&r, "root = \"../moved\"");
     let o = r.cli_with_relative_wt(&r.main, &["wt", "new", "core/x"]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success(), "{err}");
@@ -524,12 +524,13 @@ fn hardened_a_committed_root_does_not_move_where_worktrees_go() {
             && err.contains("`git config 5w.worktreeRoot <dir>`"),
         "{err}"
     );
-    // The default, beside the repository: not two levels up.
+    // The default, beside the repository: not where the checkout says.
     assert!(r.root.join("repo-wt/core-x").is_dir(), "{err}");
-    assert!(!r.root.parent().unwrap().join("core-x").exists(), "{err}");
+    assert!(!r.root.join("moved").exists(), "{err}");
     r.git(&r.main, &["branch", "core/y"]);
     r.ok_with_relative_wt(&r.main, &["wt", "add", "core/y"]);
     assert!(r.root.join("repo-wt/core-y").is_dir());
+    assert!(!r.root.join("moved").exists());
     let out = r.ok(&r.main, &["doctor"]);
     assert!(
         out.contains("note: worktrees.root is not read while"),
@@ -551,6 +552,7 @@ fn hardened_a_root_not_beside_the_repository_is_refused_in_one_line() {
     let far = r.root.join("far/away");
     std::fs::create_dir_all(&far).unwrap();
     std::os::unix::fs::symlink(&far, r.root.join("lnk")).unwrap();
+    std::os::unix::fs::symlink(r.root.join("nowhere"), r.root.join("dangle")).unwrap();
     let refused = |root: &str, why: &str| {
         r.git(&r.main, &["config", "5w.worktreeRoot", root]);
         for args in [["wt", "new", "core/x"], ["wt", "add", "core/y"]] {
@@ -571,6 +573,8 @@ fn hardened_a_root_not_beside_the_repository_is_refused_in_one_line() {
     refused("../lnk", beside);
     refused("../repo-wt/../..", beside);
     refused(".", "is the repository itself");
+    // A symlink to nothing is refused before the branch is made, not by git after.
+    refused("../dangle", "leads through a symlink to nothing");
     // The environment's root is held to the same rule.
     let args = ["wt", "new", "core/x"];
     let mut c = Command::new(bin5w());
@@ -599,7 +603,7 @@ fn hardened_wt_link_and_wt_install_read_only_git_config() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success(), "{err}");
     assert!(
-        err.contains("worktrees.install, .worktree-links is not read while")
+        err.contains("worktrees.install, worktrees.links_file are not read while")
             && err.contains("`git config 5w.install <command>`")
             && err.contains("`git config --add 5w.link <pattern> (a line each)`"),
         "{err}"
@@ -647,26 +651,119 @@ fn without_the_allowlist_the_checkout_sets_the_worktree_settings_as_before() {
     r.commit_in(&r.main, ".5w.toml", &cfg.replace("../custom-wt", ".."));
     r.ok_with_relative_wt(&r.main, &["wt", "new", "core/y"]);
     assert!(r.root.join("core-y").is_dir());
+    // And as subdirectories of the checkout itself.
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        &cfg.replace("root = \"..\"", "root = \".\""),
+    );
+    r.ok_with_relative_wt(&r.main, &["wt", "new", "core/z"]);
+    assert!(r.main.join("core-z").is_dir());
+    r.git(&r.main, &["branch", "core/w"]);
+    r.ok_with_relative_wt(&r.main, &["wt", "add", "core/w"]);
+    assert!(r.main.join("core-w").is_dir());
+    let out = r.ok_with_relative_wt(&r.main, &["wt", "prune"]);
+    assert!(
+        out.contains("remove core/z") && out.contains("remove core/w"),
+        "{out}"
+    );
 }
 
 #[test]
-fn a_root_that_is_the_repository_or_the_filesystem_root_is_refused_without_the_allowlist() {
-    let r = Repo::new("rootself");
-    commit_worktrees_settings(&r, "root = \".\"");
+fn a_root_that_cannot_hold_a_worktree_is_refused_before_the_branch_is_made() {
+    let r = Repo::new("rootnothing");
+    // Without the allowlist: a root that is a symlink to nothing, from .5w.toml.
+    std::os::unix::fs::symlink(r.root.join("nowhere"), r.root.join("dangle")).unwrap();
+    commit_worktrees_settings(&r, "root = \"../dangle\"");
     let args = ["wt", "new", "core/x"];
     let err = refusal(&r.cli_with_relative_wt(&r.main, &args), &args);
     assert!(
-        err.contains("is the repository itself")
+        err.contains("leads through a symlink to nothing")
             && err.contains("point worktrees.root in .5w.toml"),
         "{err}"
     );
-    assert!(!r.main.join("core-x").exists());
+    assert!(
+        !r.git(&r.main, &["branch", "--list", "core/x"])
+            .contains("core/x")
+    );
+    // `/`, which the write check refused already, by name.
     let mut c = Command::new(bin5w());
     c.args(args).current_dir(&r.main);
     env(&mut c, &r.root);
     let o = c.env("FIVEW_WT_ROOT", "/").output().unwrap();
     let err = refusal(&o, &args);
     assert!(err.contains("is the filesystem root"), "{err}");
+}
+
+#[test]
+fn doctor_reports_a_worktree_root_wt_new_refuses() {
+    let r = Repo::new("doctorroot");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    r.ok_with_relative_wt(&r.main, &["doctor"]);
+    r.git(&r.main, &["config", "5w.worktreeRoot", "../far/away"]);
+    let o = r.cli_with_relative_wt(&r.main, &["doctor"]);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    let line: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains("worktree root"))
+        .collect();
+    assert_eq!(line.len(), 1, "{out}");
+    assert!(
+        line[0].contains("is not a directory directly inside")
+            && line[0].contains("`git config 5w.worktreeRoot <dir>`"),
+        "{out}"
+    );
+}
+
+#[test]
+fn hardened_wt_prune_with_a_refused_root_keeps_worktrees_and_drops_the_rest() {
+    let r = Repo::new("hardprune");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    r.ok_with_relative_wt(&r.main, &["wt", "new", "core/a"]);
+    let a = r.root.join("repo-wt/core-a");
+    r.git(&r.main, &["branch", "core/b"]);
+    r.git(&r.main, &["config", "5w.worktreeRoot", "../far/away"]);
+    let out = r.ok_with_relative_wt(&r.main, &["wt", "prune", "--yes"]);
+    assert!(
+        out.contains("no worktree is removed until it is fixed")
+            && out.contains("kept core/a — the worktree root is refused"),
+        "{out}"
+    );
+    assert!(a.is_dir(), "{out}");
+    assert!(
+        r.git(&r.main, &["branch", "--list", "core/a"])
+            .contains("core/a")
+    );
+    assert!(
+        !r.git(&r.main, &["branch", "--list", "core/b"])
+            .contains("core/b"),
+        "{out}"
+    );
+}
+
+#[test]
+fn hardened_a_links_file_value_the_checkout_wrote_is_never_echoed() {
+    let r = Repo::new("hardecho");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    let hostile = "li'\"`$(id)x";
+    commit_worktrees_settings(&r, "links_file = \"li'\\\"`$(id)x\"");
+    std::fs::write(r.main.join(hostile), "cache/*\n").unwrap();
+    let o = r.cli(&r.main, &["wt", "new", "core/x"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(
+        err.contains("worktrees.links_file is not read while"),
+        "{err}"
+    );
+    let wt = r.wt("core/x");
+    let mut outs = vec![format!("{}{err}", String::from_utf8_lossy(&o.stdout))];
+    outs.push(r.ok(&wt, &["wt", "link"]));
+    outs.push(r.ok(&r.main, &["doctor"]));
+    for out in outs {
+        assert!(!out.contains("$(id)") && !out.contains("li'"), "{out}");
+    }
 }
 
 /// A repository whose trunk has a submodule `sub`, a worktree `core/thing` with it
