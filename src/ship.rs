@@ -402,8 +402,8 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         if let Some((path, why)) = wt::submodule_blocker(&subs, false)? {
             bail!(
                 "submodule {} in {} has {why}; {} before shipping",
-                git::esc(&path),
-                w.display(),
+                path,
+                git::esc_path(w),
                 wt::blocker_fix(why)
             );
         }

@@ -687,7 +687,7 @@ fn worktree_blocker(repo: &Repo, dir: &Path) -> Option<String> {
     }
     match git::submodules(dir).and_then(|s| submodule_blocker(&s, false)) {
         Err(e) => return Some(e),
-        Ok(Some((path, why))) => return Some(format!("submodule {} has {why}", git::esc(&path))),
+        Ok(Some((path, why))) => return Some(format!("submodule {path} has {why}")),
         Ok(None) => {}
     }
     match crate::ship::ignored_files(repo, dir) {
@@ -991,8 +991,8 @@ fn submodules_to_drop(dir: &Path, branch: &str, force: bool) -> Res<Vec<git::Sub
     if let Some((path, why)) = submodule_blocker(&subs, force)? {
         bail!(
             "submodule {} in {} has {why}; {}, or `5w wt rm {branch} --force` to discard them",
-            git::esc(&path),
-            dir.display(),
+            path,
+            git::esc_path(dir),
             blocker_fix(why)
         );
     }
@@ -1027,8 +1027,8 @@ pub fn refuse_locked(dir: &Path) -> Res<()> {
     if git::worktree_git_dir(dir)?.join("locked").exists() {
         bail!(
             "{} is locked; `git worktree unlock {}` first",
-            dir.display(),
-            dir.display()
+            git::esc_path(dir),
+            git::esc_path(dir)
         );
     }
     Ok(())
