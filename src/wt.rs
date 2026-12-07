@@ -537,8 +537,15 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
             .filter_map(|e| e.branch),
     );
     let busy = busy_branches(repo)?;
-    let root = repo.wt_root()?;
-    let root = fs::canonicalize(&root).unwrap_or(root);
+    // Hardened, a root 5w refuses locates no worktree as 5w's: each is kept, and
+    // branches with none still go.
+    let root = match repo.wt_root_to_read() {
+        Ok(root) => Some(fs::canonicalize(&root).unwrap_or(root)),
+        Err(e) => {
+            println!("wt prune: {e} — no worktree is removed until it is fixed");
+            None
+        }
+    };
     let wts = git::worktrees(p)?;
     let primary = fs::canonicalize(p).unwrap_or(p.clone());
     let cwd = fs::canonicalize(&repo.cwd).unwrap_or(repo.cwd.clone());
@@ -590,7 +597,9 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         if dir == primary {
             continue;
         }
-        let why = if !dir.starts_with(&root) {
+        let why = if root.is_none() {
+            "the worktree root is refused (above)".to_string()
+        } else if !root.as_ref().is_some_and(|r| dir.starts_with(r)) {
             "worktree outside worktrees.root".to_string()
         } else if w.held {
             "worktree is locked or missing — `git worktree list`".to_string()
@@ -809,9 +818,11 @@ fn patterns(repo: &Repo) -> Vec<String> {
         Some(_) => git::config_all(&repo.primary, "5w.link"),
         None => fs::read_to_string(repo.primary.join(&repo.cfg.links_file)).ok(),
     };
-    let Some(s) = s else {
-        return vec![];
-    };
+    s.as_deref().map(pattern_lines).unwrap_or_default()
+}
+
+/// The patterns a link list holds: its lines, trimmed, but blank ones and `#` comments.
+fn pattern_lines(s: &str) -> Vec<String> {
     s.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -902,13 +913,13 @@ fn unlink(repo: &Repo, dest: &Path) -> Res<usize> {
 /// `worktrees.install_marker`, or, hardened (`git::hardened`), only the owner's
 /// `5w.install` and `5w.installMarker` — a committed command is run by whoever
 /// next installs.
-fn install_settings(repo: &Repo) -> (Option<String>, Option<String>) {
-    match git::hardened() {
-        Some(_) => {
+fn install_settings(repo: &Repo, hardened: bool) -> (Option<String>, Option<String>) {
+    match hardened {
+        true => {
             let get = |k| git::config(&repo.primary, k).filter(|v| !v.trim().is_empty());
             (get("5w.install"), get("5w.installMarker"))
         }
-        None => (repo.cfg.install.clone(), repo.cfg.install_marker.clone()),
+        false => (repo.cfg.install.clone(), repo.cfg.install_marker.clone()),
     }
 }
 
@@ -919,10 +930,8 @@ pub fn moved_note(repo: &Repo) -> Option<String> {
     let file = git::hardened()?;
     let p = &repo.primary;
     let unset = |k: &str| git::config_all(p, k).is_none_or(|v| v.trim().is_empty());
-    let links = fs::read_to_string(p.join(&repo.cfg.links_file)).is_ok_and(|s| {
-        s.lines()
-            .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
-    });
+    let links = fs::read_to_string(p.join(&repo.cfg.links_file))
+        .is_ok_and(|s| !pattern_lines(&s).is_empty());
     let mut keys = Vec::new();
     let mut fixes = Vec::new();
     for (set, key, git_key, fix) in [
@@ -946,7 +955,8 @@ pub fn moved_note(repo: &Repo) -> Option<String> {
         ),
         (
             links,
-            repo.cfg.links_file.as_str(),
+            // The key, never its value: the checkout wrote that.
+            "worktrees.links_file",
             "5w.link",
             "git config --add 5w.link <pattern> (a line each)",
         ),
@@ -959,8 +969,12 @@ pub fn moved_note(repo: &Repo) -> Option<String> {
     if keys.is_empty() {
         return None;
     }
+    let (verb, it) = match keys.len() {
+        1 => ("is", "it"),
+        _ => ("are", "them"),
+    };
     Some(format!(
-        "{} is not read while {} exists — the owner sets it in git config: {}",
+        "{} {verb} not read while {} exists — the owner sets {it} in git config: {}",
         keys.join(", "),
         file.display(),
         fixes.join(", ")
@@ -968,11 +982,12 @@ pub fn moved_note(repo: &Repo) -> Option<String> {
 }
 
 pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
-    let (cmd, marker) = install_settings(repo);
+    let hardened = git::hardened().is_some();
+    let (cmd, marker) = install_settings(repo, hardened);
     let Some(cmd) = cmd else {
-        match git::hardened() {
-            Some(_) => println!("wt: no 5w.install in git config, nothing to install"),
-            None => println!("wt: no worktrees.install configured, nothing to install"),
+        match hardened {
+            true => println!("wt: no 5w.install in git config, nothing to install"),
+            false => println!("wt: no worktrees.install configured, nothing to install"),
         }
         return Ok(());
     };

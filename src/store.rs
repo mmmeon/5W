@@ -299,20 +299,24 @@ fn normalize(p: &Path) -> PathBuf {
 }
 
 /// `p` (already `normalize`d) through every symlink: its longest existing
-/// prefix canonicalized, the rest appended as written.
-fn resolve(p: &Path) -> PathBuf {
+/// prefix canonicalized, the rest appended as written. `None` when a prefix is
+/// there but cannot be followed: a symlink to nothing (or a loop).
+fn resolve(p: &Path) -> Option<PathBuf> {
     let mut head = p.to_path_buf();
     let mut tail = Vec::new();
     loop {
         if let Ok(real) = fs::canonicalize(&head) {
-            return tail.iter().rev().fold(real, |acc, n| acc.join(n));
+            return Some(tail.iter().rev().fold(real, |acc, n| acc.join(n)));
+        }
+        if head.symlink_metadata().is_ok() {
+            return None;
         }
         match (head.file_name().map(|n| n.to_os_string()), head.parent()) {
             (Some(n), Some(up)) => {
                 tail.push(n);
                 head = up.to_path_buf();
             }
-            _ => return p.to_path_buf(),
+            _ => return Some(p.to_path_buf()),
         }
     }
 }
@@ -686,19 +690,16 @@ impl Repo {
     /// printed under it is clean. Lexical, not `fs::canonicalize`: symlinks stay as written.
     /// A relative root, from `$FIVEW_WT_ROOT`, `5w.worktreeRoot` or `worktrees.root`, is read
     /// from the primary checkout whatever the current directory, so checks and `git worktree
-    /// add` agree.
+    /// add` agree. Unchecked, with what named it (`None`: the default): `wt_root` checks it.
     ///
     /// Hardened (`git::hardened`), the checkout's `worktrees.root` is not read — a branch
-    /// landed with `ship --force` could move it — and the root must be a directory directly
-    /// beside the repository, `..` taken by name and then symlinks resolved. Always refused:
-    /// the repository itself and `/`, which no worktree layout uses.
-    pub fn wt_root(&self) -> Res<PathBuf> {
-        let hardened = git::hardened();
+    /// landed with `ship --force` could move it.
+    pub fn wt_root_named(&self) -> (PathBuf, Option<&'static str>) {
         // An empty or blank value counts as unset: joined on, it would put worktrees in the primary.
         let set = |r: &str| !r.trim().is_empty();
         let (root, from) = match std::env::var_os("FIVEW_WT_ROOT") {
             Some(r) if set(&r.to_string_lossy()) => (self.primary.join(r), Some("FIVEW_WT_ROOT")),
-            _ => match hardened {
+            _ => match git::hardened() {
                 Some(_) => match git::config(&self.primary, "5w.worktreeRoot").filter(|r| set(r)) {
                     Some(r) => (self.primary.join(r), Some("5w.worktreeRoot")),
                     None => (self.default_wt_root(), None),
@@ -709,32 +710,50 @@ impl Repo {
                 },
             },
         };
-        let root = normalize(&root);
-        let real = resolve(&root);
-        let parent = self.primary.parent();
-        let bad = if real == self.primary {
-            Some("is the repository itself")
-        } else if real.parent().is_none() {
-            Some("is the filesystem root")
-        } else if hardened.is_some() && real.parent() != parent {
-            Some("is not a directory directly inside the repository's parent directory")
-        } else {
-            None
+        (normalize(&root), from)
+    }
+
+    /// The root `wt new` and `wt add` create worktrees under, refused in one line naming
+    /// the fix when it is `/`, or leads through a symlink to nothing (neither can hold a
+    /// worktree). Hardened, also unless it is a directory directly inside the repository's
+    /// parent directory — `..` taken by name, then symlinks resolved — and not the
+    /// repository itself. The refusal echoes the root, which comes from git config, the
+    /// environment, or (not hardened) the checkout's own config.
+    pub fn wt_root(&self) -> Res<PathBuf> {
+        let (root, from) = self.wt_root_named();
+        let hardened = git::hardened().is_some();
+        let parent = self.primary.parent().unwrap_or(&self.primary);
+        let why = match resolve(&root) {
+            None => "leads through a symlink to nothing",
+            Some(real) if real.parent().is_none() => "is the filesystem root",
+            Some(real) if hardened && real == self.primary => "is the repository itself",
+            Some(real) if hardened && real.parent() != Some(parent) => {
+                "is not a directory directly inside the repository's parent directory"
+            }
+            _ => return Ok(root),
         };
-        let Some(why) = bad else {
-            return Ok(root);
-        };
-        let fix = match from {
-            Some("FIVEW_WT_ROOT") => "unset FIVEW_WT_ROOT, or point it at",
-            Some("worktrees.root") => "point worktrees.root in .5w.toml at",
-            _ => "`git config 5w.worktreeRoot <dir>` with",
+        let fix = match (from, hardened) {
+            (Some("FIVEW_WT_ROOT"), _) => "unset FIVEW_WT_ROOT, or point it at another directory",
+            (Some("worktrees.root"), _) => "point worktrees.root in .5w.toml at another directory",
+            (_, true) => {
+                "name a directory beside the repository with `git config 5w.worktreeRoot <dir>`"
+            }
+            (_, false) => "fix or remove it, or set worktrees.root in .5w.toml",
         };
         bail!(
-            "worktree root {} ({}) {why}; {fix} a directory beside the repository, e.g. {}",
+            "worktree root {} ({}) {why}; {fix}",
             root.display(),
-            from.unwrap_or("the default"),
-            self.default_wt_root().display()
+            from.unwrap_or("the default")
         )
+    }
+
+    /// The root a reader of existing worktrees compares them to (`wt prune`, the
+    /// committed-link check): checked as `wt_root` when hardened, as written otherwise.
+    pub fn wt_root_to_read(&self) -> Res<PathBuf> {
+        match git::hardened() {
+            Some(_) => self.wt_root(),
+            None => Ok(self.wt_root_named().0),
+        }
     }
 
     /// `../<repo>-wt`: beside the repository, named for it.
