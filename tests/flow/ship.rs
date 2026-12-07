@@ -930,6 +930,10 @@ fn the_no_recurse_setting_reaches_the_hooks_git_runs_for_a_fast_forward() {
     let o = r.cli(&r.main, &["ship", "--ff", "f/a"]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(
+        o.status.success(),
+        "ship failed with the hook in place: {err}"
+    );
+    assert!(
         !marker.exists(),
         "git ran inside the repository the submodule's gitfile names: {err}"
     );

@@ -1135,7 +1135,7 @@ fix runs no git inside the submodule, whose config whoever wrote the checkout co
 `git submodule absorbgitdirs` nor `submodule update`): move the whole submodule out of the worktree
 and leave an empty directory, `mv <worktree>/sub <elsewhere> && mkdir <worktree>/sub`, after which
 `submit`, `ship` and a plain `wt rm` all work; for a `.git` gitfile with no git directory kept
-behind it, `rm -rf` that directory and `mkdir` it (this discards its working files). A directory
+behind it, `rm -rf` that directory and `mkdir` it (this discards its working files). That command is printed only for a plain path: every directory below the worktree's top a real directory (a symlink on the way is named and never acted through) and nothing in the path beyond `A-Za-z0-9._+,@=:/-`; any other gets the same advice in words. A path or name someone else chose is escaped in these messages (control characters, quotes, backtick, backslash). A directory
 with files in it where a submodule is not checked out (git's status does not look there) refuses a
 plain `wt rm`, `wt prune` and `ship` too, since removing the worktree would delete them; `--force`
 discards them like any uncommitted file.
