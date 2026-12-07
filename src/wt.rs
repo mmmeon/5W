@@ -685,7 +685,7 @@ fn worktree_blocker(repo: &Repo, dir: &Path) -> Option<String> {
     if git::dirty(dir).unwrap_or(true) {
         return Some(format!("uncommitted or untracked files in {}", tilde(dir)));
     }
-    match git::submodules(dir).and_then(|s| submodule_blocker(&s)) {
+    match git::submodules(dir).and_then(|s| submodule_blocker(&s, false)) {
         Err(e) => return Some(e),
         Ok(Some((path, why))) => return Some(format!("submodule {path} has {why}")),
         Ok(None) => {}
@@ -931,41 +931,44 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
     Ok(())
 }
 
-/// The first submodule with uncommitted or untracked files or commits no remote has, with the reason.
-/// Each is read through the git directory git keeps for it under the worktree's
-/// own, never the one its `.git` names; one with its history inside the
-/// worktree is not read at all, and refused naming the fix rather than
-/// `--force`, which would delete that history (`kept_history`).
-fn submodule_blocker(subs: &[git::Sub]) -> Res<Option<(String, &'static str)>> {
+/// The first submodule with uncommitted or untracked files, commits no remote
+/// has, or files of its own in a directory git has not checked out, with the
+/// reason — none of which `force` asks about. Each is read through the git
+/// directory git keeps for it under the worktree's own, never the one its `.git`
+/// names; one that cannot be read that way (its history inside the worktree, say)
+/// is refused with the fix, `force` or not: `--force` would delete a history that
+/// may exist nowhere else.
+pub(crate) fn submodule_blocker(
+    subs: &[git::Sub],
+    force: bool,
+) -> Res<Option<(String, &'static str)>> {
     for sub in subs {
+        if sub.is_stray() {
+            if !force {
+                return Ok(Some((
+                    sub.path.clone(),
+                    "files of its own in a directory git has not checked out",
+                )));
+            }
+            continue;
+        }
         if !sub.has_git_dir() {
             return Err(git::absorb_fix(sub));
         }
-        if git::sub_dirty(sub)? {
-            return Ok(Some((sub.path.clone(), "uncommitted or untracked files")));
-        }
-        if git::sub_only_here(sub)? {
-            return Ok(Some((sub.path.clone(), "commits no remote has")));
+        if !force {
+            if git::sub_dirty(sub)? {
+                return Ok(Some((sub.path.clone(), "uncommitted or untracked files")));
+            }
+            if git::sub_only_here(sub)? {
+                return Ok(Some((sub.path.clone(), "commits no remote has")));
+            }
         }
         // Removing the worktree takes the nested submodules' git dirs with it.
-        if let Some(found) = submodule_blocker(&git::nested(sub)?)? {
+        if let Some(found) = submodule_blocker(&git::nested(sub)?, force)? {
             return Ok(Some(found));
         }
     }
     Ok(None)
-}
-
-/// Refuse a submodule, nested ones included, without a git directory kept for it
-/// under the worktree's own: a history in a `.git` directory inside the worktree
-/// may exist nowhere else, so not even `--force` deletes it.
-fn kept_history(subs: &[git::Sub]) -> Res<()> {
-    for sub in subs {
-        if !sub.has_git_dir() {
-            return Err(git::absorb_fix(sub));
-        }
-        kept_history(&git::nested(sub)?)?;
-    }
-    Ok(())
 }
 
 /// The submodules checked out in `dir`, which go before the worktree can. Unless
@@ -976,8 +979,7 @@ fn kept_history(subs: &[git::Sub]) -> Res<()> {
 /// directory inside the worktree.
 fn submodules_to_drop(dir: &Path, branch: &str, force: bool) -> Res<Vec<git::Sub>> {
     let subs = git::submodules(dir)?;
-    kept_history(&subs)?;
-    if !force && let Some((path, why)) = submodule_blocker(&subs)? {
+    if let Some((path, why)) = submodule_blocker(&subs, force)? {
         bail!(
             "submodule {path} in {} has {why}; push or clean them, or `5w wt rm {branch} --force` to discard them",
             dir.display()
@@ -992,10 +994,12 @@ fn submodules_to_drop(dir: &Path, branch: &str, force: bool) -> Res<Vec<git::Sub
 /// Not `git submodule deinit`: it runs git inside each submodule, in whatever
 /// repository that submodule's `.git` names.
 fn drop_submodules(dir: &Path, subs: &[git::Sub]) -> Res<()> {
+    // A directory git has not checked out goes with the worktree.
+    let subs: Vec<_> = subs.iter().filter(|s| !s.is_stray()).collect();
     if subs.is_empty() {
         return Ok(());
     }
-    for sub in subs {
+    for sub in &subs {
         git::unpopulate(sub)?;
     }
     let modules = git::worktree_git_dir(dir)?.join("modules");
