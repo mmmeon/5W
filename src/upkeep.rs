@@ -217,8 +217,12 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
         .iter()
         .map(|(_, p)| crate::writable::Part::Path(p.clone()))
         .collect();
-    let rerun =
-        crate::writable::command_line(&format!("{} update-files", repo.cfg.cmd_tasks), args);
+    // It writes into this worktree: the rerun goes there first.
+    let rerun = format!(
+        "{} && {}",
+        crate::writable::command_line("cd", &[top.display().to_string()]),
+        crate::writable::command_line(&format!("{} update-files", repo.cfg.cmd_tasks), args)
+    );
     crate::writable::require(repo, &parts, &rerun)?;
     if stale {
         fs::write(&proto, &want).map_err(|e| e.to_string())?;

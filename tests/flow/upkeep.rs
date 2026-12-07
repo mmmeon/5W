@@ -158,7 +158,9 @@ fn update_files_refuses_before_writing_when_a_stale_hook_is_read_only() {
     );
     let err = r.refuses(&r.main, &["update-files", "--pin"]);
     assert!(
-        err.contains("pre-commit") && err.contains("`5w update-files --pin` where it can be"),
+        err.contains("pre-commit")
+            && err.contains(" && 5w update-files --pin` where it can be")
+            && err.contains("`cd "),
         "{err}"
     );
     assert_eq!(
