@@ -26,6 +26,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub struct Repo {
     pub cwd: PathBuf,
     pub primary: PathBuf,

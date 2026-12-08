@@ -266,7 +266,7 @@ decision task; `submit` and `accept` warn on one, since nothing can check who di
 5w delegate 14                  # the brief: body, rework note, docs, branch, what to do when done
 5w wt new faces/header          # branch + worktree, child of whatever you stand on
 cd "$(5w wt path faces/header)"
-# … work, commit …
+# … work, commit (from a sandbox that cannot: 5w commit -m <msg> --all) …
 5w submit 14                    # worker: hands it back; records the tip
 
 5w review                       # supervisor: diffstat, drift since submit, the checklist
@@ -1399,6 +1399,62 @@ come back or in place of a parent directory — restoring would take it along �
 anything it cannot hash — checking all of that before it touches a file — then restores those files from
 `HEAD` and deletes the ones the branch adds. Doctor stays quiet about what it cannot compare, and
 narrows hundreds of branches to the possible copies in one git call.
+
+### Committing from a sandbox
+
+```bash
+5w commit [<branch>] -m <message> (--all | -- <path>...)
+```
+
+A sandbox that keeps `.git/worktrees` read-only (above) lets an agent edit a worktree's files but
+not commit there: git writes the worktree's index, HEAD and reflog under
+`<common>/worktrees/<name>`. `5w commit`, run as a bare call outside the sandbox, commits for it, in
+the worktree that holds `<branch>` (default: the one you stand in), so it works from the primary
+too. It is a commit made with your account for a caller you may not trust, so **it runs only
+hardened**: without `~/.config/5w/repos` listing the repository (above) it refuses in one line and
+runs no git at all. Unhardened, the repository is whatever the caller's directory and a worktree's
+`.git` file lead git to — a repository the caller built, with its own `core.fsmonitor` and hooks —
+and nothing 5w could check afterwards makes that safe. (The gate is `commit::gate`, one function.)
+
+`-m` may be given again for another paragraph, as with `git commit`; the message reaches git on
+stdin, so one that starts with `-` is a message. `--all` takes every change git lists — tracked
+files, deletions, and untracked files no ignore rule covers (`git add -A`, not `-u`: an agent's work
+is mostly new files) — and paths after `--` take only those, relative to where you stand inside the
+worktree, else to its top. A path must stay inside the worktree by its text, is never read as a
+glob or pathspec magic, and nothing ignored is taken. Git is never handed a path to read: 5w opens
+each file itself, one directory at a time from a handle on the worktree, never following a symlink
+(a directory swapped for a link while it runs is refused, not followed), hashes what it read
+(`hash-object --stdin --no-filters`), and sets the index entry (`update-index --index-info`); a
+symlink is recorded as a link, and only if it points inside. The commit is written from the index
+(`write-tree`, `commit-tree`, then `update-ref` of `refs/heads/<branch>` itself, from the tip it
+read), so no worktree file is read for it. One run at a time per worktree (a lock in its git
+directory). It prints one line: the branch, short sha and subject, and the `submit` to run next
+when a task names the branch.
+
+It refuses, each in one line: the primary checkout (the queue lives there, and 5w commits queue
+edits itself), the trunk, a perennial branch, a branch ref that is a symbolic ref, a worktree
+outside the worktree root (`5w.worktreeRoot`) or not registered with git, one whose directory is now
+a symlink or whose `.git` no longer links back to its own git directory, a detached HEAD, a rebase,
+merge, cherry-pick, revert or bisect under way, submodules and repositories inside the worktree,
+anything but a file, symlink or directory, a change staged before it ran that it did not stage
+itself (unless it is exactly what it would stage), an empty message, and nothing to commit. If the
+commit fails after the index was set, the entries it changed are put back as they were. There is no
+`--amend`, `-F`, editor or `--author`: the identity, and signing, come from git config (a failed
+signature is refused, nothing committed), and amending would rewrite a commit a reviewer may already
+have read; commit a fix on top. Like the other commands that write `.git`, it asks first whether it
+can write the worktree's git directory, the object store and the branch.
+
+**What a commit can run: git itself, and the signing program git config names.** Every git call it
+makes in the worktree points hooks at a directory that does not exist, switches off each hook event
+(`hook.<event>.enabled=false`, which also stops hooks git config defines), turns `core.fsmonitor`
+off, and empties every filter driver git config defines (`filter.<name>.clean=` and the rest), so a
+`.gitattributes` written mid-run cannot start one; content is hashed with `--no-filters`. On top of
+that it refuses, rather than silently skipping, any hook the owner set up — in the hooks directory
+or git config — except 5w's own pre-commit hook, whose check it runs itself (so the queue rule still
+gates), and a worktree whose attributes name a filter git config defines (committing such a file
+unfiltered is not what your setup would store: with git-lfs, a `filter=lfs` file is refused, so an
+lfs repository commits those itself). Diff and merge drivers and `textconv` are never reached:
+nothing here diffs content.
 
 ## Configuration
 
