@@ -371,6 +371,44 @@ fn doctor_notes_a_context_doc_briefs_leave_out_alike_whether_missing_or_outside(
     assert_eq!(r.ok(&r.main, &["doctor"]), absent);
 }
 
+/// A directory named without its `/` is no file: the brief leaves it out, as
+/// doctor says.
+#[test]
+fn a_directory_context_entry_without_a_slash_is_not_cited() {
+    let r = Repo::new("context-dir-no-slash");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        &cfg.replace("context = []", "context = [\"docs\"]"),
+    );
+    std::fs::create_dir_all(r.main.join("docs")).unwrap();
+    std::fs::write(r.main.join("docs/y.md"), "# y\n").unwrap();
+    r.ok(&r.main, &["add", "first"]);
+    let doctor = r.ok(&r.main, &["doctor"]);
+    assert!(
+        doctor.contains("delegate.context lists docs, which is no file"),
+        "{doctor}"
+    );
+    let brief = r.ok(&r.main, &["delegate", "1"]);
+    assert!(!brief.contains("docs:"), "{brief}");
+}
+
+/// A bare repository has no checkout for an entry to be missing from.
+#[test]
+fn doctor_in_a_bare_repository_notes_no_missing_context_doc() {
+    let r = Repo::new("context-bare");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        &cfg.replace("context = []", "context = [\"README\"]"),
+    );
+    let server = server_of(&r);
+    let out = r.ok(&server, &["doctor"]);
+    assert!(!out.contains("delegate.context lists"), "{out}");
+}
+
 #[test]
 fn a_doc_link_inside_the_checkout_is_still_cited() {
     let r = Repo::new("refs-inside-link");

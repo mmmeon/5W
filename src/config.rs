@@ -704,10 +704,13 @@ impl Config {
                     _ if k.starts_with("lanes.") => {
                         let rest = &k[6..];
                         let Some((name, field)) = rest.split_once('.') else {
-                            bail!("config: bad lane key {k}")
+                            bail!("config: bad lane key {}", crate::util::shown(k, 80))
                         };
                         if !name.bytes().all(|b| b.is_ascii_lowercase()) {
-                            bail!("config: lane names are lowercase letters: {name}");
+                            bail!(
+                                "config: lane names are lowercase letters: {}",
+                                crate::util::shown(name, 80)
+                            );
                         }
                         let idx = match raw.iter().position(|(n, _)| n == name) {
                             Some(i) => i,

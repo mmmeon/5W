@@ -421,7 +421,8 @@ fn linked_dir(root: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
 /// or unreadable as before (a directory, not UTF-8, no permission). Err: the
 /// one-line refusal for a symlink on the way or a symlink, FIFO or device in its
 /// place, or a file over `cap`. A symlink's fix is its `rm`, then, where the
-/// branch `trunk` holds `rel`, a `git checkout` of it from there.
+/// branch `trunk` holds `rel` as a regular file, a `git checkout` of it from
+/// there.
 pub fn read_in(
     root: &std::path::Path,
     rel: &str,
@@ -433,16 +434,20 @@ pub fn read_in(
     if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
         let rm = format!("rm {}", shell_word(&path.to_string_lossy()));
         // Never a copy through the link (`read_capped`): the trunk's copy, or none.
-        let fix =
-            match trunk.filter(|t| crate::git::has_file(root, &format!("refs/heads/{t}"), rel)) {
-                Some(t) => format!(
-                    "replace the link with the file (`{rm} && git -C {} checkout {} -- {}`)",
-                    shell_word(&root.to_string_lossy()),
-                    shell_word(t),
-                    shell_word(rel)
-                ),
-                None => format!("remove it (`{rm}`) and put the file itself there"),
-            };
+        // A link or a directory on the trunk would only be restored as such.
+        let regular = |t: &&str| {
+            crate::git::tree_entry(root, &format!("refs/heads/{t}"), rel)
+                .is_some_and(|e| e.starts_with("100644 ") || e.starts_with("100755 "))
+        };
+        let fix = match trunk.filter(regular) {
+            Some(t) => format!(
+                "replace the link with the file (`{rm} && git -C {} checkout {} -- {}`)",
+                shell_word(&root.to_string_lossy()),
+                shell_word(t),
+                shell_word(rel)
+            ),
+            None => format!("remove it (`{rm}`) and put the file itself there"),
+        };
         bail!(
             "{} is a symlink; 5w does not read through one — {fix}",
             path.display()
