@@ -993,8 +993,9 @@ fn inside(root: &Path, rel: &str) -> bool {
     crate::util::stays_inside(rel)
         && match (root.join(rel).canonicalize(), root.canonicalize()) {
             (Ok(p), Ok(r)) => p.starts_with(r),
-            (Err(_), _) => true,
-            (Ok(_), Err(_)) => false,
+            // Not there, or a link to nothing: not cited, so a brief never
+            // tells whether a path outside exists.
+            (Err(_), _) | (Ok(_), Err(_)) => false,
         }
 }
 
@@ -1057,7 +1058,7 @@ fn task_refs(repo: &Repo, area: Option<&str>, text: &str) -> Vec<String> {
 fn warn_unresolved(repo: &Repo, area: Option<&str>, text: &str) {
     for r in task_refs(repo, area, text) {
         let file = r.split(' ').next().unwrap_or_default();
-        for s in crate::sections::unresolved(&repo.primary.join(file), &r) {
+        for s in crate::sections::unresolved(&repo.primary, &r) {
             eprintln!("warning: {file} {s} — no such section (written anyway)");
         }
     }
@@ -1119,7 +1120,7 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>) -> String {
                 let root = wt
                     .filter(|w| inside(w, file) && w.join(file).is_file())
                     .unwrap_or(&repo.primary);
-                crate::sections::describe(&root.join(file), r)
+                crate::sections::describe(root, r)
             })
             .collect();
         let _ = writeln!(
@@ -1266,7 +1267,7 @@ fn section_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
             let mut words = r.split(' ');
             let file = words.next().unwrap_or_default().to_string();
             let hs = docs.entry(file.clone()).or_insert_with(|| {
-                crate::sections::load(&repo.primary.join(&file)).unwrap_or_default()
+                crate::sections::load(&repo.primary, &file).unwrap_or_default()
             });
             let secs: Vec<&str> = words.collect();
             if secs.is_empty() {

@@ -269,6 +269,75 @@ fn a_config_syntax_error_is_a_one_line_refusal_naming_its_line() {
 }
 
 #[test]
+fn a_config_linked_outside_the_checkout_is_never_read() {
+    let r = Repo::new("config-linked-outside");
+    r.ok(&r.main, &["add", "first"]);
+    let secret = secret_file(&r);
+    std::fs::remove_file(r.main.join(".5w.toml")).unwrap();
+    std::os::unix::fs::symlink(&secret, r.main.join(".5w.toml")).unwrap();
+    never_shows_the_secret(&r);
+    let err = r.refuses(&r.main, &["ready"]);
+    assert!(
+        err.contains(
+            ".5w.toml is a symlink; 5w does not read through one — put the file itself there (`cp "
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_fifo_device_or_oversized_config_is_refused_not_read() {
+    let r = Repo::new("config-fifo");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::remove_file(r.main.join(".5w.toml")).unwrap();
+    mkfifo(&r.main.join(".5w.toml"));
+    for cmd in [&["ready"][..], &["add", "x"], &["doctor"]] {
+        let err = refusal(&r.cli_within(10, &r.main, cmd), cmd);
+        assert!(
+            err.contains(".5w.toml is not a regular file (a FIFO or device?)"),
+            "{cmd:?}: {err}"
+        );
+    }
+    std::fs::remove_file(r.main.join(".5w.toml")).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", r.main.join(".5w.toml")).unwrap();
+    let err = refusal(&r.cli_within(10, &r.main, &["ready"]), &["ready"]);
+    assert!(err.contains(".5w.toml is a symlink"), "{err}");
+
+    // Just over the 1 MB cap, a valid config and comments: refused unread; at
+    // the cap, read as ever.
+    std::fs::remove_file(r.main.join(".5w.toml")).unwrap();
+    let pad = |n: usize| format!("{cfg}#{}\n", "x".repeat(n - cfg.len() - 2));
+    std::fs::write(r.main.join(".5w.toml"), pad((1 << 20) + 1)).unwrap();
+    let err = refusal(&r.cli_within(10, &r.main, &["ready"]), &["ready"]);
+    assert!(
+        err.contains(".5w.toml is larger than the 1 MB 5w reads of it"),
+        "{err}"
+    );
+    std::fs::write(r.main.join(".5w.toml"), pad(1 << 20)).unwrap();
+    r.ok(&r.main, &["ready"]);
+}
+
+#[test]
+fn a_config_error_escapes_and_cuts_what_it_echoes() {
+    let r = Repo::new("config-echo");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let long = "v".repeat(500);
+    for (text, want) in [
+        (format!("{cfg}x = {long}\n"), "bad value \"vvvv"),
+        (
+            format!("{cfg}\"\\u001b[2J{long}\" = 1\n"),
+            "unknown key review.\\x1b[2Jvvvv",
+        ),
+    ] {
+        std::fs::write(r.main.join(".5w.toml"), &text).unwrap();
+        let err = r.refuses(&r.main, &["ready"]);
+        assert!(err.contains(want), "{want:?} in {err:?}");
+        assert!(!err.contains('\x1b') && !err.contains(&long), "{err:?}");
+        assert!(err.len() < 400, "{err:?}");
+    }
+}
+
+#[test]
 fn a_config_value_with_a_control_character_is_a_one_line_refusal_naming_its_key() {
     let r = Repo::new("config-control-char");
     let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();

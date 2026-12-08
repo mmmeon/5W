@@ -422,7 +422,7 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
     if pin {
         crate::util::refuse_link(&top.join(crate::store::CONFIG_FILE))?;
     }
-    let have = fs::read_to_string(&proto).ok();
+    let have = crate::util::read_in(top, "PROTOCOL.md", crate::util::SMALL_CAP)?;
     let want = protocol_text();
     let stale = have.as_deref() != Some(want.as_str());
     if let Some(t) = have.filter(|_| stale && !force)
@@ -450,8 +450,8 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
 
     if pin {
         let cfg = top.join(crate::store::CONFIG_FILE);
-        let text = fs::read_to_string(&cfg)
-            .map_err(|_| format!("no {} in this worktree", crate::store::CONFIG_FILE))?;
+        let text = crate::util::read_in(top, crate::store::CONFIG_FILE, crate::util::SMALL_CAP)?
+            .ok_or_else(|| format!("no {} in this worktree", crate::store::CONFIG_FILE))?;
         let line = format!("requires = \"{VERSION}\"");
         // The pin is the last `requires`; the one rewritten, the others dropped.
         let at = crate::config::requires_lines(&text);
@@ -713,7 +713,13 @@ pub fn version(args: &[String]) -> Res<()> {
 fn pinned() -> Option<String> {
     let cwd = std::env::current_dir().ok()?;
     let top = git::toplevel(&cwd)?;
-    let text = fs::read_to_string(Path::new(&top).join(crate::store::CONFIG_FILE)).ok()?;
+    let text = crate::util::read_in(
+        Path::new(&top),
+        crate::store::CONFIG_FILE,
+        crate::util::SMALL_CAP,
+    )
+    .ok()
+    .flatten()?;
     // The last, as the config reads a key given twice.
     crate::config::requires_lines(&text).pop().map(|(_, v)| v)
 }

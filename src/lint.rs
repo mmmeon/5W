@@ -130,7 +130,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
             };
             // A merge being committed is judged as `lint <rev>` will judge it.
             let merging = git::git_path(&repo.cwd, "MERGE_HEAD")
-                .and_then(|p| std::fs::read_to_string(repo.cwd.join(p)).ok());
+                .and_then(|p| crate::util::read_nofollow(&repo.cwd.join(p)).ok());
             if let (Some(head), Some(m)) = (git::rev(&repo.cwd, "HEAD"), merging) {
                 let parents: Vec<String> = std::iter::once(head)
                     .chain(m.split_whitespace().map(String::from))

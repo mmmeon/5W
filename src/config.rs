@@ -150,7 +150,7 @@ fn parse_lines(src: &str) -> Res<Vec<(String, Val, usize)>> {
             let key = parse_key(b, &mut i)?;
             skip_sp(b, &mut i);
             if b.get(i) != Some(&b'=') {
-                bail!("expected = after {key}");
+                bail!("expected = after {}", crate::util::shown(&key, 80));
             }
             i += 1;
             skip_sp(b, &mut i);
@@ -276,7 +276,7 @@ fn parse_val(b: &[u8], i: &mut usize) -> Res<Val> {
                     .replace('_', "")
                     .parse()
                     .map(Val::Int)
-                    .map_err(|_| format!("bad value {w:?}")),
+                    .map_err(|_| format!("bad value \"{}\"", crate::util::shown(w, 80))),
             }
         }
     }
@@ -722,11 +722,12 @@ impl Config {
                             "section" => l.section = Some(s(v, k)?),
                             "note" => l.note = Some(s(v, k)?),
                             "refuse" => l.refuse = Some(s(v, k)?),
-                            _ => bail!("config: unknown lane field {k}"),
+                            _ => bail!("config: unknown lane field {}", crate::util::shown(k, 80)),
                         }
                     }
                     _ => bail!(
-                        "config: unknown key {k} (this is 5w {}; a newer one may know it — set `requires` to say which)",
+                        "config: unknown key {} (this is 5w {}; a newer one may know it — set `requires` to say which)",
+                        crate::util::shown(k, 80),
                         crate::upkeep::VERSION
                     ),
                 }
