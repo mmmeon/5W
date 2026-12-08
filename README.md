@@ -1432,8 +1432,8 @@ the caller's text. One run at a time per worktree: an advisory lock (`flock`) on
 `5w-commit.lock` in its git directory, which ends with the process, so a killed run blocks nothing
 (the file stays; a symlink or FIFO in its place is refused, not followed or waited on). A tracked
 file replaced by a directory commits as the file's deletion plus what the directory holds; a
-submodule's entry is still refused, gone or not. It prints one line: the branch, short sha and subject, and the `submit` to run next
-when a task names the branch.
+submodule's entry is still refused, gone or not. It prints one line: the branch, short sha and
+subject, and the `submit` to run next when a task names the branch.
 
 It refuses, each in one line: the primary checkout (the queue lives there, and 5w commits queue
 edits itself), the trunk, a perennial branch, a branch ref that is a symbolic ref, a worktree
@@ -1441,12 +1441,16 @@ outside the worktree root (`5w.worktreeRoot`) or not registered with git, one wh
 a symlink or whose `.git` no longer links back to its own git directory, a detached HEAD, a rebase,
 merge, cherry-pick, revert or bisect under way, submodules and repositories inside the worktree,
 anything but a file, symlink or directory, a change staged before it ran that it did not stage
-itself (unless it is exactly what it would stage), an empty message, and nothing to commit. If the
-commit fails after the index was set, the entries it changed are put back as they were. There is no
-`--amend`, `-F`, editor or `--author`: the identity comes from git config, and amending would
-rewrite a commit a reviewer may already have read; commit a fix on top. Like the other commands
-that write `.git`, it asks first whether it can write the worktree's git directory, the object store
-and the branch.
+itself (unless it is exactly what it would stage), a repository whose refs are not files
+(`extensions.refStorage` other than `files`, as reftable: its directory, linked elsewhere, would be
+followed), an empty message, and nothing to commit. If the commit fails after the index was set,
+the entries it changed are put back as they were. A run that is killed puts nothing back: what it
+staged stays staged, and you unstage it (`git restore --staged`); a later run refuses a staged entry
+it would not stage itself. Git reads the worktree's ignore files to list it, so a FIFO named
+`.gitignore` there makes a run wait until it is killed. There is no `--amend`, `-F`, editor or
+`--author`: the identity comes from git config, and amending would rewrite a commit a reviewer may
+already have read; commit a fix on top. Like the other commands that write `.git`, it asks first
+whether it can write the worktree's git directory, the object store and the branch.
 
 **It never signs.** A signature is your key vouching for content the caller wrote, and a caller that
 can have 5w sign anything has your key. So the commit is written with `--no-gpg-sign`, and where git
@@ -1458,24 +1462,27 @@ sign would be the odd one out — and you commit there yourself (`git commit -S`
 from `config`, `hooks` and `worktrees`, and git follows a link it finds there: a directory under
 `refs/heads` linked into another repository moves that repository's branch, one under `logs`
 appends the reflog line to a file outside the repository, and an `objects/<xx>` fan-out directory
-linked elsewhere receives the caller's blobs. So before staging it `lstat`s every component of
-`refs/heads/<branch>` and `logs/refs/heads/<branch>` in the common git directory, the leaf
-included, and `objects` and each `objects/<xx>`, and refuses a link (`git::refuse_linked_ref`,
-`git::refuse_linked_objects`). This is check-then-use: git opens those paths afterwards, by name, so
-a link put there between the check and git's write is not seen. It closes the planted link, not the
-race; an untrusted caller that can write `.git` while 5w runs can still win it.
+linked elsewhere receives the caller's blobs, as does `objects/pack`, where git streams a blob over
+`core.bigFileThreshold`. So before staging it `lstat`s every component of `refs/heads/<branch>` and
+`logs/refs/heads/<branch>` in the common git directory, the leaf included, and `objects` and
+everything directly in it, and refuses a link (`git::refuse_linked_ref`,
+`git::refuse_linked_objects`); a ref or reflog there that is no regular file — a FIFO, which git
+would wait on forever with the entries staged — is refused too. This is check-then-use: git opens
+those paths afterwards, by name, so a link put there between the check and git's write is not seen.
+It closes the planted link, not the race; an untrusted caller that can write `.git` while 5w runs
+can still win it.
 
 **What a commit can run: git itself, and no signing program.** Every git call it makes in the
-worktree points hooks at a directory that does not exist, switches off each hook event
-(`hook.<event>.enabled=false`, which also stops hooks git config defines), turns `core.fsmonitor`
-off, and empties every filter driver git config defines (`filter.<name>.clean=` and the rest), so a
-`.gitattributes` written mid-run cannot start one; content is hashed with `--no-filters`. On top of
-that it refuses, rather than silently skipping, any hook the owner set up — in the hooks directory
-or git config — except 5w's own pre-commit hook, whose check it runs itself (so the queue rule still
-gates), and a worktree whose attributes name a filter git config defines (committing such a file
-unfiltered is not what your setup would store: with git-lfs, a `filter=lfs` file is refused, so an
-lfs repository commits those itself). Diff and merge drivers and `textconv` are never reached:
-nothing here diffs content.
+worktree, those of 5w's own pre-commit check included, points hooks at a directory that does not
+exist, switches off each hook event (`hook.<event>.enabled=false`, which also stops hooks git config
+defines), turns `core.fsmonitor` off, and empties every filter driver git config defines
+(`filter.<name>.clean=` and the rest), so a `.gitattributes` written mid-run cannot start one;
+content is hashed with `--no-filters`. On top of that it refuses, rather than silently skipping,
+any hook the owner set up — in the hooks directory or git config — except 5w's own pre-commit hook,
+whose check it runs itself (so the queue rule still gates), and a worktree whose attributes name a
+filter git config defines (committing such a file unfiltered is not what your setup would store:
+with git-lfs, a `filter=lfs` file is refused, so an lfs repository commits those itself). Diff and
+merge drivers and `textconv` are never reached: nothing here diffs content.
 
 ## Configuration
 

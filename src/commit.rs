@@ -39,6 +39,7 @@ progress, a path that leaves the worktree (by `..`, or through a symlink),
 submodules and nested repositories, a change staged before it ran, any hook
 but 5w's own, a filter the worktree's attributes name, commit.gpgsign (it never
 signs), a symlink on the way to the branch's ref, reflog or the object store,
+a ref or reflog that is no regular file, refs not stored as files (reftable),
 and nothing to commit.";
 
 const SHORT: &str = "usage: 5w commit [<branch>] -m <message> (--all | -- <path>...)";
@@ -156,6 +157,14 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         ],
         &rerun,
     )?;
+    // Only the files format's paths are checked for links: reftable's own
+    // directory, linked elsewhere, would be followed.
+    if let Some(format) = git::config(&top, "extensions.refStorage").filter(|f| f != "files") {
+        bail!(
+            "git config sets extensions.refStorage to {}, and 5w commit writes a branch only where refs are files, whose paths it checks; the owner commits in {shown}",
+            git::esc_text(&format)
+        );
+    }
     let head = format!("refs/heads/{branch}");
     git::refuse_linked_ref(&repo.common, &head)?;
     git::refuse_linked_objects(&repo.common)?;
@@ -306,6 +315,9 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     if git::tree_of(&top, &tip).ok().as_deref() == Some(tree.as_str()) {
         return Err(undo("nothing to commit".into()));
     }
+    // Every check that reads hook or filter config is done: from here on, the
+    // calls 5w's own check makes in the worktree are shut as well.
+    shut.every_call();
     if lint && let Err(e) = crate::lint::run(&at(repo, &top), &["--staged".to_string()]) {
         return Err(undo(format!("5w's pre-commit check: {e}")));
     }
