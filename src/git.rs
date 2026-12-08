@@ -939,6 +939,9 @@ fn git_cmd() -> Command {
         v.push(dir);
         c.arg("-c").arg(v);
     }
+    if let Some(v) = EVERY_CALL.get() {
+        c.args(v);
+    }
     harden(&mut c);
     c
 }
@@ -3615,6 +3618,9 @@ const COMMIT_EVENTS: [&str; 9] = [
 /// emptied, so none runs whatever attributes name it.
 pub struct Shut(Vec<String>);
 
+/// What `Shut::every_call` set: arguments every later git call starts with.
+static EVERY_CALL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
 impl Shut {
     pub fn new(dir: &Path) -> Res<Shut> {
         let mut v: Vec<String> = [
@@ -3646,6 +3652,16 @@ impl Shut {
             v.extend(["-c".into(), format!("filter.{name}.required=false")]);
         }
         Ok(Shut(v))
+    }
+
+    /// From now on, every git call this run makes carries these settings too,
+    /// not only those handed a `Shut`: the pre-commit check `5w commit` runs
+    /// itself (`lint::run`) makes its own calls in the worktree, and each one
+    /// that reads the index would start `core.fsmonitor`. Pathspecs stay as
+    /// they are: that check reads `:(top)` magic.
+    pub fn every_call(&self) {
+        let v = self.0.iter().filter(|a| *a != "--literal-pathspecs");
+        let _ = EVERY_CALL.set(v.cloned().collect());
     }
 
     fn with<'a>(&'a self, args: &[&'a str]) -> Vec<&'a str> {
@@ -3873,14 +3889,16 @@ pub fn move_branch(
 /// (`logs/refs/heads/x`), the leaf included: git writes both through any
 /// link it finds there, so a link planted under `refs/heads` would move
 /// another repository's branch, and one under `logs` would append to a file
-/// outside the repository. A missing component ends the walk (git creates it
-/// as a directory). Checked before git writes, so a link put there between
-/// the check and the write is not seen: the README's *Committing from a
-/// sandbox* says so. For every ref 5w writes for a caller (#207).
+/// outside the repository. A leaf that is there but no regular file is refused
+/// too: git would wait on a FIFO forever, with the caller's entries staged. A
+/// missing component ends the walk (git creates it as a directory). Checked
+/// before git writes, so a link put there between the check and the write is
+/// not seen: the README's *Committing from a sandbox* says so. For every ref 5w writes for a caller (#207).
 pub fn refuse_linked_ref(common: &Path, name: &str) -> Res<()> {
     for rel in [name.to_string(), format!("logs/{name}")] {
+        let leaf = Path::new(&rel).components().count().saturating_sub(1);
         let mut at = common.to_path_buf();
-        for c in Path::new(&rel).components() {
+        for (i, c) in Path::new(&rel).components().enumerate() {
             let std::path::Component::Normal(c) = c else {
                 return Err(format!("{} is not a plain ref name", esc_text(name)));
             };
@@ -3892,6 +3910,12 @@ pub fn refuse_linked_ref(common: &Path, name: &str) -> Res<()> {
                         esc_path(&at)
                     ));
                 }
+                Ok(m) if i == leaf && !m.file_type().is_file() => {
+                    return Err(format!(
+                        "{} is not a regular file (a FIFO, socket, device or directory); remove it, then run again",
+                        esc_path(&at)
+                    ));
+                }
                 Ok(_) => {}
                 Err(_) => break,
             }
@@ -3900,12 +3924,12 @@ pub fn refuse_linked_ref(common: &Path, name: &str) -> Res<()> {
     Ok(())
 }
 
-/// Refuse a symlink as the object store under `common`, or as any of its
-/// `objects/<xx>` fan-out directories, where git writes loose objects: through
-/// a link, a blob of the caller's would be written outside the repository.
-/// Check-then-use, as `refuse_linked_ref`.
+/// Refuse a symlink as the object store under `common`, or as anything directly
+/// in it: the `objects/<xx>` fan-out directories git writes loose objects to,
+/// and `pack`, where a blob over `core.bigFileThreshold` is streamed instead.
+/// Through a link, a blob of the caller's would be written outside the
+/// repository. Check-then-use, as `refuse_linked_ref`.
 pub fn refuse_linked_objects(common: &Path) -> Res<()> {
-    use std::os::unix::ffi::OsStrExt;
     let objects = common.join("objects");
     let link = |p: &Path| {
         format!(
@@ -3922,9 +3946,7 @@ pub fn refuse_linked_objects(common: &Path) -> Res<()> {
     let dir = std::fs::read_dir(&objects).map_err(|e| format!("{}: {e}", esc_path(&objects)))?;
     for e in dir {
         let e = e.map_err(|e| format!("{}: {e}", esc_path(&objects)))?;
-        let name = e.file_name();
-        let fan_out = name.len() == 2 && name.as_bytes().iter().all(u8::is_ascii_hexdigit);
-        if fan_out && e.file_type().is_ok_and(|t| t.is_symlink()) {
+        if e.file_type().is_ok_and(|t| t.is_symlink()) {
             return Err(link(&e.path()));
         }
     }

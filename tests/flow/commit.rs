@@ -702,6 +702,26 @@ fn commit_runs_no_hook_and_5w_s_own_check_still_gates() {
 }
 
 #[test]
+fn the_pre_commit_check_it_runs_itself_runs_no_fsmonitor() {
+    let (r, wt) = with_worktree("commit-fsmonitor", "s/fsm");
+    r.ok(&r.main, &["hook", "install", "pre-commit"]);
+    let ran = r.root.join("fsmonitor-ran");
+    let monitor = r.root.join("fsmonitor.sh");
+    executable(&monitor, &format!("#!/bin/sh\ntouch '{}'\n", ran.display()));
+    r.git(
+        &r.main,
+        &["config", "core.fsmonitor", monitor.to_str().unwrap()],
+    );
+    write(&wt, "f", "f\n");
+    r.ok(&r.main, &["commit", "s/fsm", "-m", "m", "--all"]);
+    assert_eq!(head_files(&r, &wt), "f");
+    assert!(!ran.exists(), "the fsmonitor program ran");
+    // It would run for git itself: the marker proves something.
+    r.git(&wt, &["ls-files"]);
+    assert!(ran.exists());
+}
+
+#[test]
 fn commit_refuses_a_filter_the_worktree_s_attributes_name() {
     let (r, wt) = with_worktree("commit-filter", "s/f");
     let ran = r.root.join("filter-ran");
@@ -933,6 +953,26 @@ fn commit_refuses_a_symlink_on_the_way_to_the_branch_ref_or_its_reflog() {
 }
 
 #[test]
+fn commit_refuses_a_reflog_that_is_not_a_regular_file() {
+    // update-ref would wait on the FIFO forever, the caller's entries staged.
+    let (r, wt) = with_worktree("commit-fifo", "s/ff");
+    write(&wt, "f", "f\n");
+    let rel = "logs/refs/heads/s/ff";
+    let at = r.main.join(".git").join(rel);
+    std::fs::remove_file(&at).unwrap();
+    mkfifo(&at);
+    let start = tip(&r, "s/ff");
+    let o = r.cli_within(20, &wt, &["commit", "-m", "m", "--all"]);
+    let err = refusal(&o, &["commit"]);
+    assert!(
+        err.contains(rel) && err.contains("not a regular file"),
+        "{err}"
+    );
+    assert_eq!(tip(&r, "s/ff"), start);
+    assert_eq!(staged(&r, &wt), "");
+}
+
+#[test]
 fn commit_refuses_a_symlinked_object_directory() {
     let (r, wt) = with_worktree("commit-objlink", "s/ol");
     let body = "only in this test 7f3e\n";
@@ -968,6 +1008,43 @@ fn commit_refuses_a_symlinked_object_directory() {
         "{err}"
     );
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), before);
+    assert_eq!(staged(&r, &wt), "");
+}
+
+#[test]
+fn commit_refuses_a_symlinked_pack_directory() {
+    // Over core.bigFileThreshold, git streams a blob into a pack, not a loose object.
+    let (r, wt) = with_worktree("commit-packlink", "s/pl");
+    r.git(&r.main, &["config", "core.bigFileThreshold", "1k"]);
+    write(&wt, "big", &"x".repeat(4096));
+    let outside = r.root.join("outside-pack");
+    link_dir(&r, "objects/pack", &outside);
+    let before = std::fs::read_dir(&outside).unwrap().count();
+    let err = r.refuses(&wt, &["commit", "-m", "m", "--all"]);
+    assert!(
+        err.contains("is a symlink") && err.contains("objects/pack"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), before);
+    assert_eq!(staged(&r, &wt), "");
+}
+
+#[test]
+fn commit_refuses_a_repository_whose_refs_are_not_files() {
+    // A reftable directory linked elsewhere would be followed: no check covers it.
+    let r = Repo::new("commit-reftable");
+    r.git(&r.main, &["refs", "migrate", "--ref-format=reftable"]);
+    r.ok(&r.main, &["wt", "new", "s/rt"]);
+    let wt = r.wt("s/rt");
+    harden(&r);
+    write(&wt, "f", "f\n");
+    let start = tip(&r, "s/rt");
+    let err = r.refuses(&wt, &["commit", "-m", "m", "--all"]);
+    assert!(
+        err.contains("extensions.refStorage") && err.contains("reftable"),
+        "{err}"
+    );
+    assert_eq!(tip(&r, "s/rt"), start);
     assert_eq!(staged(&r, &wt), "");
 }
 
