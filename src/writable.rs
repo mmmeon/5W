@@ -130,9 +130,11 @@ pub fn removal_blocker(wt: &Path) -> Option<Why> {
 
 /// `<common>/config.lock` when it is a plain file and no mount point: a lock
 /// another git process holds, or one it left behind. A sandbox that protects
-/// `.git/config.lock` mounts an empty read-only file there, and where the
-/// path did not exist that file is made on the disk, so seen from outside the
-/// sandbox, while a sandboxed command runs, it is this too.
+/// `.git/config.lock` mounts an empty read-only file or `/dev/null` there
+/// (inside the sandbox a mount root, and `/dev/null` no plain file: neither is
+/// this), and where the path did not exist an empty file is made on the disk
+/// to mount over, so seen from outside the sandbox, while a sandboxed command
+/// runs, it is this.
 pub fn config_lock(common: &Path) -> Option<PathBuf> {
     let lock = common.join("config.lock");
     let plain = lock.symlink_metadata().is_ok_and(|m| m.is_file());
@@ -220,7 +222,7 @@ pub fn confined(common: &Path) -> bool {
 /// `path` opened with no symlink followed is on a read-only bind mount (and,
 /// with `file`, a regular file): `confined`.
 fn on_read_only_bind(path: &Path, file: bool) -> bool {
-    let Some(f) = handle::open(path) else {
+    let Ok(f) = handle::open(path) else {
         return false;
     };
     if file && !f.metadata().is_ok_and(|m| m.is_file()) {
@@ -248,11 +250,19 @@ fn read_only_bind(table: &[u8], id: u64) -> bool {
 }
 
 /// Whether `path` is the root of a mount, seen now: its mount and its parent
-/// directory's differ, each opened with no symlink followed. None: not known
-/// (no `openat2`, a path that cannot be opened so, or not Linux).
+/// directory's differ, each opened with no symlink followed. A path that is
+/// not there (ENOENT) is no mount root: a mount the table still lists whose
+/// path a later mount above it hid, or that was since removed. None: not
+/// known (no `openat2`, refused by a seccomp filter, a symlink on the way, no
+/// mount id, or not Linux).
 fn mount_root(path: &Path) -> Option<bool> {
-    let id = |p: &Path| handle::open(p).and_then(|f| handle::mount_id(&f));
-    Some(id(path)? != id(path.parent()?)?)
+    let f = match handle::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    let up = handle::open(path.parent()?).ok()?;
+    Some(handle::mount_id(&f)? != handle::mount_id(&up)?)
 }
 
 /// `path`, or the nearest directory above it that exists: where its making starts.
@@ -325,12 +335,13 @@ mod handle {
     /// `path`, absolute, opened `O_PATH` (no read, no write: nothing on the
     /// file runs or changes) and failing at any symlink on the way, the last
     /// component included.
-    pub fn open(path: &Path) -> Option<File> {
+    pub fn open(path: &Path) -> std::io::Result<File> {
+        use std::io::{Error, ErrorKind};
         use std::os::unix::ffi::OsStrExt;
         if !path.is_absolute() {
-            return None;
+            return Err(Error::from(ErrorKind::InvalidInput));
         }
-        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(Error::other)?;
         let how = OpenHow {
             flags: O_PATH | O_CLOEXEC,
             mode: 0,
@@ -349,10 +360,13 @@ mod handle {
                 std::mem::size_of::<OpenHow>() as c_long,
             )
         };
-        let fd = c_int::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        let fd = c_int::try_from(fd).map_err(Error::other)?;
         // SAFETY: a descriptor the kernel just opened for this process, which
         // nothing else holds: the File closes it.
-        Some(unsafe { File::from_raw_fd(fd) })
+        Ok(unsafe { File::from_raw_fd(fd) })
     }
 
     /// The open file's mount is read-only: `fstatvfs`'s `ST_RDONLY`.
@@ -391,8 +405,8 @@ mod handle {
 mod handle {
     use std::fs::File;
     use std::path::Path;
-    pub fn open(_: &Path) -> Option<File> {
-        None
+    pub fn open(_: &Path) -> std::io::Result<File> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
     pub fn read_only(_: &File) -> bool {
         false
@@ -413,7 +427,8 @@ fn mount_under(dirs: &[&Path]) -> Option<PathBuf> {
 /// `mount_under` over `table`: the first mount point listed at or under
 /// `dirs` that `is_root` does not say is no mount root now. The table also
 /// lists mounts a later mount over a directory above them has hidden, whose
-/// path then names an ordinary directory; one that cannot be asked counts.
+/// path then names an ordinary directory or nothing at all; one that cannot
+/// be asked counts.
 fn mounted_under(
     table: &[u8],
     dirs: &[&Path],
@@ -593,7 +608,11 @@ mod tests {
     }
 
     /// Never confined, on any system: a plain read-write file, and a file
-    /// reached through a symlink, a symlinked directory or a gitfile.
+    /// reached through a symlink, a symlinked directory or a gitfile. What it
+    /// does not prove: that a symlink is refused rather than followed. Every
+    /// file here is on a read-write mount, so a probe that followed the links
+    /// would answer no as well; that half needs a real read-only bind mount
+    /// (`confinement_takes_a_real_bind_and_no_read_only_media`).
     #[test]
     fn confinement_follows_no_symlink() {
         let root = Scratch::new("link");
@@ -645,22 +664,33 @@ mod tests {
             )
             .unwrap();
             assert!(!confined(&gitfile));
+        } else {
+            println!("skipped: no read-only bind mount over a file here, so no symlink to one");
         }
         // Media: read-only in its superblock, refused as a read-only file system.
-        for (_, p) in &lines {
-            if access_w(p).is_err_and(|e| e.kind() == ErrorKind::ReadOnlyFilesystem)
-                && handle::open(p).is_some_and(|f| handle::read_only(&f))
-                && handle::open(p)
-                    .and_then(|f| handle::mount_id(&f))
-                    .is_some_and(|id| !read_only_bind(&table, id))
-            {
-                assert!(!on_read_only_bind(p, false), "{}", p.display());
-            }
+        let media: Vec<&PathBuf> = lines
+            .iter()
+            .map(|(_, p)| p)
+            .filter(|p| {
+                access_w(p).is_err_and(|e| e.kind() == ErrorKind::ReadOnlyFilesystem)
+                    && handle::open(p).is_ok_and(|f| handle::read_only(&f))
+                    && handle::open(p)
+                        .ok()
+                        .and_then(|f| handle::mount_id(&f))
+                        .is_some_and(|id| !read_only_bind(&table, id))
+            })
+            .collect();
+        if media.is_empty() {
+            println!("skipped: no mount here is read-only in its superblock");
+        }
+        for p in media {
+            assert!(!on_read_only_bind(p, false), "{}", p.display());
         }
     }
 
     /// A mount the table lists that a later mount above it hid is no mount
-    /// point now, and does not refuse; one that cannot be asked does.
+    /// point now, and does not refuse, whether its path names an ordinary
+    /// directory or nothing; one that cannot be asked does.
     #[test]
     fn a_hidden_mount_is_no_mount_point() {
         let root = Scratch::new("hid");
@@ -677,9 +707,18 @@ mod tests {
         assert_eq!(mounted_under(t, &[&wt], |_| Some(false)), None);
         // Asked of the system, which needs `openat2` (Linux 5.6, and not
         // refused by a seccomp filter): an ordinary directory is no mount root.
-        if handle::open(&wt).is_some() {
+        if handle::open(&wt).is_ok() {
             assert_eq!(mount_root(&wt.join("target")), Some(false));
             assert_eq!(mounted_under(t, &[&wt], mount_root), None);
+            // Hidden where its path is gone: ENOENT, no mount root either.
+            let gone = format!(
+                "1 0 0:1 / / rw - ext4 /dev/a rw\n8 1 0:1 /x {} rw - ext4 /dev/a rw\n",
+                wt.join("gone").display()
+            );
+            assert_eq!(mount_root(&wt.join("gone")), Some(false));
+            assert_eq!(mounted_under(gone.as_bytes(), &[&wt], mount_root), None);
+        } else {
+            println!("skipped: openat2 is not available here, so no mount root is asked");
         }
     }
 }
