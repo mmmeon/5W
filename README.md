@@ -173,8 +173,10 @@ the allowlist names the repositories probed; a bind mount does not outlive the s
 it. A repository on read-only media (a read-only file system, not a bind mount) reads as not
 confined; a repository bind-mounted read-only for another reason (a container volume) reads as
 confined. Only Linux: on macOS, which has no bind mounts, and where any user can attach a disk
-image read-only that outlives them, 5w is never confined. A sandbox 5w cannot see this way
-(Landlock, macOS's own) reads as not confined, so the install is refused there too.
+image read-only that outlives them, 5w is never confined. The no-symlink open is `openat2`
+(Linux 5.6 or later), with no fallback: on an older kernel, or where a seccomp filter denies the
+call, 5w reads as not confined. A sandbox 5w cannot see this way (Landlock, macOS's own) reads as
+not confined, so the install is refused there too.
 Otherwise `wt install` is refused in one line naming `5w wt install <dir>` to run inside the
 sandbox (5w writes nothing under `.git` to install, so it runs where `.git` is read-only);
 `wt new` and `wt add`
@@ -1310,11 +1312,11 @@ which parent was meant, so the fix stays a deliberate command.
 
 A sandbox can mount `.git/config` read-only (Claude Code's does, and others do on purpose, so an
 agent cannot set `core.hooksPath`). Claude Code's protects `.git/config.lock` too: inside the sandbox
-the path is a read-only bind mount of an empty file, and that file has been seen to exist on disk,
-outside the sandbox, while sandboxed commands run, so a 5w outside then finds the lock taken. A
-plain file at `.git/config.lock` is said as what it is — another git process, or a sandbox's
-placeholder, holds the config lock: retry once it is gone, or remove it if it is stale, which it
-is only when no git process and no sandboxed command is running — not as a read-only git
+the path is an empty read-only file or `/dev/null` mounted over it, and a file there has been seen
+to exist on disk, outside the sandbox, while sandboxed commands run, so a 5w outside then finds the
+lock taken. A plain file at `.git/config.lock` is said as what it is — another git process, or a
+sandbox's placeholder, holds the config lock: retry once it is gone, or remove it if it is stale,
+which it is only when no git process and no sandboxed command is running — not as a read-only git
 directory. There the lineage is best-effort: `wt new` still makes the
 branch and its worktree, and `ship` still lands and deletes the branch (with `update-ref -d`, since
 `git branch -D` rewrites the config too). Each prints one note naming the `5w wt reparent` that
@@ -1333,9 +1335,11 @@ directory holding it, with no mount point at or under the worktree or its git di
 mounts stub files at a project's root; a bind-mounted `target/` or `node_modules/` would be deleted
 through): the line names the mount to unmount, or to run where it is not mounted. A mount point
 is one now: `/proc/self/mountinfo` also lists mounts a later mount above them has hidden, and those
-are not. `wt prune` lists a branch whose worktree alone cannot be removed as kept, with why, and
-removes the rest; only `.git/worktrees` refuses the whole run. `wt prune --yes` of branches with
-no worktree needs only refs, and is not refused. `ship --accepted` asks of each branch in turn,
+are not, whether their path now names an ordinary directory or nothing at all. `wt prune` lists a
+branch whose worktree alone cannot be removed as kept, with why, and removes the rest; only
+`.git/worktrees` refuses the whole run (a read-only mount over it makes each worktree's own
+directory there read-only too, and that is still the run's refusal, not each branch's). `wt prune
+--yes` of branches with no worktree needs only refs, and is not refused. `ship --accepted` asks of each branch in turn,
 before it rebases or lands it: the branches before it have landed whole, worktree and branch gone,
 and the run stops there with that branch untouched. `update-files` needs the hook files in the
 repository it would rewrite (one shared read-only from outside it is left with a note), `hook
@@ -1452,8 +1456,9 @@ A project using 5W drifts in three places, and each is covered:
   this clone reads every submitted task as open. Where `.git/config` does not take it (read-only,
   or locked), it says so in one line naming the `update-files` to run where it can be, and does
   not call the clone up to date. A stale hook in a `core.hooksPath` outside the repository that
-  cannot be written (a hooks directory shared read-only) is left as it is with a note, and the
-  rest is refreshed: no place a caller can run 5w writes it.
+  cannot be written (a hooks directory shared read-only) is left as it is with a note naming the
+  `5w hook install <kind>` (`pre-commit` or `pre-receive`) whoever can write it runs, and the rest
+  is refreshed: no place a caller can run 5w writes it.
   **It replaces PROTOCOL.md only when that file says it came from an older 5w.** A stamp equal to
   this binary's is another build of the same version — a repository's own against a released one —
   and no stamp is a hand edit; either could hold the newer text, so it refuses, names what the

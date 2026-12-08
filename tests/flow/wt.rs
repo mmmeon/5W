@@ -160,6 +160,32 @@ fn wt_prune_refuses_before_removing_anything_when_git_worktrees_is_read_only() {
     assert!(!a.exists() && !b.exists());
 }
 
+/// A read-only mount makes every directory under `.git/worktrees` read-only
+/// too: the run still refuses for `.git/worktrees`, and does not read each
+/// worktree's own directory as that branch's alone and keep them all.
+#[test]
+fn wt_prune_refuses_when_git_worktrees_and_each_directory_in_it_are_read_only() {
+    let r = Repo::new("rowtprunesub");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.ok(&r.main, &["wt", "new", "s/b"]);
+    let (a, b) = (r.wt("s/a"), r.wt("s/b"));
+    let dirs = r.main.join(".git/worktrees");
+    let ro = (
+        ReadOnly::new(dirs.join("s-a")),
+        ReadOnly::new(dirs.join("s-b")),
+        worktrees_read_only(&r),
+    );
+    let err = r.refuses(&r.main, &["wt", "prune", "--yes"]);
+    is_read_only_refusal(&err);
+    for (br, dir) in [("s/a", &a), ("s/b", &b)] {
+        assert_ne!(r.git(&r.main, &["branch", "--list", br]), "");
+        assert!(dir.join("README").exists());
+    }
+    drop(ro);
+    r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(!a.exists() && !b.exists());
+}
+
 #[test]
 fn ship_refuses_before_landing_a_branch_whose_worktree_cannot_be_removed() {
     let r = Repo::new("rowtship");

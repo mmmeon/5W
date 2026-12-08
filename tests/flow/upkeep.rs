@@ -214,31 +214,45 @@ fn update_files_leaves_a_stale_hook_in_a_shared_read_only_hooks_path_with_a_note
         &["config", "core.hooksPath", shared.to_str().unwrap()],
     );
     r.ok(&r.main, &["hook", "install"]);
+    r.ok(&r.main, &["hook", "install", "pre-receive"]);
     let hook = shared.join("pre-commit");
     let h = std::fs::read_to_string(&hook)
         .unwrap()
         .replace(env!("CARGO_PKG_VERSION"), "0.0.9");
     std::fs::write(&hook, &h).unwrap();
+    let recv = shared.join("pre-receive");
+    let hr = std::fs::read_to_string(&recv)
+        .unwrap()
+        .replace(env!("CARGO_PKG_VERSION"), "0.0.9");
+    std::fs::write(&recv, &hr).unwrap();
     let proto = std::fs::read_to_string(r.main.join("PROTOCOL.md")).unwrap();
     let old = proto.replacen(env!("CARGO_PKG_VERSION"), "0.0.9", 1);
     std::fs::write(r.main.join("PROTOCOL.md"), &old).unwrap();
     r.git(&r.main, &["commit", "-qam", "old protocol"]);
     set_requires(&r, "0.0.9");
 
-    let _ro = (ReadOnly::new(hook.clone()), ReadOnly::new(shared.clone()));
+    let _ro = (
+        ReadOnly::new(hook.clone()),
+        ReadOnly::new(recv.clone()),
+        ReadOnly::new(shared.clone()),
+    );
     let out = r.ok(&r.main, &["update-files", "--pin"]);
     assert!(
         out.contains("updated PROTOCOL.md") && out.contains("requires"),
         "{out}"
     );
-    assert!(
-        out.contains(&format!(
-            "the pre-commit hook {} is from an older 5w and cannot be written here: left as it is; whoever can write it runs `5w hook install`",
-            hook.display()
-        )),
-        "{out}"
-    );
+    // Each note names the install for its own hook.
+    for (kind, at) in [("pre-commit", &hook), ("pre-receive", &recv)] {
+        assert!(
+            out.contains(&format!(
+                "the {kind} hook {} is from an older 5w and cannot be written here: left as it is; whoever can write it runs `5w hook install {kind}`",
+                at.display()
+            )),
+            "{out}"
+        );
+    }
     assert_eq!(std::fs::read_to_string(&hook).unwrap(), h);
+    assert_eq!(std::fs::read_to_string(&recv).unwrap(), hr);
     assert_eq!(
         std::fs::read_to_string(r.main.join("PROTOCOL.md")).unwrap(),
         proto

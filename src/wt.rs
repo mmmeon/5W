@@ -570,6 +570,8 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
     // (branch, tip, worktree) that may go; (branch, reason) that could but may not.
     let mut go: Vec<(String, String, Option<PathBuf>)> = Vec::new();
     let mut kept: Vec<(String, String)> = Vec::new();
+    let worktrees_writable =
+        writable::unwritable(repo, &[Part::Path(repo.common.join("worktrees"))]).is_none();
     for b in &branches {
         let parent = &parents[b.as_str()];
         if *b == repo.trunk
@@ -611,8 +613,16 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         } else {
             // What stops this worktree's removal alone (a mount inside it, a
             // directory that cannot be written) keeps this branch, not the run.
+            // Asked only where `.git/worktrees` takes a write: a read-only
+            // mount over it makes each worktree's own directory read-only too,
+            // and that is the whole run's refusal (below), not every branch's.
             worktree_blocker(repo, &w.path)
-                .or_else(|| writable::removal_blocker(&w.path).map(|why| why.clause()))
+                .or_else(|| {
+                    worktrees_writable
+                        .then(|| writable::removal_blocker(&w.path))
+                        .flatten()
+                        .map(|why| why.clause())
+                })
                 .unwrap_or_default()
         };
         if why.is_empty() {
