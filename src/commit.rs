@@ -37,7 +37,9 @@ Refuses the primary checkout, the trunk and perennial branches, a worktree
 outside the worktree root, a detached HEAD, a rebase, merge or cherry-pick in
 progress, a path that leaves the worktree (by `..`, or through a symlink),
 submodules and nested repositories, a change staged before it ran, any hook
-but 5w's own, a filter the worktree's attributes name, and nothing to commit.";
+but 5w's own, a filter the worktree's attributes name, commit.gpgsign (it never
+signs), a symlink on the way to the branch's ref, reflog or the object store,
+and nothing to commit.";
 
 const SHORT: &str = "usage: 5w commit [<branch>] -m <message> (--all | -- <path>...)";
 
@@ -136,6 +138,14 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
             "{shown} is in the middle of a {what}; the owner finishes or aborts it, then run again"
         );
     }
+    // The owner's key must not vouch for what the caller wrote: no signature,
+    // and no unsigned commit where the owner signs either (it would be the one
+    // unsigned commit in a signed history), so the owner commits.
+    if git::signs_commits(&top) {
+        bail!(
+            "git config sets commit.gpgsign, and 5w commit never signs what its caller wrote with your key; commit in {shown} yourself (git commit -S), or set commit.gpgsign false"
+        );
+    }
     let rerun = writable::command_line(&format!("{} commit", repo.cfg.cmd_tasks), args);
     writable::require(
         repo,
@@ -146,11 +156,13 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         ],
         &rerun,
     )?;
+    let head = format!("refs/heads/{branch}");
+    git::refuse_linked_ref(&repo.common, &head)?;
+    git::refuse_linked_objects(&repo.common)?;
     let _lock = Lock::take(&git_dir)?;
     let shut = Shut::new(&top)?;
     let lint = hooks(repo, &top)?;
     filters(&top, &shut)?;
-    let head = format!("refs/heads/{branch}");
     let tip = git::rev(&top, &head).ok_or_else(|| format!("cannot resolve {head}"))?;
     if git::rev(&top, "HEAD").as_deref() != Some(tip.as_str()) {
         bail!("{shown} moved while 5w commit read it; run again");
@@ -231,8 +243,11 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
             }
             Got::Link(target) => Some(("120000".into(), git::hash_bytes(&top, &shut, &target)?)),
             Got::Gone => None,
+            // A directory where a file was: the file's deletion. What is in
+            // the directory git lists on its own, a repository with a `/`.
+            Got::Dir if !gitlink => None,
             Got::Dir => bail!(
-                "{} is a submodule or a repository inside {shown}; 5w commit does not record one — leave it out (name other paths), or the owner commits it",
+                "{} is a submodule in {shown}; 5w commit does not record one — leave it out (name other paths), or the owner commits it",
                 git::esc_bytes(path)
             ),
             Got::Other => bail!(
@@ -294,35 +309,19 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     if lint && let Err(e) = crate::lint::run(&at(repo, &top), &["--staged".to_string()]) {
         return Err(undo(format!("5w's pre-commit check: {e}")));
     }
-    let commit = git::commit_tree(&top, &tree, &tip, &message, &[]).map_err(|e| {
-        let e = if e.trim_end().ends_with(':') {
+    let commit = git::commit_tree_unsigned(&top, &tree, &tip, &message).map_err(|e| {
+        undo(if e.trim_end().ends_with(':') {
             format!("{} (git gave no reason)", e.trim_end())
         } else {
             e
-        };
-        if ["failed to sign", "gpg failed", "ssh-keygen", "signing"]
-            .iter()
-            .any(|w| e.contains(w))
-        {
-            undo(format!("signing failed (git config asks for it): {e}"))
-        } else {
-            undo(e)
-        }
+        })
     })?;
     let subject = message
         .lines()
         .find(|l| !l.trim().is_empty())
         .unwrap_or("")
         .trim();
-    git::move_branch(
-        &top,
-        &shut,
-        &branch,
-        &commit,
-        &tip,
-        &format!("commit: {subject}"),
-    )
-    .map_err(undo)?;
+    git::move_branch(&top, &shut, &branch, &commit, &tip, "5w commit").map_err(undo)?;
     let b = git::esc_text(&branch);
     let next = task_for(repo, &branch)
         .map(|id| format!(" — next: {} submit {id} {b}", repo.cfg.cmd_tasks))
@@ -674,31 +673,43 @@ fn link_in(top: &Path, rel: &[u8], dir: &File, name: &CString) -> Res<Got> {
 }
 
 /// Held while one `5w commit` stages and commits in a worktree: a second
-/// would commit the first one's paths. In the worktree's own git directory,
-/// which the caller cannot write; removed however the run ends.
-struct Lock(PathBuf);
+/// would commit the first one's paths. An advisory lock (`flock`) on a file in
+/// the worktree's own git directory, so it ends with the process however that
+/// ends, killed included; the file stays (removing it would let a second run
+/// lock a new file while a third holds the old one). Opened without following
+/// a symlink or waiting on a FIFO, and only a regular file is locked.
+struct Lock {
+    _held: File,
+}
 
 impl Lock {
     fn take(git_dir: &Path) -> Res<Lock> {
+        use std::os::unix::fs::OpenOptionsExt;
         let path = git_dir.join("5w-commit.lock");
-        match fs::OpenOptions::new()
+        let shown = git::esc_path(&path);
+        let f = fs::OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(crate::util::O_NOFOLLOW | crate::util::O_NONBLOCK)
             .open(&path)
-        {
-            Ok(_) => Ok(Lock(path)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!(
-                "{} exists: another 5w commit is running in this worktree (run again when it ends), or one was killed (the owner removes the file)",
-                git::esc_path(&path)
-            ),
-            Err(e) => bail!("{}: {e}", git::esc_path(&path)),
+            .map_err(|e| match e.raw_os_error() {
+                Some(ELOOP) => format!(
+                    "{shown} is a symlink; 5w does not lock through one — remove it, then run again"
+                ),
+                _ => format!("{shown}: {e}"),
+            })?;
+        if !f.metadata().is_ok_and(|m| m.is_file()) {
+            bail!("{shown} is not a regular file; remove it, then run again");
         }
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        match f.try_lock() {
+            Ok(()) => Ok(Lock { _held: f }),
+            Err(fs::TryLockError::WouldBlock) => bail!(
+                "another 5w commit is running in this worktree (it holds {shown}); run again when it ends"
+            ),
+            Err(fs::TryLockError::Error(e)) => bail!("{shown}: {e}"),
+        }
     }
 }
 

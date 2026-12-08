@@ -266,7 +266,7 @@ decision task; `submit` and `accept` warn on one, since nothing can check who di
 5w delegate 14                  # the brief: body, rework note, docs, branch, what to do when done
 5w wt new faces/header          # branch + worktree, child of whatever you stand on
 cd "$(5w wt path faces/header)"
-# … work, commit (from a sandbox that cannot: 5w commit -m <msg> --all) …
+# … work, commit (from a sandbox that cannot, hardened: 5w commit -m <msg> --all) …
 5w submit 14                    # worker: hands it back; records the tip
 
 5w review                       # supervisor: diffstat, drift since submit, the checklist
@@ -1427,8 +1427,12 @@ each file itself, one directory at a time from a handle on the worktree, never f
 (`hash-object --stdin --no-filters`), and sets the index entry (`update-index --index-info`); a
 symlink is recorded as a link, and only if it points inside. The commit is written from the index
 (`write-tree`, `commit-tree`, then `update-ref` of `refs/heads/<branch>` itself, from the tip it
-read), so no worktree file is read for it. One run at a time per worktree (a lock in its git
-directory). It prints one line: the branch, short sha and subject, and the `submit` to run next
+read), so no worktree file is read for it; the reflog says `5w commit`, never the message, which is
+the caller's text. One run at a time per worktree: an advisory lock (`flock`) on
+`5w-commit.lock` in its git directory, which ends with the process, so a killed run blocks nothing
+(the file stays; a symlink or FIFO in its place is refused, not followed or waited on). A tracked
+file replaced by a directory commits as the file's deletion plus what the directory holds; a
+submodule's entry is still refused, gone or not. It prints one line: the branch, short sha and subject, and the `submit` to run next
 when a task names the branch.
 
 It refuses, each in one line: the primary checkout (the queue lives there, and 5w commits queue
@@ -1439,13 +1443,30 @@ merge, cherry-pick, revert or bisect under way, submodules and repositories insi
 anything but a file, symlink or directory, a change staged before it ran that it did not stage
 itself (unless it is exactly what it would stage), an empty message, and nothing to commit. If the
 commit fails after the index was set, the entries it changed are put back as they were. There is no
-`--amend`, `-F`, editor or `--author`: the identity, and signing, come from git config (a failed
-signature is refused, nothing committed), and amending would rewrite a commit a reviewer may already
-have read; commit a fix on top. Like the other commands that write `.git`, it asks first whether it
-can write the worktree's git directory, the object store and the branch.
+`--amend`, `-F`, editor or `--author`: the identity comes from git config, and amending would
+rewrite a commit a reviewer may already have read; commit a fix on top. Like the other commands
+that write `.git`, it asks first whether it can write the worktree's git directory, the object store
+and the branch.
 
-**What a commit can run: git itself, and the signing program git config names.** Every git call it
-makes in the worktree points hooks at a directory that does not exist, switches off each hook event
+**It never signs.** A signature is your key vouching for content the caller wrote, and a caller that
+can have 5w sign anything has your key. So the commit is written with `--no-gpg-sign`, and where git
+config sets `commit.gpgsign` it refuses before staging anything — an unsigned commit in a history you
+sign would be the odd one out — and you commit there yourself (`git commit -S`), or set
+`commit.gpgsign false` for the repository.
+
+**A symlink on the way to what git writes is refused.** The caller can write `.git` itself, apart
+from `config`, `hooks` and `worktrees`, and git follows a link it finds there: a directory under
+`refs/heads` linked into another repository moves that repository's branch, one under `logs`
+appends the reflog line to a file outside the repository, and an `objects/<xx>` fan-out directory
+linked elsewhere receives the caller's blobs. So before staging it `lstat`s every component of
+`refs/heads/<branch>` and `logs/refs/heads/<branch>` in the common git directory, the leaf
+included, and `objects` and each `objects/<xx>`, and refuses a link (`git::refuse_linked_ref`,
+`git::refuse_linked_objects`). This is check-then-use: git opens those paths afterwards, by name, so
+a link put there between the check and git's write is not seen. It closes the planted link, not the
+race; an untrusted caller that can write `.git` while 5w runs can still win it.
+
+**What a commit can run: git itself, and no signing program.** Every git call it makes in the
+worktree points hooks at a directory that does not exist, switches off each hook event
 (`hook.<event>.enabled=false`, which also stops hooks git config defines), turns `core.fsmonitor`
 off, and empties every filter driver git config defines (`filter.<name>.clean=` and the rest), so a
 `.gitattributes` written mid-run cannot start one; content is hashed with `--no-filters`. On top of

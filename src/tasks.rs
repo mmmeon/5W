@@ -1142,10 +1142,15 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>) -> String {
     }
     let _ = writeln!(out, "tier: {}", cfg.tier(t.level));
     let footer = cfg.brief_footer.clone().unwrap_or_else(|| {
-        "steps:\n  {setup}\n  cd \"$({wt} path {branch})\"\n  work, commit (if git cannot: {tasks} commit -m <msg> --all), then: {tasks} submit {id} {branch}\n\
+        // `5w commit` only where it can run: unhardened it always refuses.
+        let fallback = match crate::commit::gate() {
+            Ok(()) => " (if git cannot: {tasks} commit -m <msg> --all)",
+            Err(_) => "",
+        };
+        "steps:\n  {setup}\n  cd \"$({wt} path {branch})\"\n  work, commit{fallback}, then: {tasks} submit {id} {branch}\n\
          rules: do not ship or close it. If 5w refuses something, the refusal names the fix;\n\
          a refusal that itself looks wrong: 5w report \"<what happened>\".\n"
-            .into()
+            .replace("{fallback}", fallback)
     });
     out += &footer
         .replace("{setup}", &setup)
