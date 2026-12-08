@@ -219,12 +219,28 @@ pub fn hardened() -> Option<PathBuf> {
 }
 
 /// What the allowlist admits: git directories, by real path, and the entries
-/// it names that admit nothing because they lie in another entry's territory.
+/// it names that admit nothing, with why.
 struct Listed {
     admitted: Vec<PathBuf>,
-    /// An entry inside another's checkout or worktrees: its git directory,
-    /// the entry as written, and the outer entry's git directory.
+    /// An entry inside another's territory: the git directory it would
+    /// admit, the entry as written, and the outer entry's root.
     inner: Vec<(PathBuf, PathBuf, PathBuf)>,
+    /// An entry both a checkout and a git directory: its real root, the
+    /// entry as written.
+    ambiguous: Vec<(PathBuf, PathBuf)>,
+}
+
+/// One line of the allowlist, read.
+struct Entry {
+    /// As written, `~` expanded and `.`/`..` taken out by name.
+    entry: PathBuf,
+    /// The root as written: the entry, or its parent when it names `.git`.
+    written: PathBuf,
+    /// The root's real path, when it exists.
+    root: Option<PathBuf>,
+    /// The git directory it admits, unless another entry's territory holds it.
+    g: Option<PathBuf>,
+    ambiguous: bool,
 }
 
 /// The allowlist's entries, a line each, absolute or under `~/`; `#` starts a
@@ -235,20 +251,35 @@ struct Listed {
 /// symlink, not a gitfile: either would have 5w read whatever git directory
 /// it names. An entry with no `.git` in it that is a git directory itself is
 /// a bare repository, and admits that directory; one that is a git directory
-/// and holds a `.git` too admits nothing. Symlinks in the entry's own path
-/// are followed.
+/// and holds a `.git` too is ambiguous and admits nothing. Symlinks in the
+/// entry's own path are followed.
 ///
 /// An entry whose path, as written or real, lies inside another entry's
-/// territory — its checkout, a worktree it records, the directory those
-/// worktrees are in, or its default worktree root `../<repo>-wt` — admits
-/// nothing: whoever writes that territory can swap the directory for a
-/// symlink to a repository of theirs, or write the nested `.git/config`.
+/// territory admits nothing: whoever writes that territory can swap the
+/// directory for a symlink to a repository of theirs, or write the nested
+/// `.git/config`. An entry's territory is its root, as written and real; the
+/// worktrees its git directory records; `FIVEW_WT_ROOT`; and the default
+/// worktree root `../<repo>-wt`. A `5w.worktreeRoot` is not: reading it is a
+/// git process per entry, in config the owner of another entry may have
+/// broken, on every run. `doctor` names an entry under the current
+/// repository's configured root instead (`inner_entry_notes`).
+///
+/// The invariant: whether an entry is inner depends only on the allowlist's
+/// text, the real paths of the entries' roots (the owner's directories), the
+/// environment, and files under a listed `.git` — never on what the caller can
+/// write. Every entry claims its territory whether or not it admits anything
+/// (one the caller made ambiguous, or one that does not exist, still does,
+/// from its written path); an inner entry's real path, which the caller can
+/// change by swapping a directory for a symlink, only ever adds to what makes
+/// it inner, its written path deciding as well; and worktree records are read
+/// only from a `.git` that is a real directory (`<root>/worktrees` only in a
+/// root that holds no `.git`: a bare repository's, all of it the owner's).
+/// No process runs: all of it is read from the filesystem.
 fn listed(file: &Path) -> Res<Listed> {
     let text = std::fs::read_to_string(file)
         .map_err(|e| format!("{}: {e}", esc_text(&file.display().to_string())))?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    // Each entry: as written, its root as written and real, what it admits.
-    let mut found: Vec<(PathBuf, PathBuf, PathBuf, PathBuf)> = Vec::new();
+    let mut found: Vec<Entry> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -269,87 +300,183 @@ fn listed(file: &Path) -> Res<Listed> {
         } else {
             entry.clone()
         };
-        let Ok(root) = std::fs::canonicalize(&written) else {
-            continue;
-        };
-        let dotgit = root.join(".git");
-        let g = match dotgit.symlink_metadata() {
-            Ok(m) if m.is_dir() && !is_git_dir(&root) => dotgit,
-            Ok(_) => continue,
-            Err(_) if !spelled_git && is_git_dir(&root) => root.clone(),
-            Err(_) => continue,
-        };
-        found.push((entry, written, root, g));
-    }
-    let territory = |root: &Path, written: &Path, g: &Path| {
-        let mut t = vec![root.to_path_buf(), written.to_path_buf()];
-        if let (Some(parent), Some(name)) = (root.parent(), root.file_name()) {
-            let mut n = name.to_os_string();
-            n.push("-wt");
-            t.push(parent.join(n));
-        }
-        for e in std::fs::read_dir(g.join("worktrees"))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let Ok(link) = std::fs::read_to_string(e.path().join("gitdir")) else {
-                continue;
-            };
-            let link = lexical(&e.path().join(link.trim_end_matches(['\n', '\r'])));
-            let Some(top) = link.parent() else {
-                continue;
-            };
-            t.push(top.to_path_buf());
-            // The directory the worktrees are in, unless it holds the
-            // repository's own directory too (a worktree made beside it).
-            if let Some(up) = top.parent()
-                && !root.parent().is_some_and(|p| p.starts_with(up))
-            {
-                t.push(up.to_path_buf());
+        let root = std::fs::canonicalize(&written).ok();
+        let (mut g, mut ambiguous) = (None, false);
+        if let Some(root) = &root {
+            let dotgit = root.join(".git");
+            match dotgit.symlink_metadata() {
+                Ok(_) if is_git_dir(root) => ambiguous = true,
+                Ok(m) if m.is_dir() => g = Some(dotgit),
+                Ok(_) => {}
+                Err(_) if !spelled_git && is_git_dir(root) => g = Some(root.clone()),
+                Err(_) => {}
             }
         }
-        t
-    };
+        found.push(Entry {
+            entry,
+            written,
+            root,
+            g,
+            ambiguous,
+        });
+    }
+    let terr: Vec<Vec<PathBuf>> = found.iter().map(territory).collect();
     let mut out = Listed {
         admitted: Vec::new(),
         inner: Vec::new(),
+        ambiguous: Vec::new(),
     };
-    for (entry, written, root, g) in &found {
-        let outer = found.iter().find(|(_, w, r, og)| {
-            og != g
-                && territory(r, w, og)
-                    .iter()
-                    .any(|t| root.starts_with(t) || written.starts_with(t))
-        });
-        match outer {
-            Some((_, _, _, og)) => out.inner.push((g.clone(), entry.clone(), og.clone())),
+    for e in &found {
+        if e.ambiguous {
+            out.ambiguous
+                .push((e.root.clone().unwrap_or_default(), e.entry.clone()));
+        }
+        let Some(g) = &e.g else {
+            continue;
+        };
+        match found
+            .iter()
+            .zip(&terr)
+            .find(|(o, t)| !same(o, e) && t.iter().any(|t| under(e, t)))
+        {
+            Some((o, _)) => out.inner.push((
+                g.clone(),
+                e.entry.clone(),
+                o.root.clone().unwrap_or(o.written.clone()),
+            )),
             None => out.admitted.push(g.clone()),
         }
     }
     Ok(out)
 }
 
-/// Doctor's note, run in a listed repository: each entry of the allowlist
-/// that lies inside it, and so admits nothing (`listed`).
-pub fn inner_entry_notes() -> Vec<String> {
+/// Whether two entries name one repository: the same root as written, or
+/// the same real one.
+fn same(a: &Entry, b: &Entry) -> bool {
+    a.written == b.written || (a.root.is_some() && a.root == b.root)
+}
+
+/// Whether entry `e`, as written or by its real path, lies under `t`.
+fn under(e: &Entry, t: &Path) -> bool {
+    e.written.starts_with(t) || e.root.as_ref().is_some_and(|r| r.starts_with(t))
+}
+
+/// An entry's territory (`listed`): where whoever writes the checkout and its
+/// worktrees writes. Read from the owner's paths, the environment and a listed
+/// `.git` only.
+fn territory(e: &Entry) -> Vec<PathBuf> {
+    let base = e.root.clone().unwrap_or(e.written.clone());
+    let mut t = vec![e.written.clone(), base.clone()];
+    let mut roots = Vec::new();
+    for r in [&base, &e.written] {
+        if let Some(v) =
+            std::env::var_os("FIVEW_WT_ROOT").filter(|v| !v.to_string_lossy().trim().is_empty())
+        {
+            roots.push(lexical(&r.join(v)));
+        }
+        if let (Some(parent), Some(name)) = (r.parent(), r.file_name()) {
+            let mut n = name.to_os_string();
+            n.push("-wt");
+            roots.push(parent.join(n));
+        }
+    }
+    for r in roots {
+        if let Ok(real) = std::fs::canonicalize(&r) {
+            t.push(real);
+        }
+        t.push(r);
+    }
+    let dotgit = base.join(".git");
+    let records = match dotgit.symlink_metadata() {
+        Ok(m) if m.is_dir() => dotgit,
+        Err(_) if is_git_dir(&base) => base.clone(),
+        _ => return t,
+    };
+    for w in std::fs::read_dir(records.join("worktrees"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(link) = std::fs::read_to_string(w.path().join("gitdir")) else {
+            continue;
+        };
+        let link = lexical(&w.path().join(link.trim_end_matches(['\n', '\r'])));
+        if let Some(top) = link.parent() {
+            t.push(top.to_path_buf());
+        }
+    }
+    t
+}
+
+/// A `git config --get` run in the admitted repository: its value, `None`
+/// when it is not set (exit 1). Any other status — git could not read the
+/// file, or the value (128) — is refused, not taken for unset. Stderr does
+/// not decide: a warning beside an unset key must not refuse the repository.
+fn config_out(mut c: Command, at: &Path) -> Res<Option<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let o = c
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let err = String::from_utf8_lossy(&o.stderr);
+    match o.status.code() {
+        Some(0) => {
+            let mut v = o.stdout;
+            while v.last().is_some_and(|b| *b == b'\n') {
+                v.pop();
+            }
+            Ok(Some(std::ffi::OsString::from_vec(v)))
+        }
+        Some(1) => Ok(None),
+        _ => Err(format!(
+            "git cannot read {}: {}; the owner fixes it there",
+            esc_text(&at.display().to_string()),
+            esc_text(crate::util::one_line(&err).trim())
+        )),
+    }
+}
+
+/// Doctor's notes, run in a listed repository: each entry of the allowlist
+/// that lies inside it, and so admits nothing (`listed`); and each that lies
+/// under `wt_root`, the root this repository's worktrees go in, which 5w
+/// cannot see when admitting without reading every listed repository's
+/// config.
+pub fn inner_entry_notes(wt_root: &Path) -> Vec<String> {
     let (Some(file), Ok(c)) = (hardened(), ctx()) else {
         return Vec::new();
     };
     let Ok(l) = listed(&file) else {
         return Vec::new();
     };
-    l.inner
+    let shown = |p: &Path| esc_text(&p.display().to_string());
+    let here = |p: &Path| c.common == p.join(".git") || c.common == *p;
+    let mut notes: Vec<String> = l
+        .inner
         .iter()
-        .filter(|(_, _, outer)| *outer == c.common)
+        .filter(|(_, _, outer)| here(outer))
         .map(|(_, entry, _)| {
             format!(
-                "{} in {} lies inside this checkout or its worktrees, which the caller writes, so it admits nothing; move that repository out of here",
-                esc_text(&entry.display().to_string()),
-                esc_text(&file.display().to_string())
+                "{} in {} lies inside this checkout, its worktrees or its worktree root, which the caller writes, so it admits nothing; move that repository out of here",
+                shown(entry),
+                shown(&file)
             )
         })
-        .collect()
+        .collect();
+    let roots = [
+        wt_root.to_path_buf(),
+        std::fs::canonicalize(wt_root).unwrap_or(wt_root.to_path_buf()),
+    ];
+    for g in &l.admitted {
+        let entry = g.parent().filter(|_| g.ends_with(".git")).unwrap_or(g);
+        if *g != c.common && roots.iter().any(|r| entry.starts_with(r)) {
+            notes.push(format!(
+                "{} in {} lies inside this repository's worktree root, which the caller writes; move that repository out of here or unlist it",
+                shown(entry),
+                shown(&file)
+            ));
+        }
+    }
+    notes
 }
 
 /// The path a gitfile names, as git reads it: the whole file after
@@ -405,15 +532,27 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
     let Listed {
         admitted: listed,
         inner,
+        ambiguous,
     } = listed(file)?;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let cwd = std::fs::canonicalize(&cwd).map_err(|e| format!("{}: {e}", shown(&cwd)))?;
+    let both = |d: &Path| {
+        ambiguous
+            .iter()
+            .find(|(r, _)| r == d || r.join(".git") == d)
+            .map(|(_, entry)| {
+                format!(
+                    "{} is in {} but is both a checkout and a git directory (it holds .git, and HEAD, objects and refs), so it admits nothing; the owner removes whichever does not belong",
+                    shown(entry),
+                    shown(file)
+                )
+            })
+    };
     let not_in = |g: &Path| {
+        if let Some(why) = both(g) {
+            return why;
+        }
         if let Some((_, entry, outer)) = inner.iter().find(|(ig, _, _)| ig == g) {
-            let outer = outer
-                .parent()
-                .filter(|_| outer.ends_with(".git"))
-                .unwrap_or(outer);
             return format!(
                 "{} is in {} but lies inside {}, a listed repository's checkout or worktrees, which the caller writes; it admits nothing: the owner moves it out",
                 shown(entry),
@@ -434,6 +573,9 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
         )
     };
     for d in cwd.ancestors() {
+        if let Some(why) = both(d) {
+            return Err(why);
+        }
         let dotgit = d.join(".git");
         let common = match dotgit.symlink_metadata() {
             Ok(m) if m.is_dir() => {
@@ -515,9 +657,15 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
         // create: 5w cannot ask git whether the extension is on without git
         // reading it.
         let wc = common.join("config.worktree");
-        if wc.symlink_metadata().is_ok() {
+        // An empty regular file is no config: a sandbox that protects the
+        // path mounts an empty stub over it, which leaves one on the disk.
+        // Anything else is refused, its content unparsed.
+        if wc
+            .symlink_metadata()
+            .is_ok_and(|m| !(m.is_file() && m.len() == 0))
+        {
             return Err(format!(
-                "{} is config git may read for the main worktree, and not one 5w trusts while {} exists; the owner moves any setting it keeps into .git/config and removes it",
+                "{} is config git may read for the main worktree, and not one 5w trusts while {} exists; the owner moves any setting it keeps into .git/config and empties or removes it",
                 shown(&wc),
                 shown(file)
             ));
@@ -535,23 +683,13 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
             if bool {
                 c.arg("--type=bool");
             }
-            c.args(["--get", key])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| {
-                    let mut v = o.stdout;
-                    while v.last().is_some_and(|b| *b == b'\n') {
-                        v.pop();
-                    }
-                    std::ffi::OsString::from_vec(v)
-                })
+            c.args(["--get", key]);
+            config_out(c, &common.join("config"))
         };
-        use std::os::unix::ffi::OsStringExt;
-        let bare = get("core.bare", true).is_some_and(|v| v == "true");
+        let bare = get("core.bare", true)?.is_some_and(|v| v == "true");
         // git takes the main work tree from here when it is set: refused, as
         // without the allowlist, unless it is the checkout that holds `.git`.
-        if let Some(wt) = get("core.worktree", false) {
+        if let Some(wt) = get("core.worktree", false)? {
             let checkout = common.parent().filter(|_| common.ends_with(".git"));
             let at = std::fs::canonicalize(common.join(&wt)).ok();
             if checkout.is_none() || at.as_deref() != checkout {

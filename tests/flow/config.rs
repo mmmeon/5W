@@ -916,6 +916,29 @@ fn with_an_allowlist_a_repository_whose_work_tree_is_elsewhere_is_refused() {
     r.ok(&r.main, &["ready"]);
     r.git(&r.main, &["config", "--unset", "core.worktree"]);
     r.ok(&r.main, &["ready"]);
+    // A value git cannot use fails git's own read: refused, not taken for unset.
+    for (key, bad) in [("core.worktree", ""), ("core.bare", "maybe")] {
+        r.git(&r.main, &["config", key, bad]);
+        let err = r.refuses(&r.main, &["ready"]);
+        assert!(
+            err.contains("git cannot read")
+                && err.contains(".git/config: fatal:")
+                && !err.contains("read core.bare")
+                && err.contains("the owner fixes it there"),
+            "{key}={bad:?}: {err}"
+        );
+        std::fs::write(
+            r.main.join(".git/config"),
+            std::fs::read_to_string(r.main.join(".git/config"))
+                .unwrap()
+                .lines()
+                .filter(|l| !l.trim_start().starts_with(key.split('.').nth(1).unwrap()))
+                .map(|l| format!("{l}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+    }
+    r.ok(&r.main, &["ready"]);
 }
 
 #[test]
@@ -944,11 +967,26 @@ fn with_an_allowlist_a_config_worktree_in_the_main_git_directory_is_refused_befo
         let err = refused_before_git(&r, &r.main, args);
         assert!(
             err.contains(".git/config.worktree is config git may read")
-                && err.contains("moves any setting it keeps into .git/config and removes it"),
+                && err.contains(
+                    "moves any setting it keeps into .git/config and empties or removes it"
+                ),
             "{args:?}: {err}"
         );
         assert!(!marker.exists(), "{args:?}");
     }
+    // An empty one, as a sandbox's read-only stub leaves, is no config; a
+    // symlink to an empty one is still refused.
+    std::fs::write(r.main.join(".git/config.worktree"), "").unwrap();
+    r.ok(&r.main, &["ready"]);
+    std::fs::remove_file(r.main.join(".git/config.worktree")).unwrap();
+    let empty = r.root.join("empty");
+    std::fs::write(&empty, "").unwrap();
+    std::os::unix::fs::symlink(&empty, r.main.join(".git/config.worktree")).unwrap();
+    let err = refused_before_git(&r, &r.main, &["ready"]);
+    assert!(
+        err.contains("config.worktree is config git may read"),
+        "{err}"
+    );
     std::fs::remove_file(r.main.join(".git/config.worktree")).unwrap();
     r.ok(&r.main, &["wt", "new", "core/x"]);
     assert!(!marker.exists());
@@ -1020,7 +1058,7 @@ fn with_an_allowlist_an_entry_inside_another_listed_checkout_admits_nothing() {
                 "note: {} in {}",
                 e.display(),
                 r.root.join("config/5w/repos").display()
-            )) && out.contains("lies inside this checkout or its worktrees"),
+            )) && out.contains("lies inside this checkout, its worktrees or its worktree root"),
             "{e:?}: {out}"
         );
     }
@@ -1414,4 +1452,248 @@ fn safe_directory_from_the_environment_still_opens_a_repository_owned_by_another
         refusal(&o, &["doctor"]);
     }
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}
+
+#[test]
+fn with_an_allowlist_an_outer_entry_the_caller_makes_ambiguous_still_claims_its_territory() {
+    let r = Repo::new("ambiguous");
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    let vendor = r.main.join("vendor/n");
+    let vendor_marker = fsmonitor_repo(&r, &vendor);
+    allowlist(&r, &[r.main.to_str().unwrap(), vendor.to_str().unwrap()]);
+    // The caller makes the outer checkout look like a git directory too, then
+    // swaps the inner entry for a symlink to its own repository.
+    std::fs::write(r.main.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(r.main.join("objects")).unwrap();
+    std::fs::create_dir_all(r.main.join("refs")).unwrap();
+    std::fs::rename(&vendor, r.main.join("vendor/n.old")).unwrap();
+    std::os::unix::fs::symlink(&evil, &vendor).unwrap();
+    for dir in [&evil, &vendor] {
+        for args in [&["wt", "new", "core/y"][..], &["doctor"]] {
+            let err = refused_before_git(&r, dir, args);
+            assert!(
+                err.contains("vendor/n is in") && err.contains("lies inside"),
+                "{dir:?} {args:?}: {err}"
+            );
+        }
+    }
+    assert!(!marker.exists() && !vendor_marker.exists());
+    // The outer checkout itself is refused for what it is.
+    for dir in [r.main.clone(), r.main.join(".git"), r.main.join("vendor")] {
+        let err = refused_before_git(&r, &dir, &["ready"]);
+        assert!(
+            err.contains("is in")
+                && err.contains("but is both a checkout and a git directory")
+                && err.contains("the owner removes whichever does not belong"),
+            "{dir:?}: {err}"
+        );
+    }
+    for p in ["HEAD", "objects", "refs"] {
+        let _ = std::fs::remove_file(r.main.join(p));
+        let _ = std::fs::remove_dir_all(r.main.join(p));
+    }
+    r.ok(&r.main, &["ready"]);
+    // A listed bare repository in which a `.git` is made is refused the same way.
+    let bare = r.root.join("server.git");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            r.main.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    allowlist(&r, &[bare.to_str().unwrap()]);
+    r.ok(&bare, &["ready"]);
+    std::fs::create_dir_all(bare.join(".git")).unwrap();
+    let err = refused_before_git(&r, &bare, &["ready"]);
+    assert!(
+        err.contains("but is both a checkout and a git directory"),
+        "{err}"
+    );
+}
+
+#[test]
+fn with_an_allowlist_an_entry_in_the_configured_worktree_root_is_noted_by_doctor() {
+    let r = Repo::new("cfgroot");
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    // The owner's root, not the default, and a repository listed inside it:
+    // 5w cannot see that without reading every listed repository's config on
+    // every run, so the entry is admitted, and the outer doctor names it.
+    r.git(&r.main, &["config", "5w.worktreeRoot", "../elsewhere"]);
+    let n = r.root.join("elsewhere/n");
+    fsmonitor_repo(&r, &n);
+    allowlist(&r, &[r.main.to_str().unwrap(), n.to_str().unwrap()]);
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let mut c = Command::new(bin5w());
+        c.args(args).current_dir(cwd);
+        env_with_relative_wt_root(&mut c, &r.root);
+        c.output().unwrap()
+    };
+    let doctor = |want: bool| {
+        let out = String::from_utf8_lossy(&run(&r.main, &["doctor"]).stdout).to_string();
+        assert_eq!(
+            out.contains(&format!(
+                "note: {} in {} lies inside this repository's worktree root, which the caller writes; move that repository out of here or unlist it",
+                n.display(),
+                r.root.join("config/5w/repos").display()
+            )),
+            want,
+            "{out}"
+        );
+    };
+    assert!(run(&n, &["init"]).status.success());
+    doctor(true);
+    // A worktree made in that root is territory itself; its siblings are not.
+    let o = run(&r.main, &["wt", "new", "core/x"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let wt = r.root.join("elsewhere/core-x");
+    assert!(wt.is_dir());
+    let inside = wt.join("inner");
+    std::fs::create_dir_all(&inside).unwrap();
+    r.git(&inside, &["init", "-q", "-b", "main"]);
+    allowlist(
+        &r,
+        &[
+            r.main.to_str().unwrap(),
+            n.to_str().unwrap(),
+            inside.to_str().unwrap(),
+        ],
+    );
+    let err = refusal(&run(&inside, &["ready"]), &["ready"]);
+    assert!(
+        err.contains("core-x/inner is in") && err.contains("lies inside"),
+        "{err}"
+    );
+    assert!(run(&n, &["ready"]).status.success());
+    doctor(true);
+    // Unlisted, the note goes.
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    doctor(false);
+    assert!(!marker.exists());
+}
+
+/// `5w ready` in `cwd` with git recorded: whether it passed, and the calls.
+fn recorded_ready(r: &Repo, cwd: &std::path::Path) -> (bool, Vec<String>) {
+    let (path, log) = recording_git(&r.root);
+    let _ = std::fs::remove_file(&log);
+    let mut c = Command::new(bin5w());
+    c.args(["ready"]).current_dir(cwd);
+    env(&mut c, &r.root);
+    let mut child = c
+        .env("PATH", &path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    let ok = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st.success();
+        }
+        if start.elapsed() > std::time::Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("5w ready in {cwd:?} hung");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    (ok, calls.lines().map(str::to_string).collect())
+}
+
+#[test]
+fn with_an_allowlist_no_git_runs_before_admission_however_many_entries_are_listed() {
+    let r = Repo::new("count");
+    let own = format!("--git-dir={}", r.main.join(".git").display());
+    let mut entries = vec![r.main.clone()];
+    for i in 0..4 {
+        let o = r.root.join(format!("other{i}"));
+        std::fs::create_dir_all(&o).unwrap();
+        r.git(&o, &["init", "-q", "-b", "main"]);
+        entries.push(o);
+    }
+    let mut counts = Vec::new();
+    for k in [1, 2, 5] {
+        let lines: Vec<&str> = entries[..k].iter().map(|p| p.to_str().unwrap()).collect();
+        allowlist(&r, &lines);
+        let (ok, calls) = recorded_ready(&r, &r.main);
+        assert!(ok, "{k} entries");
+        assert!(
+            calls.first().is_some_and(|l| l.contains(&own)),
+            "{k} entries: a git call before the admitted repository's: {calls:#?}"
+        );
+        counts.push(calls.len());
+    }
+    assert!(counts.iter().all(|c| *c == counts[0]), "{counts:?}");
+    // Another listed repository's config, not config at all or a FIFO, is
+    // never read here: no hang, no refusal.
+    let lines: Vec<&str> = entries.iter().map(|p| p.to_str().unwrap()).collect();
+    allowlist(&r, &lines);
+    std::fs::write(entries[1].join(".git/config"), "[broken\n").unwrap();
+    std::fs::remove_file(entries[2].join(".git/config")).unwrap();
+    mkfifo(&entries[2].join(".git/config"));
+    let (ok, calls) = recorded_ready(&r, &r.main);
+    assert!(
+        ok && calls.first().is_some_and(|l| l.contains(&own)),
+        "{calls:#?}"
+    );
+}
+
+#[test]
+fn with_an_allowlist_a_config_git_cannot_read_is_refused_not_taken_for_unset() {
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        return; // root reads a mode 000 file
+    }
+    let r = Repo::new("cfg000");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    let cfg = r.main.join(".git/config");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let o = r.cli(&r.main, &["ready"]);
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = refusal(&o, &["ready"]);
+    assert!(
+        err.contains("git cannot read") && err.contains("the owner fixes it there"),
+        "{err}"
+    );
+    r.ok(&r.main, &["ready"]);
+}
+
+#[test]
+fn with_an_allowlist_a_hand_made_worktree_does_not_disqualify_its_neighbours() {
+    let r = Repo::new("neighbour");
+    // The owner adds a worktree by hand in a directory other repositories
+    // share, one of them listed too.
+    let side = r.root.join("side");
+    std::fs::create_dir_all(&side).unwrap();
+    r.git(
+        &r.main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "hand",
+            side.join("x").to_str().unwrap(),
+        ],
+    );
+    let other = side.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    r.git(&other, &["init", "-q", "-b", "main"]);
+    r.commit_in(&other, "f", "1\n");
+    allowlist(&r, &[r.main.to_str().unwrap(), other.to_str().unwrap()]);
+    r.ok(&other, &["init"]);
+    r.ok(&r.main, &["ready"]);
+    // The worktree itself is the repository's territory.
+    let inside = side.join("x/inner");
+    std::fs::create_dir_all(&inside).unwrap();
+    r.git(&inside, &["init", "-q", "-b", "main"]);
+    allowlist(&r, &[r.main.to_str().unwrap(), inside.to_str().unwrap()]);
+    let err = refused_before_git(&r, &inside, &["ready"]);
+    assert!(err.contains("lies inside"), "{err}");
 }
