@@ -2396,6 +2396,78 @@ fn a_git_dir_naming_another_repository_is_refused() {
     );
 }
 
+#[test]
+fn hardened_a_git_dir_naming_another_repository_is_refused_before_git_runs() {
+    let r = Repo::new("gitdir-hard");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    let other = r.root.join("other");
+    let marker = fsmonitor_repo(&r, &other);
+    let (path, log) = recording_git(&r.root);
+    let run = |vars: &[(&str, &Path)], cwd: &Path| {
+        let _ = std::fs::remove_file(&log);
+        let mut c = Command::new(bin5w());
+        c.args(["ready"]).current_dir(cwd);
+        env(&mut c, &r.root);
+        c.env("PATH", &path);
+        for (k, v) in vars {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    };
+    for (k, v) in [
+        ("GIT_DIR", other.join(".git")),
+        ("GIT_WORK_TREE", other.clone()),
+        ("GIT_COMMON_DIR", other.join(".git")),
+        // The repository's own, but another worktree's.
+        ("GIT_WORK_TREE", wt.clone()),
+    ] {
+        let err = refusal(&run(&[(k, &v)], &r.main), &["ready"]);
+        assert!(err.contains(&format!("unset {k}")), "{err}");
+        // Git ran only to read the admitted repository's own config: nothing
+        // was found from here, and nothing ran in the other repository.
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        let own = format!("--git-dir={}", r.main.join(".git").display());
+        assert!(
+            calls
+                .lines()
+                .all(|l| l.contains(&own) && !l.contains("rev-parse")),
+            "{k}: {calls}"
+        );
+    }
+    assert!(!marker.exists());
+    // What git sets for a hook — here and in the linked worktree, relative or
+    // not — is the repository 5w runs in.
+    let gd = r.main.join(".git/worktrees/a-x");
+    assert!(gd.is_dir());
+    let main_git = r.main.join(".git");
+    for (vars, cwd) in [
+        (vec![("GIT_DIR", Path::new(".git"))], &r.main),
+        (vec![("GIT_DIR", main_git.as_path())], &r.main),
+        (
+            vec![("GIT_DIR", main_git.as_path()), ("GIT_WORK_TREE", &r.main)],
+            &r.main,
+        ),
+        (vec![("GIT_DIR", gd.as_path())], &wt),
+        (
+            vec![
+                ("GIT_DIR", gd.as_path()),
+                ("GIT_COMMON_DIR", main_git.as_path()),
+            ],
+            &wt,
+        ),
+    ] {
+        let o = run(&vars, cwd);
+        assert!(
+            o.status.success(),
+            "{vars:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
 /// A revision given on the command line that reads like a git option is a
 /// revision or a refusal: `--output=<path>` never has git write the file.
 #[test]

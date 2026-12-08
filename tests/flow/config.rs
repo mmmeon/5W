@@ -868,6 +868,168 @@ fn with_an_allowlist_a_repository_reached_through_the_checkout_is_refused_before
 }
 
 #[test]
+fn with_an_allowlist_a_git_that_is_not_a_directory_or_gitfile_is_named_for_what_it_is() {
+    let r = Repo::new("oddgit");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    let fifo = r.main.join("fifo");
+    std::fs::create_dir_all(&fifo).unwrap();
+    mkfifo(&fifo.join(".git"));
+    let err = refused_before_git(&r, &fifo, &["doctor"]);
+    assert!(
+        err.contains(".git is a FIFO, not a git directory or gitfile"),
+        "{err}"
+    );
+    // A gitfile git would refuse as too large is refused too, unread past 1 MB.
+    let big = r.main.join("big");
+    std::fs::create_dir_all(&big).unwrap();
+    let mut text = format!("gitdir: {}", r.main.join(".git").display());
+    text.push_str(&"\n".repeat((1 << 20) + 1 - text.len()));
+    std::fs::write(big.join(".git"), text).unwrap();
+    let err = refused_before_git(&r, &big, &["doctor"]);
+    assert!(
+        err.contains("is over 1 MB, too large to be a gitfile"),
+        "{err}"
+    );
+}
+
+#[test]
+fn with_an_allowlist_a_repository_whose_work_tree_is_elsewhere_is_refused() {
+    let r = Repo::new("coreworktree");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    let other = r.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    r.git(
+        &r.main,
+        &["config", "core.worktree", other.to_str().unwrap()],
+    );
+    for args in [&["doctor"][..], &["ready"], &["wt", "new", "core/x"]] {
+        let err = r.refuses(&r.main, args);
+        assert!(
+            err.contains("sets core.worktree to")
+                && err.contains("git config --unset core.worktree"),
+            "{args:?}: {err}"
+        );
+    }
+    assert!(!r.root.join("wt/core-x").exists());
+    // Naming the checkout that holds it, it is no other work tree.
+    r.git(&r.main, &["config", "core.worktree", ".."]);
+    r.ok(&r.main, &["ready"]);
+    r.git(&r.main, &["config", "--unset", "core.worktree"]);
+    r.ok(&r.main, &["ready"]);
+}
+
+#[test]
+fn with_an_allowlist_a_config_worktree_in_the_main_git_directory_is_refused_before_git_runs() {
+    let r = Repo::new("cfgwt");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    // The owner turned the extension on (`git sparse-checkout` does); the
+    // caller writes the file it reads.
+    r.git(&r.main, &["config", "core.repositoryformatversion", "1"]);
+    r.git(&r.main, &["config", "extensions.worktreeConfig", "true"]);
+    let marker = r.root.join("cfgwt-ran");
+    let hook = r.root.join("cfgwt.sh");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        r.main.join(".git/config.worktree"),
+        format!("[core]\n\tfsmonitor = {}\n", hook.display()),
+    )
+    .unwrap();
+    for args in [&["doctor"][..], &["ready"], &["wt", "new", "core/x"]] {
+        let err = refused_before_git(&r, &r.main, args);
+        assert!(
+            err.contains(".git/config.worktree is config git may read")
+                && err.contains("moves any setting it keeps into .git/config and removes it"),
+            "{args:?}: {err}"
+        );
+        assert!(!marker.exists(), "{args:?}");
+    }
+    std::fs::remove_file(r.main.join(".git/config.worktree")).unwrap();
+    r.ok(&r.main, &["wt", "new", "core/x"]);
+    assert!(!marker.exists());
+    // A linked worktree's own, under the git directory's worktrees/, is the owner's.
+    let id = r.wt("core/x").file_name().unwrap().to_owned();
+    std::fs::write(
+        r.main
+            .join(".git/worktrees")
+            .join(id)
+            .join("config.worktree"),
+        "[core]\n\tsparseCheckout = false\n",
+    )
+    .unwrap();
+    r.ok(&r.wt("core/x"), &["ready"]);
+}
+
+#[test]
+fn with_an_allowlist_an_entry_inside_another_listed_checkout_admits_nothing() {
+    let r = Repo::new("innerentry");
+    r.ok(&r.main, &["wt", "new", "core/x"]);
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    // A repository the owner keeps inside the checkout, listed too; one in
+    // the directory the worktrees are in; and one in the default worktree root.
+    let vendor = r.main.join("vendor/n");
+    let vendor_marker = fsmonitor_repo(&r, &vendor);
+    let in_wt_dir = r.root.join("wt/other");
+    let wt_dir_marker = fsmonitor_repo(&r, &in_wt_dir);
+    let in_default = r.root.join("repo-wt/other");
+    let default_marker = fsmonitor_repo(&r, &in_default);
+    allowlist(
+        &r,
+        &[
+            r.main.to_str().unwrap(),
+            vendor.to_str().unwrap(),
+            in_wt_dir.to_str().unwrap(),
+            in_default.to_str().unwrap(),
+        ],
+    );
+    for dir in [&vendor, &in_wt_dir, &in_default] {
+        let err = refused_before_git(&r, dir, &["wt", "new", "core/y"]);
+        assert!(
+            err.contains("lies inside") && err.contains("the owner moves it out"),
+            "{dir:?}: {err}"
+        );
+    }
+    // The caller swaps the listed inner directory for a symlink to its own
+    // repository, and runs 5w there.
+    std::fs::rename(&vendor, r.main.join("vendor/n.old")).unwrap();
+    std::os::unix::fs::symlink(&evil, &vendor).unwrap();
+    for dir in [&evil, &vendor] {
+        for args in [&["wt", "new", "core/y"][..], &["doctor"]] {
+            let err = refused_before_git(&r, dir, args);
+            // Named by the entry that now leads there, which admits nothing.
+            assert!(
+                err.contains("vendor/n is in") && err.contains("lies inside"),
+                "{dir:?} {args:?}: {err}"
+            );
+        }
+    }
+    for m in [&marker, &vendor_marker, &wt_dir_marker, &default_marker] {
+        assert!(!m.exists(), "{m:?}");
+    }
+    // The outer repository runs, and its doctor names each such entry.
+    let out = r.ok(&r.main, &["doctor"]);
+    for e in [&vendor, &in_wt_dir, &in_default] {
+        assert!(
+            out.contains(&format!(
+                "note: {} in {}",
+                e.display(),
+                r.root.join("config/5w/repos").display()
+            )) && out.contains("lies inside this checkout or its worktrees"),
+            "{e:?}: {out}"
+        );
+    }
+    // Listed alone, outside any other entry, it runs.
+    allowlist(&r, &[in_wt_dir.to_str().unwrap()]);
+    r.ok(&in_wt_dir, &["init"]);
+}
+
+#[test]
 fn with_an_allowlist_the_listed_repository_runs_however_it_is_reached() {
     let r = Repo::new("honest");
     // Listed through a symlinked parent above the checkout, run from the
