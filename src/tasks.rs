@@ -1266,9 +1266,9 @@ fn section_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
         for r in task_refs(repo, t.area.as_deref(), &text) {
             let mut words = r.split(' ');
             let file = words.next().unwrap_or_default().to_string();
-            let hs = docs.entry(file.clone()).or_insert_with(|| {
-                crate::sections::load(&repo.primary, &file).unwrap_or_default()
-            });
+            let hs = docs
+                .entry(file.clone())
+                .or_insert_with(|| crate::sections::load(&repo.primary, &file).unwrap_or_default());
             let secs: Vec<&str> = words.collect();
             if secs.is_empty() {
                 continue;

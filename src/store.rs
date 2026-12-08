@@ -594,11 +594,11 @@ impl Repo {
         });
         if linked
             && let Some(tip) = [
-            format!("refs/heads/{}", self.trunk),
-            format!("refs/remotes/origin/{}", self.trunk),
-        ]
-        .iter()
-        .find_map(|r| git::rev(&self.primary, r))
+                format!("refs/heads/{}", self.trunk),
+                format!("refs/remotes/origin/{}", self.trunk),
+            ]
+            .iter()
+            .find_map(|r| git::rev(&self.primary, r))
         {
             refuse_link(self, checkout.as_deref(), &tip, name)?;
             if let Some(w) = checkout.as_deref() {

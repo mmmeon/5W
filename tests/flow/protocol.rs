@@ -1384,6 +1384,13 @@ fn lint_reads_merge_head_only_as_a_regular_file() {
     let r = Repo::new("merge-head-oracle");
     r.ok(&r.main, &["add", "first"]);
     let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+    // A queue edit staged, or lint --staged returns before MERGE_HEAD is read.
+    std::fs::write(
+        r.main.join("TASKS.md"),
+        r.tasks().replace("first", "first, edited"),
+    )
+    .unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
     let probe = r.root.join("probe");
     std::os::unix::fs::symlink(&probe, r.main.join(".git/MERGE_HEAD")).unwrap();
     let absent = r.cli(&r.main, &["lint", "--staged"]);
