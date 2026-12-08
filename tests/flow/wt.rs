@@ -1092,19 +1092,10 @@ fn submit_honours_a_submodules_ignore_setting() {
 }
 
 #[test]
-fn an_untracked_socket_in_a_submodule_blocks_nothing() {
-    let (r, wt, _) = worktree_with_submodule("subsocket");
-    // A device bind-mounted over a stub path reads the same: untracked, and
-    // never recordable.
-    let sock = wt.join("sub/s.sock");
-    let Ok(_l) = std::os::unix::net::UnixListener::bind(&sock) else {
-        eprintln!("skipped: this environment forbids creating a socket");
-        return;
-    };
-    assert!(
-        r.git(&wt.join("sub"), &["status", "--porcelain"])
-            .contains("s.sock")
-    );
+fn an_untracked_fifo_in_a_submodule_blocks_nothing() {
+    let (r, wt, _) = worktree_with_submodule("subfifo");
+    // git can never record one, and does not list it as untracked.
+    mkfifo(&wt.join("sub/p.fifo"));
     r.ok(&r.main, &["add", "thing"]);
     r.commit_in(&wt, "thing.txt", "done\n");
     r.ok(&r.main, &["submit", "1", "core/thing"]);
