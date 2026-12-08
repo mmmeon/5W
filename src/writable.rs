@@ -161,39 +161,13 @@ pub fn require(repo: &Repo, parts: &[Part], rerun: &str) -> Res<()> {
     }
 }
 
-/// `base` and `args` as one command line to run again, an argument quoted
-/// where a shell would split or expand it: in single quotes, or, with a
-/// newline or other control character in it, in `$'...'` so the line stays one.
+/// `base` and `args` as one command line to run again, each argument one
+/// shell word (`util::shell_word`).
 pub fn command_line(base: &str, args: &[String]) -> String {
     let mut out = base.to_string();
     for a in args {
         out.push(' ');
-        let safe = !a.is_empty()
-            && a.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"/._-=:@+,".contains(&c));
-        if safe {
-            out.push_str(a);
-        } else if a.chars().any(char::is_control) {
-            out.push_str("$'");
-            for c in a.chars() {
-                match c {
-                    '\n' => out.push_str("\\n"),
-                    '\t' => out.push_str("\\t"),
-                    '\\' => out.push_str("\\\\"),
-                    '\'' => out.push_str("\\'"),
-                    c if c.is_control() => {
-                        let mut b = [0; 4];
-                        for byte in c.encode_utf8(&mut b).bytes() {
-                            out.push_str(&format!("\\x{byte:02x}"));
-                        }
-                    }
-                    c => out.push(c),
-                }
-            }
-            out.push('\'');
-        } else {
-            out.push_str(&format!("'{}'", a.replace('\'', r"'\''")));
-        }
+        out.push_str(&crate::util::shell_word(a));
     }
     out
 }

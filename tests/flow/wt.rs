@@ -564,6 +564,78 @@ fn wt_link_warns_about_a_linked_path_nothing_ignores() {
 }
 
 #[test]
+fn a_links_file_linked_outside_or_a_fifo_is_never_read() {
+    let r = Repo::new("links-linked-outside");
+    r.ok(&r.main, &["add", "first"]);
+    let secret = secret_file(&r);
+    std::os::unix::fs::symlink(&secret, r.main.join(".worktree-links")).unwrap();
+    never_shows_the_secret(&r);
+    // The worktree is made, its links skipped with one line naming the fix.
+    let o = r.cli_within(20, &r.main, &["wt", "new", "core/linked"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(
+        err.contains("wt: no links: ")
+            && err.contains(".worktree-links is a symlink; 5w does not read through one"),
+        "{err}"
+    );
+    assert!(!err.contains("no match for"), "{err}");
+    // Not tracked on the trunk: the fix is the link's `rm` alone, never a copy
+    // through it, which would bring what it points at into the checkout.
+    assert!(
+        err.contains("— remove it (`rm ") && !err.contains("cp "),
+        "{err}"
+    );
+    follow_fix_in(
+        &r,
+        &r.main,
+        err.lines().find(|l| l.contains("no links")).unwrap(),
+    );
+    assert!(!r.main.join(".worktree-links").exists());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), SECRET);
+
+    mkfifo(&r.main.join(".worktree-links"));
+    let linked = r.wt("core/linked");
+    for (cwd, cmd) in [
+        (&r.main, &["wt", "new", "core/fifo"][..]),
+        (&linked, &["wt", "link"]),
+    ] {
+        let o = r.cli_within(20, cwd, cmd);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains(".worktree-links is not a regular file (a FIFO or device?)"),
+            "{cmd:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_links_line_without_a_match_is_echoed_escaped_and_cut() {
+    let r = Repo::new("links-echo");
+    let long = "y".repeat(500);
+    std::fs::write(
+        r.main.join(".worktree-links"),
+        format!("nothing\x1b[2J{long}\n"),
+    )
+    .unwrap();
+    let o = r.cli(&r.main, &["wt", "new", "core/echo"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(err.contains("wt: no match for nothing\\x1b[2Jyyy"), "{err}");
+    assert!(!err.contains('\x1b') && !err.contains(&long), "{err}");
+}
+
+#[test]
+fn wt_prune_never_waits_on_a_fifo_in_the_git_dir() {
+    let r = Repo::new("prune-fifo");
+    std::fs::create_dir_all(r.main.join(".git/rebase-merge")).unwrap();
+    mkfifo(&r.main.join(".git/rebase-merge/head-name"));
+    mkfifo(&r.main.join(".git/BISECT_START"));
+    let o = r.cli_within(10, &r.main, &["wt", "prune"]);
+    assert!(o.status.success(), "{o:?}");
+}
+
+#[test]
 fn wt_new_reads_a_worktree_inside_the_checkout_as_its_own() {
     let r = Repo::new("linkinside");
     std::fs::write(r.main.join(".worktree-links"), ".cache\n").unwrap();

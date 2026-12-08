@@ -105,23 +105,61 @@ pub fn stays_inside(p: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+/// Where `rel` leads from the checkout `root`, links followed, when that is
+/// inside it: `rel` stays inside by its text (`stays_inside`) and its real
+/// path is under `root`'s. None for a path that is not there or leads out,
+/// alike, so a caller never tells the two apart.
+pub fn resolved_inside(root: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+    if !stays_inside(rel) {
+        return None;
+    }
+    let real = root.join(rel).canonicalize().ok()?;
+    real.starts_with(root.canonicalize().ok()?).then_some(real)
+}
+
+/// `s` as one shell word, to paste back: bare when it is letters, digits and
+/// `/._-=:@+,` alone; else in single quotes, or, with a newline or other
+/// control character in it, in `$'...'` with each such character escaped, so
+/// the line stays one and nothing raw reaches the terminal.
+pub fn shell_word(s: &str) -> String {
+    let safe = !s.is_empty()
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/._-=:@+,".contains(&c));
+    if safe {
+        return s.to_string();
+    }
+    if !s.chars().any(char::is_control) {
+        return format!("'{}'", s.replace('\'', r"'\''"));
+    }
+    let mut out = String::from("$'");
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            c if c.is_control() => {
+                let mut b = [0; 4];
+                for byte in c.encode_utf8(&mut b).bytes() {
+                    out.push_str(&format!("\\x{byte:02x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// Refuse when a directory between `root` and `rel` is a symlink: a write
-/// through one lands wherever it points. A missing directory ends the check (it
+/// through one lands wherever it points, a read shows what is there. A missing directory ends the check (it
 /// is created, not followed); `rel` itself is the caller's to judge.
 pub fn refuse_linked_dirs(root: &std::path::Path, rel: &str) -> Res<()> {
-    let mut at = root.to_path_buf();
-    let mut parts: Vec<_> = std::path::Path::new(rel).components().collect();
-    parts.pop();
-    for c in parts {
-        at.push(c);
-        match std::fs::symlink_metadata(&at) {
-            Ok(m) if m.file_type().is_symlink() => bail!(
-                "{} is a symlink; 5w writes {rel} only through real directories — replace the link with a directory",
-                at.display()
-            ),
-            Ok(_) => {}
-            Err(_) => break,
-        }
+    if let Some(at) = linked_dir(root, rel) {
+        bail!(
+            "{} is a symlink; 5w reads and writes {rel} only through real directories — replace the link with a directory",
+            at.display()
+        );
     }
     Ok(())
 }
@@ -181,6 +219,39 @@ pub const O_NOFOLLOW: i32 = 0o400000;
 pub const O_NOFOLLOW: i32 = 0x100;
 #[cfg(any(target_os = "illumos", target_os = "solaris"))]
 pub const O_NOFOLLOW: i32 = 0x20000;
+/// `open(2)`'s `O_NONBLOCK`: a FIFO opens at once rather than waiting for a
+/// writer, so the handle can be judged (and refused); a regular file ignores it.
+/// Beside `O_NOFOLLOW`, by the same table (MIPS and SPARC keep their own).
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))
+))]
+pub const O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "mips", target_arch = "mips64")
+))]
+pub const O_NONBLOCK: i32 = 0x80;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+pub const O_NONBLOCK: i32 = 0x4000;
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+pub const O_NONBLOCK: i32 = 0x4;
+#[cfg(any(target_os = "illumos", target_os = "solaris"))]
+pub const O_NONBLOCK: i32 = 0x80;
 // Elsewhere the value is unknown, and no fallback covers for it: the lock, the
 // temporary files and the reads below open with this flag alone, no
 // `refuse_link` before them, and where there is one it leaves a race. So a
@@ -246,34 +317,155 @@ pub fn plain_file(path: &std::path::Path) -> Res<bool> {
     }
 }
 
+/// The most 5w reads of a queue or its archive: far past any honest one.
+pub const QUEUE_CAP: u64 = 32 << 20;
+/// The most 5w reads of `.5w.toml`, the links file or PROTOCOL.md.
+pub const SMALL_CAP: u64 = 1 << 20;
+/// The most 5w reads of any other file it keeps where its caller may write.
+pub const FILE_CAP: u64 = 16 << 20;
+
 /// Read a file 5w keeps where its caller may write (`.git/5w`, the git dir's
-/// markers): only a regular file, judged by `plain_file` before the open, so a
-/// symlink, FIFO or device in its place is an error (its text the refusal),
-/// never followed or waited on; absent is `NotFound`. The open still carries
-/// `O_NOFOLLOW` and the handle is judged again. What remains is the moment
-/// between the `lstat` and the open: a file swapped for a FIFO just then makes
-/// the open wait for a writer (`O_NONBLOCK` would close it, but its value is
-/// one more per-architecture constant).
+/// markers), at most `FILE_CAP` bytes of it: `read_capped`.
 pub fn read_nofollow(path: &std::path::Path) -> std::io::Result<String> {
+    read_capped(path, FILE_CAP)
+}
+
+/// Read a file where 5w's caller may write: only a regular file, judged by
+/// `lstat` before the open, so a symlink, FIFO, device or directory in its place
+/// is refused (an `ErrorKind::Other` error, its text the refusal; a directory
+/// `IsADirectory`), never followed, opened or waited on; absent is `NotFound`. The open still carries
+/// `O_NOFOLLOW`, the handle is judged again, and no more than `cap` bytes are
+/// read: a larger file is refused. A file swapped for a FIFO between the
+/// `lstat` and the open does not make the open wait: it carries `O_NONBLOCK`,
+/// and the handle is refused (`read_open`).
+pub fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
+    let (p, q) = (path.display(), shell_word(&path.to_string_lossy()));
+    let refuse = |why: String| Err(std::io::Error::other(why));
+    let m = std::fs::symlink_metadata(path)?;
+    if m.file_type().is_symlink() {
+        // Never a copy through the link: that would put what it points at in
+        // the checkout, fill the disk from /dev/zero, or wait on a FIFO.
+        return refuse(format!(
+            "{p} is a symlink; 5w does not read through one — remove it (`rm {q}`) and put the file itself there"
+        ));
+    }
+    if m.is_dir() {
+        // Its own kind: nothing to follow or wait on, so `read_in` reads it as absent.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            format!("{p} is a directory, not a regular file — remove it (`rm -r {q}`)"),
+        ));
+    }
+    if !m.is_file() {
+        return refuse(format!(
+            "{p} is not a regular file (a FIFO or device?) — remove it (`rm {q}`)"
+        ));
+    }
+    read_open(path, cap)
+}
+
+/// `read_capped` past its `lstat`: open with `O_NOFOLLOW | O_NONBLOCK`, so
+/// neither a link nor a FIFO put there meanwhile is followed or waited on, then
+/// judge the open handle — a regular file of at most `cap` bytes — and read it.
+fn read_open(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    if !plain_file(path).map_err(std::io::Error::other)? {
-        return Err(std::io::ErrorKind::NotFound.into());
-    }
-    let mut f = std::fs::OpenOptions::new()
+    let p = path.display();
+    let refuse = |why: String| Err(std::io::Error::other(why));
+    let too_big = || {
+        refuse(format!(
+            "{p} is larger than the {} MB 5w reads of it — shrink it, or move it aside",
+            cap >> 20
+        ))
+    };
+    let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)?;
-    if !f.metadata()?.is_file() {
-        return Err(std::io::Error::other(format!(
-            "{} is not a regular file — remove it (`rm {}`)",
-            path.display(),
-            path.display()
-        )));
+    let m = f.metadata()?;
+    if !m.is_file() {
+        let q = shell_word(&path.to_string_lossy());
+        return refuse(format!("{p} is not a regular file — remove it (`rm {q}`)"));
     }
-    let mut s = String::new();
-    f.read_to_string(&mut s)?;
-    Ok(s)
+    if m.len() > cap {
+        return too_big();
+    }
+    let mut b = Vec::new();
+    f.take(cap + 1).read_to_end(&mut b)?;
+    if b.len() as u64 > cap {
+        return too_big();
+    }
+    String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// The first directory between `root` and `rel` that is a symlink, if any; a
+/// missing one ends the search.
+fn linked_dir(root: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+    let mut at = root.to_path_buf();
+    let mut parts: Vec<_> = std::path::Path::new(rel).components().collect();
+    parts.pop();
+    for c in parts {
+        at.push(c);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => return Some(at),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+/// Read `rel` in the checkout `root` — the queue, its archive, `.5w.toml`, the
+/// links file — through real directories only and by `read_capped`, so what
+/// the caller links there from outside is never read or printed. None: absent,
+/// or unreadable as before (a directory, not UTF-8, no permission). Err: the
+/// one-line refusal for a symlink on the way or a symlink, FIFO or device in its
+/// place, or a file over `cap`. A symlink's fix is its `rm`, then, where the
+/// branch `trunk` holds `rel` as a regular file, a `git checkout` of it from
+/// there.
+pub fn read_in(
+    root: &std::path::Path,
+    rel: &str,
+    cap: u64,
+    trunk: Option<&str>,
+) -> Res<Option<String>> {
+    refuse_linked_dirs(root, rel)?;
+    let path = root.join(rel);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let rm = format!("rm {}", shell_word(&path.to_string_lossy()));
+        // Never a copy through the link (`read_capped`): the trunk's copy, or none.
+        // A link or a directory on the trunk would only be restored as such.
+        let regular = |t: &&str| {
+            crate::git::tree_entry(root, &format!("refs/heads/{t}"), rel)
+                .is_some_and(|e| e.starts_with("100644 ") || e.starts_with("100755 "))
+        };
+        let fix = match trunk.filter(regular) {
+            Some(t) => format!(
+                "replace the link with the file (`{rm} && git -C {} checkout {} -- {}`)",
+                shell_word(&root.to_string_lossy()),
+                shell_word(t),
+                shell_word(rel)
+            ),
+            None => format!("remove it (`{rm}`) and put the file itself there"),
+        };
+        bail!(
+            "{} is a symlink; 5w does not read through one — {fix}",
+            path.display()
+        );
+    }
+    match read_capped(&path, cap) {
+        Ok(s) => Ok(Some(s)),
+        // `Other` is only ever a refusal above: std gives OS errors their own kinds.
+        Err(e) if e.kind() == std::io::ErrorKind::Other => Err(e.to_string()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// `s` for an error line: control characters escaped (`git::esc_text`) and cut
+/// to `n` characters, so text from a file never runs on or rewrites the
+/// terminal.
+pub fn shown(s: &str, n: usize) -> String {
+    truncate(&crate::git::esc_text(s), n)
 }
 
 /// `fs::write`, refusing anything but a regular file in `path`'s place.
@@ -342,6 +534,35 @@ mod tests {
         assert!(super::write_options().open(d.join("link")).is_err());
         assert!(super::write_options().open(d.join("real")).is_ok());
         assert_eq!(std::fs::read_to_string(d.join("real")).unwrap(), "keep\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_fifo_swapped_in_after_the_lstat_is_refused_not_waited_on() {
+        // `read_open` is what runs after `read_capped`'s `lstat`: met with a
+        // FIFO there, as a swap would leave it, it must return, refusing.
+        let d = std::env::temp_dir().join(format!("5w-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let fifo = d.join("TASKS.md");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let at = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::read_open(&at, 1 << 20).map_err(|e| e.to_string()));
+        });
+        let r = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if r.is_err() {
+            // Unblock the waiting open so the thread ends, then fail.
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+            panic!("the open waited on a FIFO");
+        }
+        let err = r.unwrap().unwrap_err();
+        assert!(err.contains("is not a regular file"), "{err}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

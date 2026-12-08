@@ -20,7 +20,7 @@ use crate::bail;
 use crate::config::{Config, Val};
 use crate::git;
 use crate::queue::{self, Doc};
-use crate::util::Res;
+use crate::util::{Res, shell_word};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
@@ -256,8 +256,9 @@ fn repair_config(primary: &Path, trunk: &str, bare: bool) -> Option<Config> {
         return None;
     }
     if let Some(w) = git::worktree_of(primary, trunk).ok().flatten()
-        && fs::read_to_string(w.join(CONFIG_FILE))
+        && crate::util::read_in(&w, CONFIG_FILE, crate::util::SMALL_CAP, Some(trunk))
             .ok()
+            .flatten()
             .as_deref()
             .map(|t| t.trim_end_matches('\n'))
             != Some(text.as_str())
@@ -376,22 +377,28 @@ impl Repo {
             .or_else(|| git::config(&primary, "git-town.main-branch").filter(|s| !s.is_empty()))
             .unwrap_or_else(|| "main".into());
         let checkout = std::cell::Cell::new(false);
-        let on_trunk = |t: &str| {
-            let text = git::worktree_of(&primary, t)
-                .ok()
-                .flatten()
-                .and_then(|w| fs::read_to_string(w.join(CONFIG_FILE)).ok());
+        // The checkout's copy only as a regular file in real directories: what a
+        // link there points at is not 5w's to read, nor to print as a bad value.
+        let small = |root: &Path, t: &str| {
+            crate::util::read_in(root, CONFIG_FILE, crate::util::SMALL_CAP, Some(t))
+        };
+        let on_trunk = |t: &str| -> Res<Option<String>> {
+            let text = match git::worktree_of(&primary, t).ok().flatten() {
+                Some(w) => small(&w, t)?,
+                None => None,
+            };
             checkout.set(text.is_some());
-            text.or_else(|| git::show_file(&primary, &format!("refs/heads/{t}"), CONFIG_FILE))
+            Ok(text
+                .or_else(|| git::show_file(&primary, &format!("refs/heads/{t}"), CONFIG_FILE))
                 // A CI checkout often has the trunk only as a remote-tracking ref.
                 .or_else(|| {
                     git::show_file(&primary, &format!("refs/remotes/origin/{t}"), CONFIG_FILE)
-                })
+                }))
         };
-        let mut src = on_trunk(&guess);
+        let mut src = on_trunk(&guess)?;
         let mut from_primary = src.is_none();
         if from_primary {
-            src = fs::read_to_string(primary.join(CONFIG_FILE)).ok();
+            src = small(&primary, &guess)?;
         }
         // `5w.trunk` is local: a clone has no pin, and its primary checkout may
         // be on a branch without the file. The committed config names the trunk.
@@ -400,7 +407,7 @@ impl Repo {
             && pin.is_none()
             && let Some(t) = committed_trunk(&primary)
         {
-            src = on_trunk(&t);
+            src = on_trunk(&t)?;
             from_primary = false;
             guess = t;
         }
@@ -577,8 +584,32 @@ impl Repo {
         if pending.is_some() {
             return Ok(pending);
         }
-        if let Some(w) = self.trunk_checkout()?
-            && let Ok(s) = fs::read_to_string(w.join(name))
+        let checkout = self.trunk_checkout()?;
+        // A link, tracked or only in the checkout, is refused as a write refuses
+        // it, fix and all: read through, it would show what it points at. Asked
+        // of git only where there is a link to name, or no checkout (the tip's
+        // tree is read then); `read_in` refuses any link regardless.
+        let linked = checkout.as_deref().is_none_or(|w| {
+            w.join(name)
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+        });
+        if linked
+            && let Some(tip) = [
+                format!("refs/heads/{}", self.trunk),
+                format!("refs/remotes/origin/{}", self.trunk),
+            ]
+            .iter()
+            .find_map(|r| git::rev(&self.primary, r))
+        {
+            refuse_link(self, checkout.as_deref(), &tip, name)?;
+            if let Some(w) = checkout.as_deref() {
+                refuse_working_link(self, w, &tip, name)?;
+            }
+        }
+        if let Some(w) = checkout
+            && let Some(s) =
+                crate::util::read_in(&w, name, crate::util::QUEUE_CAP, Some(&self.trunk))?
         {
             return Ok(Some(s));
         }
@@ -869,7 +900,10 @@ fn copies(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> Res<Co
         Some(b) => git::blob_raw(&repo.primary, b)?.stdout,
         None => String::new(),
     };
-    let working = checkout.and_then(|w| fs::read_to_string(w.join(name)).ok());
+    let working = match checkout {
+        Some(w) => crate::util::read_in(w, name, crate::util::QUEUE_CAP, Some(&repo.trunk))?,
+        None => None,
+    };
     let staged_blob = checkout.and_then(|w| {
         git::index_entries(w, name).and_then(|l| l.split_whitespace().nth(1).map(String::from))
     });
@@ -1356,20 +1390,22 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
         if !restorable {
             bail!(
                 "{name} is a symlink on {trunk} to {}, not a queue file, and no commit before it holds the file; replace the link with the queue file by hand and commit",
-                at.display()
+                crate::util::shown(&at.to_string_lossy(), 120)
             )
         }
         bail!(
             "{name} is a symlink on {trunk} to {}, not a queue file; restore the file from before {by}, which set the link (`{git_c} checkout {before} -- {name_w}`), and commit",
-            at.display()
+            crate::util::shown(&at.to_string_lossy(), 120)
         )
     }
     // A copy, not `git mv`: the commit then touches the queue file alone, as lint
     // asks of a queue edit; the file the link named can go in a commit of its own.
-    let at_p = match checkout {
-        Some(w) => shell_word(&w.join(&at).to_string_lossy()),
-        None => shell_word(&at.to_string_lossy()),
-    };
+    // The link's text is the committer's: quoted so a control character in it
+    // prints escaped (`$'…'`), never raw.
+    let at_p = shell_word(&match checkout {
+        Some(w) => w.join(&at).to_string_lossy().into_owned(),
+        None => at.to_string_lossy().into_owned(),
+    });
     let fix = format!("{git_c} rm -q {name_w} && cp {at_p} {name_p} && {git_c} add {name_w}");
     bail!(
         "{name} is a symlink on {trunk}; replace it with the file (`{fix}`) and commit — 5w edits the queue file itself"
@@ -1397,7 +1433,7 @@ fn refuse_working_link(repo: &Repo, checkout: &Path, old: &str, name: &str) -> R
     bail!(
         "{name} in {} is a symlink to {}; replace the link with the file (`{fix}`) — rows edited through it live there",
         checkout.display(),
-        to.display()
+        crate::util::shown(&to.to_string_lossy(), 120)
     )
 }
 
@@ -2096,7 +2132,8 @@ impl Tmp {
                 if let Some(dir) = self.beside.parent() {
                     remove_stale(dir, &format!(".{}.{TMP}", self.file), "", 2);
                 }
-                let r = fs::read(&self.at)
+                let r = crate::util::read_capped(&self.at, crate::util::QUEUE_CAP)
+                    .map(String::into_bytes)
                     .and_then(|b| write_new(&self.beside, &b, self.mode.clone()))
                     .and_then(|_| rename(&self.beside, &self.target));
                 if r.is_err() {
@@ -2181,17 +2218,6 @@ fn same_fs(a: &Path, b: &Path) -> bool {
 #[cfg(not(unix))]
 fn same_fs(_: &Path, _: &Path) -> bool {
     false
-}
-
-/// A path as one shell word.
-fn shell_word(s: &str) -> String {
-    if s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || "/._-+:@,".contains(c))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
 }
 
 type Change<'a> = (

@@ -804,7 +804,8 @@ fn busy_branches(repo: &Repo) -> Res<std::collections::BTreeSet<String>> {
             "rebase-apply/head-name",
             "BISECT_START",
         ] {
-            if let Ok(s) = fs::read_to_string(d.join(f)) {
+            // The caller may write the git dir: no link followed, no FIFO waited on.
+            if let Ok(s) = crate::util::read_nofollow(&d.join(f)) {
                 let s = s.trim();
                 v.insert(s.strip_prefix("refs/heads/").unwrap_or(s).to_string());
             }
@@ -903,7 +904,19 @@ pub fn is_link_path(repo: &Repo, path: &str) -> bool {
 fn patterns(repo: &Repo) -> Vec<String> {
     let s = match git::hardened() {
         Some(_) => git::config_all(&repo.primary, "5w.link"),
-        None => fs::read_to_string(repo.primary.join(&repo.cfg.links_file)).ok(),
+        // Only a regular file in real directories: each line comes back as
+        // `no match for <line>`, so a link here would print what it points at.
+        None => crate::util::read_in(
+            &repo.primary,
+            &repo.cfg.links_file,
+            crate::util::SMALL_CAP,
+            Some(&repo.trunk),
+        )
+        .unwrap_or_else(|e| {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| eprintln!("wt: no links: {e}"));
+            None
+        }),
     };
     s.as_deref().map(pattern_lines).unwrap_or_default()
 }
@@ -988,7 +1001,7 @@ pub fn link(repo: &Repo, dest: &Path) -> Res<usize> {
     for pat in pats {
         let found = expand(&repo.primary, &pat);
         if found.is_empty() {
-            eprintln!("wt: no match for {}", git::esc_text(&pat));
+            eprintln!("wt: no match for {}", crate::util::shown(&pat, 120));
         }
         for rel in found {
             let src = repo.primary.join(&rel);
@@ -1103,8 +1116,10 @@ pub fn moved_note(repo: &Repo) -> Option<String> {
     let file = git::hardened()?;
     let p = &repo.primary;
     let unset = |k: &str| git::config_all(p, k).is_none_or(|v| v.trim().is_empty());
-    let links = fs::read_to_string(p.join(&repo.cfg.links_file))
-        .is_ok_and(|s| !pattern_lines(&s).is_empty());
+    let links = crate::util::read_in(p, &repo.cfg.links_file, crate::util::SMALL_CAP, None)
+        .ok()
+        .flatten()
+        .is_some_and(|s| !pattern_lines(&s).is_empty());
     let mut keys = Vec::new();
     let mut fixes = Vec::new();
     for (set, key, git_key, fix) in [

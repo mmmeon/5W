@@ -990,12 +990,9 @@ fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
 /// Whether a brief may cite `rel` in `root`: a path inside it by its text and,
 /// where it exists, where it leads, so no brief reads or names a file outside.
 fn inside(root: &Path, rel: &str) -> bool {
-    crate::util::stays_inside(rel)
-        && match (root.join(rel).canonicalize(), root.canonicalize()) {
-            (Ok(p), Ok(r)) => p.starts_with(r),
-            (Err(_), _) => true,
-            (Ok(_), Err(_)) => false,
-        }
+    // Not there, or a link to nothing, reads as outside: not cited, so a
+    // brief never tells whether a path outside exists.
+    crate::util::resolved_inside(root, rel).is_some()
 }
 
 /// The docs a brief for a task in `area` cites whole, resolved against `root`:
@@ -1005,7 +1002,7 @@ fn cited_docs(root: &Path, cfg: &crate::config::Config, area: Option<&str>) -> V
         .context_docs
         .iter()
         .filter_map(|d| resolve_doc(root, d, area))
-        .filter(|f| inside(root, f))
+        .filter(|f| inside(root, f) && root.join(f).is_file())
         .collect();
     if let Some(a) = area {
         for d in &cfg.area_docs {
@@ -1057,7 +1054,7 @@ fn task_refs(repo: &Repo, area: Option<&str>, text: &str) -> Vec<String> {
 fn warn_unresolved(repo: &Repo, area: Option<&str>, text: &str) {
     for r in task_refs(repo, area, text) {
         let file = r.split(' ').next().unwrap_or_default();
-        for s in crate::sections::unresolved(&repo.primary.join(file), &r) {
+        for s in crate::sections::unresolved(&repo.primary, &r) {
             eprintln!("warning: {file} {s} — no such section (written anyway)");
         }
     }
@@ -1119,7 +1116,7 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>) -> String {
                 let root = wt
                     .filter(|w| inside(w, file) && w.join(file).is_file())
                     .unwrap_or(&repo.primary);
-                crate::sections::describe(&root.join(file), r)
+                crate::sections::describe(root, r)
             })
             .collect();
         let _ = writeln!(
@@ -1213,6 +1210,32 @@ fn doctor(repo: &Repo) -> Res<()> {
     }
 }
 
+/// One note per `delegate.context` entry that names no file (an entry ending
+/// `/`: no directory) in the checkout, which briefs leave out. Missing and
+/// leading out of the checkout read alike (`util::resolved_inside`), so the note
+/// never tells whether a path outside exists. None in a bare repository, which
+/// has no checkout.
+fn missing_context_notes(repo: &Repo) -> Vec<String> {
+    if repo.bare {
+        return vec![];
+    }
+    repo.cfg
+        .context_docs
+        .iter()
+        .filter(|d| {
+            let dir = d.ends_with('/');
+            !crate::util::resolved_inside(&repo.primary, d.trim_end_matches('/'))
+                .is_some_and(|p| if dir { p.is_dir() } else { p.is_file() })
+        })
+        .map(|d| {
+            let what = if d.ends_with('/') { "directory" } else { "file" };
+            format!(
+                "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it), so briefs leave it out — fix the path or drop it"
+            )
+        })
+        .collect()
+}
+
 /// One note per doc that briefs cite whole (`delegate.context`, and the area docs
 /// of each area an open task uses) and that is over `delegate.doc_max_kb`.
 fn heavy_doc_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
@@ -1265,9 +1288,9 @@ fn section_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
         for r in task_refs(repo, t.area.as_deref(), &text) {
             let mut words = r.split(' ');
             let file = words.next().unwrap_or_default().to_string();
-            let hs = docs.entry(file.clone()).or_insert_with(|| {
-                crate::sections::load(&repo.primary.join(&file)).unwrap_or_default()
-            });
+            let hs = docs
+                .entry(file.clone())
+                .or_insert_with(|| crate::sections::load(&repo.primary, &file).unwrap_or_default());
             let secs: Vec<&str> = words.collect();
             if secs.is_empty() {
                 continue;
@@ -1510,6 +1533,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::wt::moved_note(repo));
     notes.extend(crate::git::inner_entry_notes(&repo.wt_root_named().0));
     notes.extend(heavy_doc_notes(repo, &tasks));
+    notes.extend(missing_context_notes(repo));
     notes.extend(section_notes(repo, &tasks));
     if long > 0 {
         notes.push(format!(

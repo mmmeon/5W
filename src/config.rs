@@ -71,8 +71,10 @@ pub fn is_branch_name(name: &str) -> bool {
 /// reaches git as a branch name. Err: the refusal, `config: <key> ...`.
 pub fn valid_name(key: &str, value: &str) -> Res<()> {
     let v = value;
+    // Quoted, escaped and cut short: the value may be a whole line of a file.
+    let q = format!("\"{}\"", crate::util::shown(v, 80));
     if !is_one_line(v) && !free_text(key) {
-        bail!("config: {key} must not hold a control character: {v:?}");
+        bail!("config: {key} must not hold a control character: {q}");
     }
     let in_checkout = |p: &str| {
         crate::util::stays_inside(p)
@@ -83,14 +85,14 @@ pub fn valid_name(key: &str, value: &str) -> Res<()> {
     match key {
         "file" | "archive" | "worktrees.links_file" if v.starts_with('-') || !in_checkout(v) => {
             bail!(
-                "config: {key} must be a relative path inside the checkout, with no .. or .git and not starting with -: {v:?}"
+                "config: {key} must be a relative path inside the checkout, with no .. or .git and not starting with -: {q}"
             )
         }
         "trunk" if !is_branch_name(v) => bail!(
-            "config: trunk must be a branch name git accepts (git check-ref-format --branch), not starting with -: {v:?}"
+            "config: trunk must be a branch name git accepts (git check-ref-format --branch), not starting with -: {q}"
         ),
         "delegate.context" | "delegate.area_docs" if !in_checkout(v) => bail!(
-            "config: {key} must hold relative paths inside the checkout, with no .. or .git: {v:?}"
+            "config: {key} must hold relative paths inside the checkout, with no .. or .git: {q}"
         ),
         _ => Ok(()),
     }
@@ -150,7 +152,7 @@ fn parse_lines(src: &str) -> Res<Vec<(String, Val, usize)>> {
             let key = parse_key(b, &mut i)?;
             skip_sp(b, &mut i);
             if b.get(i) != Some(&b'=') {
-                bail!("expected = after {key}");
+                bail!("expected = after {}", crate::util::shown(&key, 80));
             }
             i += 1;
             skip_sp(b, &mut i);
@@ -276,7 +278,7 @@ fn parse_val(b: &[u8], i: &mut usize) -> Res<Val> {
                     .replace('_', "")
                     .parse()
                     .map(Val::Int)
-                    .map_err(|_| format!("bad value {w:?}")),
+                    .map_err(|_| format!("bad value \"{}\"", crate::util::shown(w, 80))),
             }
         }
     }
@@ -702,10 +704,13 @@ impl Config {
                     _ if k.starts_with("lanes.") => {
                         let rest = &k[6..];
                         let Some((name, field)) = rest.split_once('.') else {
-                            bail!("config: bad lane key {k}")
+                            bail!("config: bad lane key {}", crate::util::shown(k, 80))
                         };
                         if !name.bytes().all(|b| b.is_ascii_lowercase()) {
-                            bail!("config: lane names are lowercase letters: {name}");
+                            bail!(
+                                "config: lane names are lowercase letters: {}",
+                                crate::util::shown(name, 80)
+                            );
                         }
                         let idx = match raw.iter().position(|(n, _)| n == name) {
                             Some(i) => i,
@@ -722,11 +727,12 @@ impl Config {
                             "section" => l.section = Some(s(v, k)?),
                             "note" => l.note = Some(s(v, k)?),
                             "refuse" => l.refuse = Some(s(v, k)?),
-                            _ => bail!("config: unknown lane field {k}"),
+                            _ => bail!("config: unknown lane field {}", crate::util::shown(k, 80)),
                         }
                     }
                     _ => bail!(
-                        "config: unknown key {k} (this is 5w {}; a newer one may know it — set `requires` to say which)",
+                        "config: unknown key {} (this is 5w {}; a newer one may know it — set `requires` to say which)",
+                        crate::util::shown(k, 80),
                         crate::upkeep::VERSION
                     ),
                 }
@@ -743,7 +749,10 @@ impl Config {
                     // configs keep their meaning.
                     let kind = match &r.kind {
                         Some((k, n)) => LaneKind::parse(k).ok_or_else(|| {
-                            at(*n)(format!("config: lanes.{name}.kind must be agent, restricted, manual or decision, not {k:?}"))
+                            at(*n)(format!(
+                                "config: lanes.{name}.kind must be agent, restricted, manual or decision, not \"{}\"",
+                                crate::util::shown(k, 80)
+                            ))
                         })?,
                         None if r.close.as_deref() == Some("decided") => LaneKind::Decision,
                         None if r.delegable == Some(false) => LaneKind::Manual,
@@ -769,8 +778,8 @@ impl Config {
         }
         if same_file(&c.file, &c.archive) {
             bail!(
-                "config: file and archive must name two files, not both {:?}",
-                c.file
+                "config: file and archive must name two files, not both \"{}\"",
+                crate::util::shown(&c.file, 80)
             );
         }
         if !c.lanes.iter().any(|l| l.name == c.default_lane) {

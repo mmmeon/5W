@@ -272,6 +272,25 @@ fn hook_uninstall_of_a_foreign_hook_says_so_when_the_hooks_directory_is_read_onl
 }
 
 #[test]
+fn update_files_refuses_a_fifo_for_protocol_or_config_rather_than_wait() {
+    for name in ["PROTOCOL.md", ".5w.toml"] {
+        let r = Repo::new("update-files-fifo");
+        let wt = {
+            r.ok(&r.main, &["wt", "new", "a/x"]);
+            r.wt("a/x")
+        };
+        std::fs::remove_file(wt.join(name)).unwrap();
+        mkfifo(&wt.join(name));
+        let cmd = &["update-files", "--pin"];
+        let err = refusal(&r.cli_within(10, &wt, cmd), cmd);
+        assert!(
+            err.contains(&format!("{name} is not a regular file (a FIFO or device?)")),
+            "{name}: {err}"
+        );
+    }
+}
+
+#[test]
 fn init_and_update_files_write_nothing_through_a_symlink() {
     // init: a dangling link where PROTOCOL.md goes, and the queue in a linked
     // directory.
@@ -356,7 +375,7 @@ fn a_hook_in_the_checkout_is_never_written_through_a_symlink() {
     let err = r.refuses(&r.main, &["hook", "install"]);
     assert!(
         err.contains(
-            ".githooks is a symlink; 5w writes .githooks/pre-commit only through real directories"
+            ".githooks is a symlink; 5w reads and writes .githooks/pre-commit only through real directories"
         ),
         "{err}"
     );
@@ -1454,7 +1473,7 @@ fn doctor_names_a_cited_doc_over_the_size_limit_and_only_that() {
     assert!(out.contains("ara/README.md is 3 KB"), "{out}");
     assert!(!out.contains("DESIGN.md"), "{out}");
     assert!(
-        !out.contains("OTHER.md") && !out.contains("GONE.md"),
+        !out.contains("OTHER.md") && !out.contains("GONE.md is"),
         "{out}"
     );
 

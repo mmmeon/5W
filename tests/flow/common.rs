@@ -1435,3 +1435,44 @@ pub fn at_a_terminal(r: &Repo, cwd: &Path, args: &[&str], path: Option<&str>) ->
     );
     (o.status.success(), out)
 }
+
+/// What a file outside the checkout holds in these tests: a dotenv line, a row
+/// for #9 and a heading, each marked SECRET, so any of them read and printed
+/// shows.
+pub const SECRET: &str =
+    "KEY=hunter2-SECRET\n- [ ] #9 SECRET row @a\n## SECRET heading\n-----BEGIN SECRET-----\n";
+
+/// Write `SECRET` outside the checkout and return its path.
+pub fn secret_file(r: &Repo) -> PathBuf {
+    let p = r.root.join("outside-secret");
+    std::fs::write(&p, SECRET).unwrap();
+    p
+}
+
+/// Run every command that reads the queue, the archive, `.5w.toml` or the links
+/// file — each killed after 20s, so one waiting on a FIFO fails the test rather
+/// than hanging it — and check none prints `SECRET`. Each refusal is one line.
+pub fn never_shows_the_secret(r: &Repo) {
+    let probe = format!("probe/n{}", N.fetch_add(1, Ordering::SeqCst));
+    for cmd in [
+        &["ls"][..],
+        &["ready"],
+        &["show", "9"],
+        &["delegate", "9"],
+        &["doctor"],
+        &["lint"],
+        &["wt", "new", &probe],
+        &["add", "probe"],
+    ] {
+        let o = r.cli_within(20, &r.main, cmd);
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(!out.contains("SECRET"), "{cmd:?}: {out}");
+        if !o.status.success() {
+            refusal(&o, cmd);
+        }
+    }
+}

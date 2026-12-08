@@ -1010,7 +1010,9 @@ fn a_queue_edit_through_a_symlinked_directory_is_refused_and_writes_nothing_ther
     let (head, tasks) = (r.git(&r.main, &["rev-parse", "main"]), r.tasks());
     let err = r.refuses(&r.main, &["archive"]);
     assert!(
-        err.contains("docs is a symlink; 5w writes docs/CLOSED.md only through real directories"),
+        err.contains(
+            "docs is a symlink; 5w reads and writes docs/CLOSED.md only through real directories"
+        ),
         "{err}"
     );
     assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
@@ -1036,7 +1038,9 @@ fn a_queue_edit_through_a_symlinked_directory_is_refused_and_writes_nothing_ther
     let head = r.git(&r.main, &["rev-parse", "main"]);
     let err = r.refuses(&r.main, &["add", "x"]);
     assert!(
-        err.contains("q is a symlink; 5w writes q/TASKS.md only through real directories"),
+        err.contains(
+            "q is a symlink; 5w reads and writes q/TASKS.md only through real directories"
+        ),
         "{err}"
     );
     assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
@@ -1114,8 +1118,11 @@ fn a_queue_tracked_as_a_symlink_refuses_writes_and_names_the_fix() {
     assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
     assert!(r.main.join("TASKS.md").is_symlink());
     assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
-    // Reads still go through the link.
-    assert!(r.ok(&r.main, &["show", "1"]).contains("first"));
+    // Reads refuse it too, with the same fix: read through, a link would show
+    // whatever it points at.
+    for cmd in [&["show", "1"][..], &["ls"], &["ready"]] {
+        assert_eq!(r.refuses(&wt, cmd), err, "{cmd:?}");
+    }
 
     // Typed in a worktree, the fix still lands in the checkout.
     follow_fix_in(&r, &wt, &err);
@@ -1248,6 +1255,155 @@ fn a_queue_symlinked_only_in_the_checkout_refuses_writes() {
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), before);
     assert!(r.tasks().contains("#2 second"), "{}", r.tasks());
     assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_queue_or_archive_linked_outside_the_checkout_is_never_read() {
+    for name in ["TASKS.md", "DONE.md"] {
+        let r = Repo::new("queue-linked-outside");
+        r.ok(&r.main, &["add", "first"]);
+        let secret = secret_file(&r);
+        let _ = std::fs::remove_file(r.main.join(name));
+        std::os::unix::fs::symlink(&secret, r.main.join(name)).unwrap();
+        never_shows_the_secret(&r);
+        let err = r.refuses(&r.main, &["ls"]);
+        assert!(err.contains(&format!("{name} in ")), "{name}: {err}");
+        assert!(err.contains("is a symlink to"), "{name}: {err}");
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), SECRET);
+    }
+}
+
+#[test]
+fn a_fifo_or_device_for_the_queue_or_archive_is_refused_not_waited_on() {
+    for name in ["TASKS.md", "DONE.md"] {
+        let r = Repo::new("queue-fifo");
+        r.ok(&r.main, &["add", "first"]);
+        let _ = std::fs::remove_file(r.main.join(name));
+        mkfifo(&r.main.join(name));
+        for cmd in [&["ls"][..], &["show", "1"], &["add", "x"]] {
+            let err = refusal(&r.cli_within(10, &r.main, cmd), cmd);
+            assert!(
+                err.contains(&format!("{name} is not a regular file (a FIFO or device?)")),
+                "{name} {cmd:?}: {err}"
+            );
+        }
+        // /dev/zero would read forever: refused as a link, never opened.
+        std::fs::remove_file(r.main.join(name)).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", r.main.join(name)).unwrap();
+        let err = refusal(&r.cli_within(10, &r.main, &["ls"]), &["ls"]);
+        assert!(err.contains("is a symlink to /dev/zero"), "{name}: {err}");
+    }
+}
+
+#[test]
+fn a_queue_over_its_size_cap_is_refused_in_one_line() {
+    let r = Repo::new("queue-too-big");
+    r.ok(&r.main, &["add", "first"]);
+    // Sparse: 32 MB and one byte, nothing written to disk but its length.
+    let f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(r.main.join("TASKS.md"))
+        .unwrap();
+    f.set_len((32 << 20) + 1).unwrap();
+    let err = refusal(&r.cli_within(10, &r.main, &["ls"]), &["ls"]);
+    assert!(
+        err.contains("TASKS.md is larger than the 32 MB 5w reads of it"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_queue_read_through_a_symlinked_directory_is_refused() {
+    let r = Repo::new("queue-read-linked-dir");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml"))
+        .unwrap()
+        .replace("file = \"TASKS.md\"", "file = \"q/TASKS.md\"");
+    std::fs::create_dir_all(r.main.join("q")).unwrap();
+    std::fs::write(r.main.join(".5w.toml"), cfg).unwrap();
+    r.git(&r.main, &["mv", "TASKS.md", "q/TASKS.md"]);
+    r.git(&r.main, &["commit", "-qam", "queue in q"]);
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("TASKS.md"), SECRET).unwrap();
+    std::fs::remove_dir_all(r.main.join("q")).unwrap();
+    std::os::unix::fs::symlink(&outside, r.main.join("q")).unwrap();
+    never_shows_the_secret(&r);
+    let err = r.refuses(&r.main, &["ready"]);
+    assert!(
+        err.contains(
+            "q is a symlink; 5w reads and writes q/TASKS.md only through real directories"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_queue_the_trunk_tracks_as_a_link_outside_is_never_read() {
+    let r = Repo::new("queue-tracked-link-outside");
+    r.ok(&r.main, &["add", "first"]);
+    let secret = secret_file(&r);
+    std::fs::remove_file(r.main.join("TASKS.md")).unwrap();
+    std::os::unix::fs::symlink(&secret, r.main.join("TASKS.md")).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    r.git(&r.main, &["commit", "-qm", "link out", "--no-verify"]);
+    never_shows_the_secret(&r);
+    let err = r.refuses(&r.main, &["ls"]);
+    assert!(err.contains("TASKS.md is a symlink on main"), "{err}");
+    // With no checkout of the trunk, the commit's link text is refused alike.
+    r.git(&r.main, &["checkout", "-q", "--detach"]);
+    let err = r.refuses(&r.main, &["ls"]);
+    assert!(err.contains("TASKS.md is a symlink on main"), "{err}");
+}
+
+#[test]
+fn a_queue_links_text_is_printed_escaped() {
+    let r = Repo::new("queue-link-text");
+    r.ok(&r.main, &["add", "first"]);
+    let text = "\x1b[2J\nfake line";
+    std::fs::remove_file(r.main.join("TASKS.md")).unwrap();
+    std::os::unix::fs::symlink(text, r.main.join("TASKS.md")).unwrap();
+    let err = r.refuses(&r.main, &["ls"]);
+    assert!(err.contains("symlink to \\x1b[2J\\nfake line;"), "{err}");
+    // Committed: to a file that is not a queue, and to one ending in .md,
+    // whose path the fix quotes.
+    for to in [text.to_string(), format!("{text}.md")] {
+        std::fs::remove_file(r.main.join("TASKS.md")).unwrap();
+        std::os::unix::fs::symlink(&to, r.main.join("TASKS.md")).unwrap();
+        r.git(&r.main, &["add", "TASKS.md"]);
+        r.git(&r.main, &["commit", "-qm", "link", "--no-verify"]);
+        for cmd in [&["ls"][..], &["add", "x"]] {
+            let err = r.refuses(&r.main, cmd);
+            assert!(!err.contains('\x1b'), "{to:?} {cmd:?}: {err:?}");
+            assert!(err.contains("\\x1b[2J"), "{to:?} {cmd:?}: {err:?}");
+        }
+    }
+}
+
+#[test]
+fn lint_reads_merge_head_only_as_a_regular_file() {
+    let r = Repo::new("merge-head-oracle");
+    r.ok(&r.main, &["add", "first"]);
+    let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+    // A queue edit staged, or lint --staged returns before MERGE_HEAD is read.
+    std::fs::write(
+        r.main.join("TASKS.md"),
+        r.tasks().replace("first", "first, edited"),
+    )
+    .unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    let probe = r.root.join("probe");
+    std::os::unix::fs::symlink(&probe, r.main.join(".git/MERGE_HEAD")).unwrap();
+    let absent = r.cli(&r.main, &["lint", "--staged"]);
+    std::fs::write(&probe, format!("{head}\n")).unwrap();
+    let present = r.cli(&r.main, &["lint", "--staged"]);
+    assert_eq!(
+        (absent.status.code(), &absent.stdout, &absent.stderr),
+        (present.status.code(), &present.stdout, &present.stderr)
+    );
+    std::fs::remove_file(r.main.join(".git/MERGE_HEAD")).unwrap();
+    mkfifo(&r.main.join(".git/MERGE_HEAD"));
+    let o = r.cli_within(10, &r.main, &["lint", "--staged"]);
+    assert_eq!(o.status.code(), absent.status.code(), "{o:?}");
 }
 
 #[test]

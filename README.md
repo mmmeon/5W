@@ -400,7 +400,7 @@ staged row (`checkout fixed: #1 matches main`), or moving a peer's staged row in
 where a rename from there is refused, as across bind mounts) before the commit and renamed into place after it, the archive first, so a moved row is never in neither: one that
 cannot be written (a directory in its place) refuses with nothing committed, and an archive in a
 directory the checkout lacks creates it. A queue or archive the trunk tracks as a symlink refuses
-queue writes, naming the `git rm` and copy that put the file in its place (or, when the link names a
+every queue command, reads too (read through, a link shows whatever it points at), naming the `git rm` and copy that put the file in its place (or, when the link names a
 file that is not a queue, a checkout of `TASKS.md` alone from before the first-parent commit that set the link, so a merge
 that took the link from a side branch restores the trunk's own rows; by hand when that commit has no
 parent), and lint flags a commit
@@ -1108,7 +1108,12 @@ The queue is read by agents, so every read is priced in tokens.
   call; `5w` splits nothing. Docs resolve against the primary checkout, so a branch cut before the
   split may lack a cited file: the brief then adds `rebase: <branch> lacks plan/faces.md — git
   rebase main in its worktree first`. A brief cites nothing outside the checkout: a citation in a
-  task's text that is absolute, holds `..`, or leads out through a symlink is left out.
+  task's text that is absolute, holds `..`, or leads out through a symlink is left out, and so is a
+  doc that is not there (a link to nothing too), so a brief never tells whether a path outside
+  exists; `doctor` notes a `delegate.context` entry left out so, in the same words either way. A
+  cited doc is resolved once and read at that path as a regular file of at most 32 MB, so a link
+  swapped in for the file meanwhile is not followed. The directories on the way are checked only in
+  that resolving: one swapped for a link during the run is still followed.
 - **Help is per command.** `5w <command> --help` prints that command's entry from the listing (and
   the `filters`, `out` or `ids` line it refers to), not the whole listing; bare `5w --help` prints
   all of it, ending with a `docs` line linking this README on the web (the `repository` field in
@@ -1226,7 +1231,8 @@ branch is made. Hardened (an allowlist in `~/.config/5w/repos`, above), the root
 command and the link list come from git config instead (`5w.worktreeRoot`, `5w.install`,
 `5w.installMarker`, `5w.link`) and the root must sit beside the repository. `.worktree-links`
 lists gitignored paths or globs to symlink in from the primary — `.env`, a dev database, large
-samples. **Links are shared, not copied**; a branch that must change one copies it. Globs expand
+samples; the list itself is read only as a regular file (a symlink or FIFO in its place links
+nothing, with one line saying why). **Links are shared, not copied**; a branch that must change one copies it. Globs expand
 file by file so a directory with tracked content is never shadowed. A link is local by
 definition, so `submit`, `ship` (even with `--force`) and `lint` over a range refuse a change that
 adds a symlink at a path `.worktree-links` lists (hardened: a `5w.link` pattern), or whose target is absolute and inside the
@@ -1549,9 +1555,20 @@ refuses a `.git/5w` or `reports` that is a symlink, lists only plain files, and 
 record and each report without following a symlink in its place. The queue and archive, `init`'s
 and `update-files`' files, the lock, the failure record and the reports are never written through
 a symlink in the file's place either: those paths may be written by whoever runs 5w, which can run
-with more reach. A FIFO or device in place of the lock, the failure record or the missed-archive
-marker is refused before it is opened (`rm` it), rather than waited on; only a swap in the instant
-between that check and the open can still make 5w wait. The hooks follow the same rule wherever
+with more reach. Nor are the queue, the archive, `.5w.toml`, the links file and `PROTOCOL.md` read
+through one in the file's place: 5w would print what it read there (as rows, as `bad value`, as
+`no match for`), and that may be a file its caller cannot read. Each must be a regular file in real
+directories; a file the owner keeps elsewhere on purpose and links in is refused in one line naming
+the fix: for the queue or archive the `rm` and `git checkout` (or, for a link the trunk tracks, the
+`git rm` and copy) above, for the others the link's `rm` and, where the trunk has the file, a `git
+checkout` of it from there — never a copy through the link, which would bring what it points at
+into the checkout. The directories on the way are checked once, before the read, so a directory
+swapped for a link during the run is still followed. A FIFO or device in place of
+any of them, the lock, the failure record or the missed-archive marker is refused before it is
+opened (`rm` it), rather than waited on; only a swap in the instant between that check and the
+open can still make 5w wait. None is read past a size no honest one reaches: 32 MB for the queue,
+the archive and a doc a brief cites, 1 MB for `.5w.toml`, the links file and `PROTOCOL.md`, 16 MB
+for a report or the failure record; a larger one is refused. What an error quotes from them is escaped and cut short. The hooks follow the same rule wherever
 `core.hooksPath` puts them inside a checkout, a worktree or the git directory but not in its
 `hooks` (`.githooks`, `.husky`, `.git/5w`): `hook install` and `uninstall` refuse a symlink at the
 hook or on the way to it from the root, and `update-files` leaves such a hook as it is, which

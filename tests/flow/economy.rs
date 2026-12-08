@@ -286,6 +286,196 @@ fn a_brief_cites_no_file_outside_the_checkout() {
 }
 
 #[test]
+fn reading_a_plain_queue_asks_git_nothing_about_links() {
+    let r = Repo::new("queue-read-git-calls");
+    r.ok(&r.main, &["add", "first"]);
+    let (path, log) = recording_git(&r.root);
+    for cmd in [&["ready"][..], &["ls"]] {
+        let _ = std::fs::remove_file(&log);
+        let mut c = Command::new(bin5w());
+        c.args(cmd).current_dir(&r.main);
+        env(&mut c, &r.root);
+        let o = c.env("PATH", &path).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(!calls.contains("git ls-tree"), "{cmd:?}:\n{calls}");
+        assert!(calls.lines().count() <= 13, "{cmd:?}:\n{calls}");
+    }
+}
+
+#[test]
+fn a_brief_never_tells_whether_a_path_outside_exists() {
+    let r = Repo::new("refs-oracle");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        &cfg.replace("context = []", "context = [\"docs/x.md\", \"docs/z.md\"]"),
+    );
+    std::fs::create_dir_all(r.main.join("docs")).unwrap();
+    let probe = r.root.join("probe.md");
+    std::os::unix::fs::symlink(&probe, r.main.join("docs/x.md")).unwrap();
+    r.ok(&r.main, &["add", "fix it", "--body", "See docs/x.md #1."]);
+    let run = || {
+        [&["delegate", "1"][..], &["doctor"], &["audit"]]
+            .map(|cmd| (cmd, r.cli(&r.main, cmd)))
+            .map(|(cmd, o)| (cmd, o.status.code(), o.stdout, o.stderr))
+    };
+    let absent = run();
+    std::fs::write(&probe, "# 1 SECRET heading\n").unwrap();
+    let present = run();
+    for (a, p) in absent.iter().zip(&present) {
+        assert_eq!(a, p, "{:?}", a.0);
+        let out = String::from_utf8_lossy(&p.2);
+        let cites = |l: &&str| l.starts_with("docs: ") || l.starts_with("refs: ");
+        assert!(
+            !out.lines().filter(cites).any(|l| l.contains("docs/")),
+            "{out}"
+        );
+        assert!(!out.contains("SECRET"), "{out}");
+    }
+}
+
+#[test]
+fn doctor_notes_a_context_doc_briefs_leave_out_alike_whether_missing_or_outside() {
+    let r = Repo::new("context-missing");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        &cfg.replace(
+            "context = []",
+            "context = [\"docs/x.md\", \"docs/z.md\", \"docs/y.md\", \"plan/\"]",
+        ),
+    );
+    std::fs::create_dir_all(r.main.join("docs")).unwrap();
+    std::fs::write(r.main.join("docs/y.md"), "# y\n").unwrap();
+    let probe = r.root.join("probe.md");
+    std::os::unix::fs::symlink(&probe, r.main.join("docs/x.md")).unwrap();
+    let note = |d: &str, what: &str| {
+        format!(
+            "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it), so briefs leave it out"
+        )
+    };
+    let absent = r.ok(&r.main, &["doctor"]);
+    for (d, what) in [
+        ("docs/x.md", "file"),
+        ("docs/z.md", "file"),
+        ("plan/", "directory"),
+    ] {
+        assert!(absent.contains(&note(d, what)), "{d}: {absent}");
+    }
+    assert!(!absent.contains("lists docs/y.md"), "{absent}");
+    // The link's target there or not, doctor says the same.
+    std::fs::write(&probe, "# 1 SECRET heading\n").unwrap();
+    assert_eq!(r.ok(&r.main, &["doctor"]), absent);
+}
+
+/// A directory named without its `/` is no file: the brief leaves it out, as
+/// doctor says.
+#[test]
+fn a_directory_context_entry_without_a_slash_is_not_cited() {
+    let r = Repo::new("context-dir-no-slash");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        &cfg.replace("context = []", "context = [\"docs\"]"),
+    );
+    std::fs::create_dir_all(r.main.join("docs")).unwrap();
+    std::fs::write(r.main.join("docs/y.md"), "# y\n").unwrap();
+    r.ok(&r.main, &["add", "first"]);
+    let doctor = r.ok(&r.main, &["doctor"]);
+    assert!(
+        doctor.contains("delegate.context lists docs, which is no file"),
+        "{doctor}"
+    );
+    let brief = r.ok(&r.main, &["delegate", "1"]);
+    assert!(!brief.contains("docs:"), "{brief}");
+}
+
+/// A bare repository has no checkout for an entry to be missing from.
+#[test]
+fn doctor_in_a_bare_repository_notes_no_missing_context_doc() {
+    let r = Repo::new("context-bare");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        &cfg.replace("context = []", "context = [\"README\"]"),
+    );
+    let server = server_of(&r);
+    let out = r.ok(&server, &["doctor"]);
+    assert!(!out.contains("delegate.context lists"), "{out}");
+}
+
+#[test]
+fn a_doc_link_inside_the_checkout_is_still_cited() {
+    let r = Repo::new("refs-inside-link");
+    std::fs::write(r.main.join("README.md"), "# 1 here\n").unwrap();
+    std::os::unix::fs::symlink("README.md", r.main.join("alias.md")).unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
+    r.ok(&r.main, &["add", "fix it", "--body", "See alias.md #1."]);
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    assert!(b.contains("refs: alias.md #1 \"1 here\""), "{b}");
+}
+
+#[test]
+fn a_cited_doc_swapped_for_a_link_outside_is_never_read() {
+    let r = Repo::new("refs-swap");
+    std::fs::create_dir_all(r.main.join("docs")).unwrap();
+    std::fs::write(r.main.join("docs/y.md"), "# 4 inside\n").unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
+    r.ok(&r.main, &["add", "fix it", "--body", "See docs/y.md #4."]);
+    let outside = r.root.join("outside.md");
+    std::fs::write(&outside, "# 4 SECRET heading\n").unwrap();
+    // Swap a regular file and a link outside over docs/y.md, as fast as it goes.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let swapper = {
+        let (stop, docs) = (stop.clone(), r.main.join("docs"));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = std::fs::write(docs.join("y.reg"), "# 4 inside\n");
+                let _ = std::fs::rename(docs.join("y.reg"), docs.join("y.md"));
+                let _ = std::os::unix::fs::symlink(&outside, docs.join("y.lnk"));
+                let _ = std::fs::rename(docs.join("y.lnk"), docs.join("y.md"));
+            }
+        })
+    };
+    let mut leaked = None;
+    for _ in 0..60 {
+        let o = r.cli(&r.main, &["delegate", "1"]);
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        if out.contains("SECRET") {
+            leaked = Some(out);
+            break;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().unwrap();
+    assert_eq!(leaked, None);
+}
+
+#[test]
+fn a_cited_doc_over_its_size_cap_is_not_read() {
+    let r = Repo::new("refs-too-big");
+    std::fs::write(r.main.join("BIG.md"), "# 1 big\n").unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
+    // Sparse past 32 MB: the heading is there, but 5w reads none of it.
+    let f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(r.main.join("BIG.md"))
+        .unwrap();
+    f.set_len((32 << 20) + 1).unwrap();
+    r.ok(&r.main, &["add", "fix it", "--body", "See BIG.md #1."]);
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    assert!(b.contains("refs: BIG.md #1 — no such section"), "{b}");
+}
+
+#[test]
 fn a_brief_for_a_branch_cut_before_a_split_says_to_rebase() {
     let r = with_doc_dirs("doc-dir-rebase");
     r.ok(&r.main, &["add", "one", "area:ara"]);

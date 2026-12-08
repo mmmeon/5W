@@ -75,9 +75,17 @@ pub fn headings(doc: &str) -> Vec<Heading> {
     hs
 }
 
-/// The headings of the doc at `path`; `None` when it cannot be read.
-pub fn load(path: &Path) -> Option<Vec<Heading>> {
-    std::fs::read_to_string(path).ok().map(|d| headings(&d))
+/// The headings of the doc `rel` in the checkout `root`; `None` when it cannot
+/// be read. Resolved once — links inside the checkout followed — and then read
+/// at that resolved path, only when it is in the checkout, by
+/// `util::read_capped`: a link swapped in for the file after the resolving is
+/// not followed and a FIFO not waited on. The directories on the way are not
+/// judged again, so one swapped for a link meanwhile is still followed (#184).
+pub fn load(root: &Path, rel: &str) -> Option<Vec<Heading>> {
+    let real = crate::util::resolved_inside(root, rel)?;
+    crate::util::read_capped(&real, crate::util::QUEUE_CAP)
+        .ok()
+        .map(|d| headings(&d))
 }
 
 /// Every heading a citation token (`§17`, `#4`, `sect4`, `R7`) names, in order.
@@ -95,13 +103,13 @@ pub fn find<'a>(hs: &'a [Heading], tok: &str) -> Option<&'a Heading> {
     all(hs, tok).into_iter().next()
 }
 
-/// A citation (`file §a §b`, `file` read at `path`) as a brief prints it: each
-/// section with its heading and lines, or `— no such section`. The heading text
-/// is there because lines drift.
-pub fn describe(path: &Path, cite: &str) -> String {
+/// A citation (`file §a §b`, `file` read in the checkout `root`) as a brief
+/// prints it: each section with its heading and lines, or `— no such section`.
+/// The heading text is there because lines drift.
+pub fn describe(root: &Path, cite: &str) -> String {
     let mut words = cite.split(' ');
     let mut out = words.next().unwrap_or_default().to_string();
-    let hs = load(path).unwrap_or_default();
+    let hs = load(root, &out).unwrap_or_default();
     for s in words {
         match all(&hs, s)[..] {
             [] => out += &format!(" {s} — no such section"),
@@ -118,9 +126,9 @@ pub fn describe(path: &Path, cite: &str) -> String {
     out
 }
 
-/// The sections of a citation that resolve to no heading in the doc at `path`.
-pub fn unresolved<'a>(path: &Path, cite: &'a str) -> Vec<&'a str> {
-    let hs = load(path).unwrap_or_default();
+/// The sections of a citation that resolve to no heading in its doc in `root`.
+pub fn unresolved<'a>(root: &Path, cite: &'a str) -> Vec<&'a str> {
+    let hs = load(root, cite.split(' ').next().unwrap_or_default()).unwrap_or_default();
     cite.split(' ')
         .skip(1)
         .filter(|s| find(&hs, s).is_none())
