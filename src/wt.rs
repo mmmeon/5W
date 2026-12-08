@@ -934,6 +934,21 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<()> {
 /// Why a directory where a submodule is not checked out blocks a removal.
 pub(crate) const STRAY: &str = "files of its own in a directory git has not checked out";
 
+/// The hint to force a removal: the command when `branch` is made of characters a
+/// shell reads as one plain word (a name git takes may hold a backtick or `$(`),
+/// else in words.
+fn force_hint(branch: &str) -> String {
+    let plain = !branch.is_empty()
+        && branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._+,@=:/-".contains(c));
+    if plain {
+        format!("`5w wt rm {branch} --force`")
+    } else {
+        "5w wt rm --force on that branch".to_string()
+    }
+}
+
 /// What to do about a `submodule_blocker` reason.
 pub(crate) fn blocker_fix(why: &str) -> &'static str {
     if why == STRAY {
@@ -990,10 +1005,11 @@ fn submodules_to_drop(dir: &Path, branch: &str, force: bool) -> Res<Vec<git::Sub
     let subs = git::submodules(dir)?;
     if let Some((path, why)) = submodule_blocker(&subs, force)? {
         bail!(
-            "submodule {} in {} has {why}; {}, or `5w wt rm {branch} --force` to discard them",
+            "submodule {} in {} has {why}; {}, or {} to discard them",
             path,
             git::esc_path(dir),
-            blocker_fix(why)
+            blocker_fix(why),
+            force_hint(branch)
         );
     }
     Ok(subs)
