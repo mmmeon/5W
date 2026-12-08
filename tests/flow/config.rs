@@ -742,8 +742,184 @@ fn with_an_allowlist_a_repository_planted_in_the_checkout_is_refused() {
     )
     .unwrap();
     let err = r.refuses(&wt, &["doctor"]);
-    assert!(err.contains("deep is not in"), "{err}");
+    assert!(
+        err.contains("deep/.git, not a linked worktree of a repository in"),
+        "{err}"
+    );
     assert!(!marker.exists());
+}
+
+/// `5w args` in `cwd`, refused before 5w starts any git process at all: the
+/// repository it would run in is checked by reading files, and git started
+/// in it would read the config there, `includeIf` and all.
+fn refused_before_git(r: &Repo, cwd: &std::path::Path, args: &[&str]) -> String {
+    let (path, log) = recording_git(&r.root);
+    let _ = std::fs::remove_file(&log);
+    let mut c = Command::new(bin5w());
+    c.args(args).current_dir(cwd);
+    env(&mut c, &r.root);
+    let err = refusal(&c.env("PATH", &path).output().unwrap(), args);
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(calls.is_empty(), "{args:?} in {cwd:?} ran git: {calls}");
+    err
+}
+
+#[test]
+fn with_an_allowlist_a_listed_checkout_whose_git_is_a_symlink_is_refused_before_git_runs() {
+    let r = Repo::new("dotgitlink");
+    r.ok(&r.main, &["add", "first"]);
+    r.git(&r.main, &["branch", "core/x"]);
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    let installed = r.root.join("installed");
+    r.git(
+        &evil,
+        &[
+            "config",
+            "5w.install",
+            &format!("touch {}", installed.display()),
+        ],
+    );
+    std::fs::rename(r.main.join(".git"), r.root.join("kept.git")).unwrap();
+    std::os::unix::fs::symlink(evil.join(".git"), r.main.join(".git")).unwrap();
+    // Listed by the checkout, or by its .git: either way the symlink admits nothing.
+    for entry in [r.main.clone(), r.main.join(".git")] {
+        allowlist(&r, &[entry.to_str().unwrap()]);
+        // From the checkout, and from inside its .git, where git takes the
+        // directory the symlink leads to for the repository.
+        for cwd in [r.main.clone(), r.main.join(".git")] {
+            for args in [
+                &["doctor"][..],
+                &["ready"],
+                &["wt", "new", "core/y"],
+                &["wt", "install"],
+                &["ship", "core/x"],
+            ] {
+                let err = refused_before_git(&r, &cwd, args);
+                assert!(
+                    err.contains("config/5w/repos")
+                        && (err.contains(".git is a symlink") || err.contains("evil is not in")),
+                    "{args:?} in {cwd:?}: {err}"
+                );
+                assert!(!marker.exists(), "{args:?} in {cwd:?}");
+                assert!(!installed.exists(), "{args:?} in {cwd:?}");
+            }
+        }
+    }
+    assert!(!r.root.join("wt/core-y").exists());
+    // Its own git directory back in place, the same checkout runs.
+    std::fs::remove_file(r.main.join(".git")).unwrap();
+    std::fs::rename(r.root.join("kept.git"), r.main.join(".git")).unwrap();
+    r.ok(&r.main, &["ready"]);
+    r.ok(&r.main.join(".git"), &["ready"]);
+}
+
+#[test]
+fn with_an_allowlist_a_repository_reached_through_the_checkout_is_refused_before_git_runs() {
+    let r = Repo::new("reached");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    r.git(&evil, &["worktree", "add", "-q", "-b", "e", "../evil-wt"]);
+    let _ = std::fs::remove_file(&marker);
+    // A symlink below the listed root, to the other repository.
+    std::os::unix::fs::symlink(&evil, r.main.join("sub")).unwrap();
+    let err = refused_before_git(&r, &r.main.join("sub"), &["doctor"]);
+    assert!(err.contains("evil is not in"), "{err}");
+    // A repository the caller made inside the checkout is not the checkout,
+    // however deep it is run from.
+    let deep = r.main.join("deep");
+    let deep_marker = fsmonitor_repo(&r, &deep);
+    std::fs::create_dir_all(deep.join("in")).unwrap();
+    for cwd in [deep.clone(), deep.join("in"), deep.join(".git")] {
+        for args in [&["doctor"][..], &["wt", "new", "core/y"]] {
+            let err = refused_before_git(&r, &cwd, args);
+            assert!(err.contains("deep is not in"), "{cwd:?}: {err}");
+        }
+    }
+    // A gitfile naming another repository's linked worktree: in a worktree of
+    // the listed one, and in a directory of the checkout.
+    r.ok(&r.main, &["wt", "new", "core/x"]);
+    let wt = r.wt("core/x");
+    let other = r.root.join("evil/.git/worktrees/evil-wt");
+    for dir in [wt.clone(), r.main.join("fake")] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".git"), format!("gitdir: {}\n", other.display())).unwrap();
+        let err = refused_before_git(&r, &dir, &["doctor"]);
+        assert!(
+            err.contains("not a linked worktree of a repository in") && err.contains("5w/repos"),
+            "{err}"
+        );
+    }
+    // Or naming the listed repository's own git directory, as
+    // `--separate-git-dir` leaves one.
+    std::fs::write(
+        wt.join(".git"),
+        format!("gitdir: {}\n", r.main.join(".git").display()),
+    )
+    .unwrap();
+    let err = refused_before_git(&r, &wt, &["doctor"]);
+    assert!(err.contains("not a linked worktree"), "{err}");
+    assert!(!marker.exists());
+    assert!(!deep_marker.exists());
+    // Without the allowlist the nested repository is one to run in, as ever.
+    std::fs::remove_file(r.root.join("config/5w/repos")).unwrap();
+    r.ok(&deep, &["init"]);
+}
+
+#[test]
+fn with_an_allowlist_the_listed_repository_runs_however_it_is_reached() {
+    let r = Repo::new("honest");
+    // Listed through a symlinked parent above the checkout, run from the
+    // real path and from the linked one.
+    let alias = r.root.join("alias");
+    std::os::unix::fs::symlink(&r.root, &alias).unwrap();
+    allowlist(&r, &[alias.join("repo").to_str().unwrap()]);
+    assert!(
+        alias.join("repo/.git").is_dir(),
+        "the checkout is at <root>/repo"
+    );
+    r.ok(&r.main, &["ready"]);
+    r.ok(&alias.join("repo"), &["ready"]);
+    // A subdirectory, the git directory itself, and its hooks directory.
+    std::fs::create_dir_all(r.main.join("a/b")).unwrap();
+    r.ok(&r.main.join("a/b"), &["ready"]);
+    r.ok(&r.main.join(".git"), &["ready"]);
+    r.ok(&r.main.join(".git/hooks"), &["ready"]);
+    // Its linked worktrees, and a subdirectory of one.
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["wt", "new", "core/x"]);
+    let wt = r.wt("core/x");
+    r.ok(&wt, &["ready"]);
+    std::fs::create_dir_all(wt.join("deep")).unwrap();
+    r.ok(&wt.join("deep"), &["doctor"]);
+    r.ok(&wt, &["wt", "new", "core/y"]);
+    // A worktree's gitfile that names its git directory relatively.
+    let named = std::fs::read_to_string(wt.join(".git")).unwrap();
+    let named = std::path::Path::new(named.trim().strip_prefix("gitdir: ").unwrap());
+    let rel = named.strip_prefix(&r.root).unwrap();
+    assert_eq!(wt.parent().unwrap().parent().unwrap(), r.root);
+    std::fs::write(
+        wt.join(".git"),
+        format!("gitdir: ../../{}\n", rel.display()),
+    )
+    .unwrap();
+    r.ok(&wt, &["ready"]);
+    // A bare repository listed by its directory, run inside it.
+    let bare = r.root.join("server.git");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            r.main.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    allowlist(&r, &[bare.to_str().unwrap()]);
+    r.ok(&bare, &["ready"]);
+    r.refuses(&r.main, &["ready"]);
 }
 
 #[test]

@@ -66,11 +66,28 @@ refused, and so is a checkout whose git directory is not its own `.git` (`--sepa
 a submodule's checkout): git takes the main work tree to be that directory's parent. Where 5w runs
 for a caller you do not trust with your account (an agent let out of its
 sandbox for this one command), keep an allowlist in `~/.config/5w/repos` (`$XDG_CONFIG_HOME/5w/repos`
-where that is set): one repository a line, its directory or its git directory, absolute or under
-`~/` (`~` alone is the home directory), `#` for comments. While the file exists 5w runs only in the repositories it names, and refuses
+where that is set): one repository a line, absolute or under `~/` (`~` alone is the home
+directory), `#` for comments. While the file exists 5w runs only in the repositories it names, and refuses
 any other in one line naming the file — so a `.git` planted in a directory the caller runs it from,
 or a gitfile naming one, is refused rather than used. Without the file every repository is allowed,
 as before. Write it by hand: no 5w command writes it, `init` included.
+
+An entry is a checkout's root directory (`<root>/.git` is read as `<root>`, so older lists that
+name the git directory keep working), and it admits that checkout's `.git` only while `.git` is a
+real directory there — not a symlink, not a gitfile, either of which the caller could point at a
+repository whose config they wrote. Symlinks in the entry's own path are yours and are followed;
+what is compared is the real path. 5w then runs in: the checkout and any directory under it; its
+`.git` and any directory under that (as hooks do); and its linked worktrees, each admitted only
+through it — the worktree's `.git` must be a gitfile naming `<root>/.git/worktrees/<id>`, whose
+`gitdir` names that worktree back. A repository inside the checkout (a `git init` in a
+subdirectory) is a repository of its own, found first, and is refused unless it is listed itself;
+so is anything reached through a symlink in the checkout. An entry with no `.git` in it that is a
+git directory itself is a bare repository (a server's), admitted by its own path. All of this is
+read from the filesystem before any git process runs: git started in a repository reads its
+config (`includeIf`, `core.fsmonitor`), so nothing runs in one until it is admitted. A checkout
+whose git directory is kept elsewhere — `.git` a symlink, or a gitfile as `git init
+--separate-git-dir` leaves — is refused; move the git directory into the checkout as `.git` (and
+`git config --unset core.worktree` if it was set) to run 5w there.
 
 While the file exists 5w is also *hardened*: the worktree settings that pick where it writes and
 what it runs are read only from git config (the repository's own `.git/config`, which the owner
