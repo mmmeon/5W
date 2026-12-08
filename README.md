@@ -1140,9 +1140,11 @@ kept behind it: remove the directory (this discards its working files) and leave
 runs no git inside the submodule for any of this, whose config is the checkout writer's (so not
 `git submodule absorbgitdirs` nor `submodule update`). A path that runs through a symlink is named
 and never acted through. A submodule path or name that git itself would refuse (empty, absolute, or
-with an empty, `.`, `..` or `.git` component, in the index, a commit being rebased, or
-`.gitmodules`) stops `submit`, `ship`, `wt rm` and `wt prune` in one line, `--force` or not: the
-index is corrupt or hostile, and the worktree directory is for the owner to remove. Paths are read
+with an empty, `.`, `..` or `.git` component) in the index or in a commit being rebased stops
+`submit`, `ship`, `wt rm` and `wt prune` in one line, `--force` or not: the index is corrupt or
+hostile, so the worktree directory is for the owner to remove, or, if the entry is committed, the
+branch to be fixed. The same in `.gitmodules` is skipped, as git skips it, and a `.gitmodules` that
+is not a regular file is read as absent. Paths are read
 and matched as the bytes git gives, not as UTF-8, and printed escaped: anything but letters,
 digits and `._+,@=:/-` becomes `\xNN` (control characters, shell-special characters, Unicode
 bidirectional and zero-width characters), which stays inert if pasted into a shell. A directory

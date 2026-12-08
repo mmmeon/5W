@@ -981,7 +981,7 @@ pub fn dirty(dir: &Path) -> Res<bool> {
     ];
     let (ok, out, err) = raw_bytes(dir, &args, &[], None)?;
     if !ok {
-        return Err(format!("git {}: {}", args.join(" "), esc(err.trim())));
+        return Err(format!("git {}: {}", args.join(" "), esc_text(err.trim())));
     }
     Ok(recordable_change(&out, dir))
 }
@@ -1839,11 +1839,17 @@ fn subs_in(root: &Path, top: &Path, git_dir: &Path, prefix: &str) -> Res<Vec<Sub
     };
     let (ok, out, err) = raw_at(&at, &["ls-files", "--stage", "-z"], &[], None)?;
     if !ok {
-        return Err(format!("git ls-files: {}", esc(err.trim())));
+        return Err(format!("git ls-files: {}", esc_text(err.trim())));
     }
-    let names = module_names(&at, top)?;
+    // A conflicted gitlink has an entry for each of up to three stages.
+    let mut seen = std::collections::BTreeSet::new();
+    let links: Vec<&[u8]> = gitlinks(&out).filter(|p| seen.insert(*p)).collect();
+    if links.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names = module_names(&at, top);
     let mut v = Vec::new();
-    for path in gitlinks(&out) {
+    for path in links {
         malformed(top, "a submodule path in the index", path)?;
         let work_tree = top.join(std::ffi::OsStr::from_bytes(path));
         let kept = kept_git_dir(git_dir, &names, path);
@@ -1881,19 +1887,25 @@ fn subs_in(root: &Path, top: &Path, git_dir: &Path, prefix: &str) -> Res<Vec<Sub
     Ok(v)
 }
 
-/// Refuse a path an index, tree or `.gitmodules` gives for a submodule that git
-/// itself would not take (`verify_path`): empty, absolute, or with an empty,
-/// `.`, `..` or `.git` component. Whoever writes a worktree writes its index,
-/// and a path like `../x` would have a removal act on a neighbour's files, so
-/// the operation stops rather than skip the entry.
-fn malformed(top: &Path, what: &str, path: &[u8]) -> Res<()> {
-    let bad = path.is_empty()
+/// Whether a path an index, tree or `.gitmodules` gives for a submodule is one
+/// git itself would not take (`verify_path`): empty, absolute, or with an empty,
+/// `.`, `..` or `.git` component.
+fn is_malformed(path: &[u8]) -> bool {
+    path.is_empty()
         || path
             .split(|b| *b == b'/')
-            .any(|c| c.is_empty() || c == b"." || c == b".." || c.eq_ignore_ascii_case(b".git"));
-    if bad {
+            .any(|c| c.is_empty() || c == b"." || c == b".." || c.eq_ignore_ascii_case(b".git"))
+}
+
+/// Refuse a gitlink path in the index or a tree that is malformed
+/// (`is_malformed`). Whoever writes a worktree writes its index, and a path like
+/// `../x` would have a removal act on a neighbour's files, so the operation stops
+/// rather than skip the entry. (`.gitmodules` entries like it are skipped, as git
+/// does: they name nothing, and a gitlink's own path is what is checked.)
+fn malformed(top: &Path, what: &str, path: &[u8]) -> Res<()> {
+    if is_malformed(path) {
         return Err(format!(
-            "{what} in {}, {}, is not a plain relative path (it is absolute or has an empty, '.', '..' or '.git' component): the index or .gitmodules is corrupt or hostile, so 5w acts on nothing there; remove the worktree directory by hand and run git worktree prune",
+            "{what} in {}, {}, is not a plain relative path (it is absolute or has an empty, '.', '..' or '.git' component): the index is corrupt or hostile, so 5w acts on nothing there; if only this worktree's index has it, remove the worktree directory by hand and run git worktree prune; if it is committed, fix the branch: remove that entry there",
             esc_path(top),
             esc_bytes(path)
         ));
@@ -1916,7 +1928,7 @@ fn gitlinks(out: &[u8]) -> impl Iterator<Item = &[u8]> {
 fn module_ignore(at: &Loc, name: &str) -> Option<String> {
     let top = at.work_tree.as_deref()?;
     let key = format!("submodule.{name}.ignore");
-    let gitmodules = top.join(".gitmodules").to_string_lossy().into_owned();
+    let gitmodules = top.join(".gitmodules");
     let get = |args: &[&str]| {
         raw_at(at, args, &[], None)
             .ok()
@@ -1924,14 +1936,30 @@ fn module_ignore(at: &Loc, name: &str) -> Option<String> {
             .map(|(_, o, _)| String::from_utf8_lossy(&o).trim().to_string())
             .filter(|v| !v.is_empty())
     };
-    get(&["config", "--get", &key]).or_else(|| get(&["config", "-f", &gitmodules, "--get", &key]))
+    get(&["config", "--get", &key]).or_else(|| {
+        is_regular(&gitmodules)
+            .then(|| get(&["config", "-f", &gitmodules.to_string_lossy(), "--get", &key]))
+            .flatten()
+    })
+}
+
+/// Whether `p` is a regular file, not followed: a FIFO or a link to a terminal
+/// would hang the `git config -f` that reads it.
+fn is_regular(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
 /// Each submodule's (name, path) as the work tree's `.gitmodules` gives them, as
-/// bytes. A name or path git would not take is refused (`malformed`): the name
-/// builds `<gitdir>/modules/<name>`.
-fn module_names(at: &Loc, top: &Path) -> Res<Vec<(Vec<u8>, Vec<u8>)>> {
+/// bytes. An entry whose name or path git would not take (`is_malformed`) is
+/// skipped, as git skips it: it names nothing, so a gitlink at that path is read
+/// as one with no entry — `kept_git_dir` falls back to the gitlink's own path,
+/// which `malformed` has checked — and the name never builds a path. A
+/// `.gitmodules` that is not a regular file is read as absent.
+fn module_names(at: &Loc, top: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
     let gitmodules = top.join(".gitmodules");
+    if !is_regular(&gitmodules) {
+        return Vec::new();
+    }
     let listed = raw_at(
         at,
         &[
@@ -1959,16 +1987,16 @@ fn module_names(at: &Loc, top: &Path) -> Res<Vec<(Vec<u8>, Vec<u8>)>> {
         else {
             continue;
         };
-        malformed(top, "a submodule name in .gitmodules", name)?;
-        malformed(top, "a submodule path in .gitmodules", path)?;
-        v.push((name.to_vec(), path.to_vec()));
+        if !is_malformed(name) && !is_malformed(path) {
+            v.push((name.to_vec(), path.to_vec()));
+        }
     }
-    Ok(v)
+    v
 }
 
 /// The git directory git keeps for the submodule at `path` under `git_dir`:
 /// `modules/<name>`, the name what `.gitmodules` gives for the path, else the
-/// path. Names and paths are checked (`malformed`) before they get here.
+/// path. Names come from `module_names`, which skips a bad one, and paths are checked (`malformed`) before they get here.
 fn kept_git_dir(git_dir: &Path, names: &[(Vec<u8>, Vec<u8>)], path: &[u8]) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let name = names
@@ -1996,7 +2024,7 @@ fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
     let list = |args: &[&str]| -> Res<Vec<u8>> {
         let (ok, out, err) = raw_at(at, args, &[], None)?;
         if !ok {
-            return Err(format!("git {}: {}", args.join(" "), esc(err.trim())));
+            return Err(format!("git {}: {}", args.join(" "), esc_text(err.trim())));
         }
         Ok(out)
     };
@@ -2011,7 +2039,7 @@ fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
             "--",
         ])?);
     }
-    let names = module_names(at, top)?;
+    let names = module_names(at, top);
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let mut seen = std::collections::BTreeSet::new();
     for path in lists.iter().flat_map(|l| gitlinks(l)) {
@@ -2025,13 +2053,16 @@ fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
             continue; // not checked out: git uses the kept one
         };
         let kept = kept_git_dir(&at.git_dir, &names, path);
+        // Bytes: git writes a non-UTF-8 path into the gitfile as it is.
         let named = m
             .is_file()
-            .then(|| std::fs::read_to_string(&dotgit).ok())
+            .then(|| std::fs::read(&dotgit).ok())
             .flatten()
             .and_then(|s| {
-                s.strip_prefix("gitdir: ")
-                    .map(|p| w.join(p.trim_end_matches(['\n', '\r'])))
+                s.strip_prefix(b"gitdir: ").map(|p| {
+                    let end = p.iter().rposition(|b| !matches!(b, b'\n' | b'\r'));
+                    w.join(std::ffi::OsStr::from_bytes(&p[..end.map_or(0, |i| i + 1)]))
+                })
             });
         let sound = match (&named, &kept) {
             (Some(n), Some(k)) => real(n).is_some_and(|n| Some(n) == real(k)),
@@ -2077,7 +2108,11 @@ fn sub_status(sub: &Sub, untracked: bool) -> Res<bool> {
         None,
     )?;
     if !ok {
-        return Err(format!("git status in {}: {}", sub.path, esc(err.trim())));
+        return Err(format!(
+            "git status in {}: {}",
+            sub.path,
+            esc_text(err.trim())
+        ));
     }
     Ok(recordable_change(&out, &sub.work_tree))
 }
@@ -2187,9 +2222,25 @@ pub fn esc_bytes(mut b: &[u8]) -> String {
     }
 }
 
-/// `esc_bytes` of a string.
-pub fn esc(s: &str) -> String {
-    esc_bytes(s.as_bytes())
+/// Error text from git or the OS made harmless to print: control characters
+/// (newline as `\n`, ESC as `\x1b`) and the Unicode format characters
+/// (U+200B-U+200F, U+202A-U+202E, U+2066-U+2069, U+FEFF) escaped, the rest left
+/// readable. A path in it that git quoted is its own; none is built into a
+/// command.
+pub fn esc_text(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => o.push_str("\\n"),
+            '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}' => o.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if c.is_control() => o.push_str(&format!("\\x{:02x}", c as u32 & 0xff)),
+            c => o.push(c),
+        }
+    }
+    o
 }
 
 /// `esc_bytes` of a path.
@@ -2256,7 +2307,11 @@ pub fn sub_only_here(sub: &Sub) -> Res<bool> {
         None,
     )?;
     if !ok {
-        return Err(format!("git rev-list in {}: {}", sub.path, esc(err.trim())));
+        return Err(format!(
+            "git rev-list in {}: {}",
+            sub.path,
+            esc_text(err.trim())
+        ));
     }
     Ok(!out.is_empty())
 }
@@ -2283,13 +2338,15 @@ pub fn unpopulate(sub: &Sub) -> Res<()> {
             esc_path(&p)
         ));
     }
-    let m = dotgit.symlink_metadata().map_err(|e| esc(&e.to_string()))?;
+    let m = dotgit
+        .symlink_metadata()
+        .map_err(|e| format!("{}: {}", esc_path(&dotgit), esc_text(&e.to_string())))?;
     let r = if m.is_dir() {
         std::fs::remove_dir_all(&dotgit)
     } else {
         std::fs::remove_file(&dotgit)
     };
-    r.map_err(|e| format!("{}: {}", esc_path(&dotgit), esc(&e.to_string())))
+    r.map_err(|e| format!("{}: {}", esc_path(&dotgit), esc_text(&e.to_string())))
 }
 
 /// The git directory of the worktree at `dir`, absolute.
@@ -3041,6 +3098,7 @@ fn outside_any_repository() -> Command {
 #[cfg(test)]
 mod tests {
     use super::busy;
+    use super::esc_text;
     use super::unrecordable;
     use std::path::Path;
     #[test]
@@ -3073,5 +3131,13 @@ mod tests {
         std::os::unix::fs::symlink("/dev/null", &link).unwrap();
         assert!(!unrecordable(&link));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn error_text_keeps_its_words_and_loses_its_controls() {
+        assert_eq!(
+            esc_text("fatal: empty filename in tree entry\n"),
+            "fatal: empty filename in tree entry\\n"
+        );
+        assert_eq!(esc_text("a\x1b[2Kb\u{202e}c"), "a\\x1b[2Kb\\u{202e}c");
     }
 }
