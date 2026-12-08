@@ -381,17 +381,29 @@ fn hooks_of(repo: &Repo) -> Res<Vec<(&'static str, HookAt)>> {
 
 /// The hooks 5w installed that differ from this version's: what `update-files`
 /// rewrites, with where each is.
-pub fn stale_hooks(repo: &Repo) -> Res<Vec<(&'static str, PathBuf)>> {
+fn stale_hooks(repo: &Repo) -> Res<Vec<(&'static str, HookAt)>> {
     let mut out = Vec::new();
     for (kind, hook) in hooks_of(repo)? {
         if let Some(t) = hook.read()
             && t.contains(HOOK_MARK)
             && t != hook_script(repo, kind)
         {
-            out.push((kind, hook.path));
+            out.push((kind, hook));
         }
     }
     Ok(out)
+}
+
+/// A hook in a `core.hooksPath` outside the repository, which cannot be
+/// written here: no checkout or git directory holds it, so no other place
+/// to run `update-files` writes it either (a directory shared read-only).
+fn shared_read_only(repo: &Repo, hook: &HookAt) -> bool {
+    let common = repo.common.canonicalize().unwrap_or(repo.common.clone());
+    let at = hook.path.canonicalize().unwrap_or(hook.path.clone());
+    hook.root.is_none()
+        && !at.starts_with(&common)
+        && crate::writable::unwritable(repo, &[crate::writable::Part::Path(hook.path.clone())])
+            .is_some()
 }
 
 /// `5w update-files [--pin] [--force]`: rewrite what 5w installed, in the
@@ -430,11 +442,28 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
     {
         bail!("{why}");
     }
-    // A stale hook is rewritten last: asked about before the first write.
-    let hooks = stale_hooks(repo)?;
+    // A stale hook is rewritten last: asked about before the first write. One
+    // in a shared read-only directory is left with a note: hooks are local and
+    // never committed, and the files this run refreshes are not held up by it.
+    let (hooks, shared): (Vec<_>, Vec<_>) = stale_hooks(repo)?
+        .into_iter()
+        .partition(|(_, h)| !shared_read_only(repo, h));
+    let mut notes: Vec<String> = shared
+        .iter()
+        .map(|(kind, h)| {
+            format!(
+                "the {kind} hook {} is from an older 5w and cannot be written here: left as it is; whoever can write it runs `{}`",
+                h.path.display(),
+                crate::writable::command_line(
+                    &repo.cfg.cmd_tasks,
+                    &["hook".into(), "install".into(), kind.to_string()]
+                )
+            )
+        })
+        .collect();
     let parts: Vec<_> = hooks
         .iter()
-        .map(|(_, p)| crate::writable::Part::Path(p.clone()))
+        .map(|(_, h)| crate::writable::Part::Path(h.path.clone()))
         .collect();
     // It writes into this worktree: the rerun goes there first.
     let rerun = format!(
@@ -492,6 +521,14 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
             crate::review::FETCH_REFSPEC
         ));
     }
+    // One the config did not take (read-only, or locked) is said, as `doctor` would.
+    for r in crate::review::unfetched_remotes(repo) {
+        notes.push(crate::writable::config_not_recorded(
+            &repo.common,
+            &format!("remote.{r}.fetch"),
+            &rerun,
+        ));
+    }
     // One in a checkout behind a symlink is not read, so not known as ours
     // (`stale_hooks`): left as it is.
     for (kind, _) in hooks {
@@ -499,15 +536,18 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
         changed.push(format!("{kind} hook"));
     }
 
-    if changed.is_empty() {
+    if changed.is_empty() && notes.is_empty() {
         println!("  up to date with 5w {VERSION}");
-    } else {
+    } else if !changed.is_empty() {
         for c in &changed {
             println!("  updated {c}");
         }
         println!(
             "  review and commit the tracked files like any change (hooks are local and need no commit)"
         );
+    }
+    for n in &notes {
+        println!("  {n}");
     }
     Ok(())
 }

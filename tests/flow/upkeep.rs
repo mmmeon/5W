@@ -181,6 +181,84 @@ fn update_files_refuses_before_writing_when_a_stale_hook_is_read_only() {
     r.ok(&r.main, &["update-files"]);
 }
 
+/// A refspec the config would not take is said, in the one line `wt new` uses for
+/// a parent it could not record, and the run is not called up to date.
+#[test]
+fn update_files_says_which_refspec_a_read_only_config_did_not_take() {
+    let r = Repo::new("rorefspec");
+    r.git(&r.main, &["remote", "add", "origin", "/nowhere"]);
+    std::fs::create_dir(r.main.join(".git/config.lock")).unwrap();
+    let out = r.ok(&r.main, &["update-files"]);
+    std::fs::remove_dir(r.main.join(".git/config.lock")).unwrap();
+    assert!(
+        out.contains(
+            "remote.origin.fetch not recorded: .git/config could not be written; run `cd "
+        ) && out.contains(" && 5w update-files` where it can be"),
+        "{out}"
+    );
+    assert!(!out.contains("up to date"), "{out}");
+    let out = r.ok(&r.main, &["update-files"]);
+    assert!(out.contains("updated remote.origin.fetch"), "{out}");
+}
+
+/// A stale hook in a `core.hooksPath` shared read-only from outside the
+/// repository cannot be written from anywhere a caller can go: it is left with
+/// a note, and PROTOCOL.md and the pin are refreshed all the same.
+#[test]
+fn update_files_leaves_a_stale_hook_in_a_shared_read_only_hooks_path_with_a_note() {
+    let r = Repo::new("sharedhooks");
+    let shared = r.root.join("shared-hooks");
+    std::fs::create_dir_all(&shared).unwrap();
+    r.git(
+        &r.main,
+        &["config", "core.hooksPath", shared.to_str().unwrap()],
+    );
+    r.ok(&r.main, &["hook", "install"]);
+    r.ok(&r.main, &["hook", "install", "pre-receive"]);
+    let hook = shared.join("pre-commit");
+    let h = std::fs::read_to_string(&hook)
+        .unwrap()
+        .replace(env!("CARGO_PKG_VERSION"), "0.0.9");
+    std::fs::write(&hook, &h).unwrap();
+    let recv = shared.join("pre-receive");
+    let hr = std::fs::read_to_string(&recv)
+        .unwrap()
+        .replace(env!("CARGO_PKG_VERSION"), "0.0.9");
+    std::fs::write(&recv, &hr).unwrap();
+    let proto = std::fs::read_to_string(r.main.join("PROTOCOL.md")).unwrap();
+    let old = proto.replacen(env!("CARGO_PKG_VERSION"), "0.0.9", 1);
+    std::fs::write(r.main.join("PROTOCOL.md"), &old).unwrap();
+    r.git(&r.main, &["commit", "-qam", "old protocol"]);
+    set_requires(&r, "0.0.9");
+
+    let _ro = (
+        ReadOnly::new(hook.clone()),
+        ReadOnly::new(recv.clone()),
+        ReadOnly::new(shared.clone()),
+    );
+    let out = r.ok(&r.main, &["update-files", "--pin"]);
+    assert!(
+        out.contains("updated PROTOCOL.md") && out.contains("requires"),
+        "{out}"
+    );
+    // Each note names the install for its own hook.
+    for (kind, at) in [("pre-commit", &hook), ("pre-receive", &recv)] {
+        assert!(
+            out.contains(&format!(
+                "the {kind} hook {} is from an older 5w and cannot be written here: left as it is; whoever can write it runs `5w hook install {kind}`",
+                at.display()
+            )),
+            "{out}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&hook).unwrap(), h);
+    assert_eq!(std::fs::read_to_string(&recv).unwrap(), hr);
+    assert_eq!(
+        std::fs::read_to_string(r.main.join("PROTOCOL.md")).unwrap(),
+        proto
+    );
+}
+
 /// A hook 5w did not install is refused as such, whether or not the directory takes
 /// a write: uninstalling it was never going to write there.
 #[test]

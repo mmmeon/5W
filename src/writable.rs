@@ -9,6 +9,7 @@ use crate::git;
 use crate::store::Repo;
 use crate::util::Res;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// A part of the repository a command writes.
@@ -23,54 +24,132 @@ pub enum Part {
     Removal(PathBuf),
 }
 
-/// What of `parts` this process cannot change, as a clause naming the path:
-/// `None` when every one can be. Not a test of confinement: whoever owns
-/// `.git` can make a path here unwritable (`read_only_mount` is that test).
-pub fn unwritable(repo: &Repo, parts: &[Part]) -> Option<String> {
+/// Why a part cannot be changed here.
+pub enum Why {
+    /// The path cannot be written.
+    Unwritable(PathBuf),
+    /// `config.lock` is there as a plain file: another git process holds the
+    /// lock, or a sandbox's empty placeholder for it does (`config_lock`).
+    Locked(PathBuf),
+    /// A mount point at or under what the removal deletes.
+    Mounted(PathBuf),
+}
+
+impl Why {
+    /// What is in the way, and its own fix where it has one: a clause for a
+    /// list (`wt prune`'s kept branches).
+    pub fn clause(&self) -> String {
+        match self {
+            Why::Unwritable(p) => format!("{} cannot be written", p.display()),
+            Why::Locked(p) => format!(
+                "{} exists — another git process, or a sandbox's placeholder, holds the config lock",
+                p.display()
+            ),
+            Why::Mounted(m) => format!(
+                "{} is a mount point, and removing the worktree would delete through it: unmount it (`{}`)",
+                m.display(),
+                command_line("umount", &[m.display().to_string()])
+            ),
+        }
+    }
+
+    /// The one-line refusal, `rerun` the command as run.
+    pub fn refusal(&self, rerun: &str) -> String {
+        let clause = self.clause();
+        match self {
+            Why::Unwritable(_) => format!("{clause}; run `{rerun}` where it can be"),
+            Why::Locked(p) => format!(
+                "{clause}; run `{rerun}` once it is gone, or `{}` if it is stale (no git process and no sandboxed command running)",
+                command_line("rm", &[p.display().to_string()])
+            ),
+            Why::Mounted(_) => format!("{clause}, or run `{rerun}` where it is not mounted"),
+        }
+    }
+}
+
+/// What of `parts` this process cannot change: `None` when every one can be.
+/// Not a test of confinement: whoever owns `.git` can make a path here
+/// unwritable (`confined` is that test).
+pub fn unwritable(repo: &Repo, parts: &[Part]) -> Option<Why> {
     let common = &repo.common;
-    let not = |p: &Path| Some(format!("{} cannot be written", p.display()));
     parts.iter().find_map(|part| match part {
         Part::Config => {
             // Git writes the lock beside the file and renames it over: the
-            // directory has to take the lock, and a lock already there that
-            // is no file (a device a sandbox mounts, say) blocks it for good.
-            // A file mounted read-only refuses the rename.
+            // directory has to take the lock, and git will not take one that
+            // is already there. A lock that is a plain file is another git's,
+            // or a sandbox's placeholder seen from outside it, and goes away;
+            // anything else there (a directory, a device, a file a sandbox
+            // mounts) blocks it for good. Nor can the rename replace a mount
+            // point, read-only or not.
             let cfg = common.join("config");
             let lock = common.join("config.lock");
-            let real = fs::canonicalize(&cfg).unwrap_or(cfg.clone());
             if !can_write(common) {
-                not(common)
-            } else if lock.symlink_metadata().is_ok_and(|m| !m.is_file()) || read_only_mount(&real)
+                Some(Why::Unwritable(common.clone()))
+            } else if let Some(lock) = config_lock(common) {
+                Some(Why::Locked(lock))
+            } else if lock.symlink_metadata().is_ok()
+                || mount_root(&cfg) == Some(true)
+                || access_w(&cfg).is_err_and(|e| e.kind() == ErrorKind::ReadOnlyFilesystem)
             {
-                not(&cfg)
+                Some(Why::Unwritable(cfg))
             } else {
                 None
             }
         }
         Part::Path(p) => match existing(p) {
             at if can_write(at) => None,
-            at => not(at),
+            at => Some(Why::Unwritable(at.to_path_buf())),
         },
         Part::Removal(wt) => {
             let dirs = common.join("worktrees");
             if !can_write(&dirs) {
-                return not(&dirs);
+                return Some(Why::Unwritable(dirs));
             }
-            // Git deletes the worktree's files, then its directory, then its
-            // own directory under `.git/worktrees`.
-            let own = git::worktree_git_dir(wt).ok();
-            let parent = wt.parent().unwrap_or(wt);
-            let mut need = vec![wt.as_path(), parent];
-            need.extend(own.as_deref());
-            if let Some(d) = need.iter().find(|d| !can_write(d)) {
-                return not(d);
-            }
-            let mut under = vec![wt.as_path()];
-            under.extend(own.as_deref());
-            mount_under(&under)
-                .map(|m| format!("{} cannot be removed: it is a mount point", m.display()))
+            removal_blocker(wt)
         }
     })
+}
+
+/// What stops the removal of the worktree at `wt` that is its own, not the
+/// whole repository's (`.git/worktrees`): its directory, the one holding it,
+/// its own git directory, or a mount point at or under it or that directory.
+pub fn removal_blocker(wt: &Path) -> Option<Why> {
+    // Git deletes the worktree's files, then its directory, then its own
+    // directory under `.git/worktrees`.
+    let own = git::worktree_git_dir(wt).ok();
+    let parent = wt.parent().unwrap_or(wt);
+    let mut need = vec![wt, parent];
+    need.extend(own.as_deref());
+    if let Some(d) = need.iter().find(|d| !can_write(d)) {
+        return Some(Why::Unwritable(d.to_path_buf()));
+    }
+    let mut under = vec![wt];
+    under.extend(own.as_deref());
+    mount_under(&under).map(Why::Mounted)
+}
+
+/// `<common>/config.lock` when it is a plain file and no mount point: a lock
+/// another git process holds, or one it left behind. A sandbox that protects
+/// `.git/config.lock` mounts an empty read-only file or `/dev/null` there
+/// (inside the sandbox a mount root, and `/dev/null` no plain file: neither is
+/// this), and where the path did not exist an empty file is made on the disk
+/// to mount over, so seen from outside the sandbox, while a sandboxed command
+/// runs, it is this.
+pub fn config_lock(common: &Path) -> Option<PathBuf> {
+    let lock = common.join("config.lock");
+    let plain = lock.symlink_metadata().is_ok_and(|m| m.is_file());
+    (plain && mount_root(&lock) != Some(true)).then_some(lock)
+}
+
+/// The one line for a setting `.git/config` did not take: `what` not
+/// recorded, and `cmd`, the command that records it, to run once it can be.
+pub fn config_not_recorded(common: &Path, what: &str, cmd: &str) -> String {
+    match config_lock(common) {
+        Some(lock) => format!("{what} not recorded: {}", Why::Locked(lock).refusal(cmd)),
+        None => format!(
+            "{what} not recorded: .git/config could not be written; run `{cmd}` where it can be"
+        ),
+    }
 }
 
 /// Refuse, in one line, when `parts` cannot all be changed: `rerun` is the
@@ -78,7 +157,7 @@ pub fn unwritable(repo: &Repo, parts: &[Part]) -> Option<String> {
 pub fn require(repo: &Repo, parts: &[Part], rerun: &str) -> Res<()> {
     match unwritable(repo, parts) {
         None => Ok(()),
-        Some(what) => Err(format!("{what}; run `{rerun}` where it can be")),
+        Some(why) => Err(why.refusal(rerun)),
     }
 }
 
@@ -119,21 +198,71 @@ pub fn command_line(base: &str, args: &[String]) -> String {
     out
 }
 
-/// Whether `path` is on a read-only mount: asking to write it fails with a
-/// read-only-filesystem error (EROFS), and the path is its own real path, no
-/// symlink in it. This is the test for "5w is confined", which `unwritable`
-/// is not: whoever owns `.git` can take the write bit off a path or put a
-/// directory where a lock goes, and both fail here with a permission error
-/// or not at all; a mount cannot outlive the namespace of whoever made it, so
-/// a caller cannot leave one behind for a 5w run outside it. The safe error
-/// is `false`: a path reached through a symlink, a probe that cannot be
-/// made, or one the permission bits deny before the mount is asked all read
-/// as not confined. A repository on read-only media reads as confined.
-pub fn read_only_mount(path: &Path) -> bool {
-    if fs::canonicalize(path).ok().as_deref() != Some(path) {
+/// Whether 5w is confined: the repository's `<common>/config` is on a
+/// read-only bind mount, as a sandbox that protects it mounts it. Asked of the
+/// file itself, opened once with no symlink followed anywhere on its path
+/// (`openat2`, `RESOLVE_NO_SYMLINKS`), and then of that open file alone, so
+/// nothing swapped on the way afterwards changes the answer: it is a regular
+/// file, its mount is read-only (`fstatvfs`, `ST_RDONLY`), and the mount it is
+/// on (`mnt_id` in `/proc/self/fdinfo`) is listed in `/proc/self/mountinfo`
+/// read-only over a superblock that is not: a bind mount, which only a holder
+/// of the mount namespace 5w runs in can make, and which does not outlive the
+/// namespace of whoever made it. A caller who owns the rest of `.git` can
+/// take write bits off or put a directory where a lock goes, and neither is a
+/// mount; one who points 5w at another repository's git directory (a gitfile,
+/// `commondir`) is refused before this by `git::discover`, or probes a
+/// repository the owner's allowlist names. A repository on read-only media (a
+/// read-only file system, not a bind mount) reads as not confined. Everywhere
+/// but Linux, never confined: macOS has no bind mount, and any user can attach
+/// a disk image read-only that outlives them.
+pub fn confined(common: &Path) -> bool {
+    on_read_only_bind(&common.join("config"), true)
+}
+
+/// `path` opened with no symlink followed is on a read-only bind mount (and,
+/// with `file`, a regular file): `confined`.
+fn on_read_only_bind(path: &Path, file: bool) -> bool {
+    let Ok(f) = handle::open(path) else {
+        return false;
+    };
+    if file && !f.metadata().is_ok_and(|m| m.is_file()) {
         return false;
     }
-    access_w(path).is_err_and(|e| e.kind() == std::io::ErrorKind::ReadOnlyFilesystem)
+    let table = fs::read("/proc/self/mountinfo").unwrap_or_default();
+    handle::read_only(&f) && handle::mount_id(&f).is_some_and(|id| read_only_bind(&table, id))
+}
+
+/// Whether mount `id` is listed in `table` (`/proc/self/mountinfo`) with
+/// read-only mount options over read-write superblock options: a bind mount
+/// made read-only, which media mounted read-only is not.
+fn read_only_bind(table: &[u8], id: u64) -> bool {
+    let has = |opts: &[u8], want: &[u8]| opts.split(|&b| b == b',').any(|o| o == want);
+    table.split(|&b| b == b'\n').any(|l| {
+        let f: Vec<&[u8]> = l.split(|&b| b == b' ').collect();
+        // id parent dev root point options [optional...] - type source super
+        let Some(sep) = f.iter().skip(6).position(|x| *x == b"-").map(|i| i + 6) else {
+            return false;
+        };
+        f[0] == id.to_string().as_bytes()
+            && has(f[5], b"ro")
+            && f.get(sep + 3).is_some_and(|s| has(s, b"rw"))
+    })
+}
+
+/// Whether `path` is the root of a mount, seen now: its mount and its parent
+/// directory's differ, each opened with no symlink followed. A path that is
+/// not there (ENOENT) is no mount root: a mount the table still lists whose
+/// path a later mount above it hid, or that was since removed. None: not
+/// known (no `openat2`, refused by a seccomp filter, a symlink on the way, no
+/// mount id, or not Linux).
+fn mount_root(path: &Path) -> Option<bool> {
+    let f = match handle::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    let up = handle::open(path.parent()?).ok()?;
+    Some(handle::mount_id(&f)? != handle::mount_id(&up)?)
 }
 
 /// `path`, or the nearest directory above it that exists: where its making starts.
@@ -161,16 +290,157 @@ fn can_write(path: &Path) -> bool {
     access_w(path).is_ok()
 }
 
+/// A file opened by the kernel with no symlink followed, and what is asked of
+/// it. On 64-bit Linux for the architectures whose open flags and `statvfs`
+/// layout are written here; elsewhere nothing opens, so nothing is confined
+/// and no mount point is confirmed.
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    )
+))]
+mod handle {
+    use std::ffi::{c_char, c_int, c_long};
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::path::Path;
+
+    const SYS_OPENAT2: c_long = 437;
+    const AT_FDCWD: c_int = -100;
+    const O_PATH: u64 = 0o10000000;
+    const O_CLOEXEC: u64 = 0o2000000;
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const ST_RDONLY: u64 = 1;
+
+    /// `struct open_how`.
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+
+    unsafe extern "C" {
+        fn syscall(n: c_long, ...) -> c_long;
+        fn fstatvfs(fd: c_int, buf: *mut u64) -> c_int;
+    }
+
+    /// `path`, absolute, opened `O_PATH` (no read, no write: nothing on the
+    /// file runs or changes) and failing at any symlink on the way, the last
+    /// component included.
+    pub fn open(path: &Path) -> std::io::Result<File> {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::ffi::OsStrExt;
+        if !path.is_absolute() {
+            return Err(Error::from(ErrorKind::InvalidInput));
+        }
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(Error::other)?;
+        let how = OpenHow {
+            flags: O_PATH | O_CLOEXEC,
+            mode: 0,
+            resolve: RESOLVE_NO_SYMLINKS,
+        };
+        // SAFETY: openat2 reads the NUL-terminated path and `how`, both alive
+        // across the call, and `how`'s size as given; it writes nothing.
+        // Every variadic argument a full register: the dirfd sign-extended,
+        // the pointers and the size as `c_long`.
+        let fd = unsafe {
+            syscall(
+                SYS_OPENAT2,
+                c_long::from(AT_FDCWD),
+                c.as_ptr() as *const c_char as c_long,
+                &how as *const OpenHow as c_long,
+                std::mem::size_of::<OpenHow>() as c_long,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        let fd = c_int::try_from(fd).map_err(Error::other)?;
+        // SAFETY: a descriptor the kernel just opened for this process, which
+        // nothing else holds: the File closes it.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// The open file's mount is read-only: `fstatvfs`'s `ST_RDONLY`.
+    pub fn read_only(f: &File) -> bool {
+        // 64-bit glibc and musl alike: eight 8-byte fields, `f_fsid`, then
+        // `f_flag` at index 9, in 112 bytes; the buffer is larger.
+        let mut buf = [0u64; 16];
+        // SAFETY: fstatvfs writes one `struct statvfs` into a buffer larger
+        // than it, owned here, and reads only the descriptor.
+        let r = unsafe { fstatvfs(f.as_raw_fd(), buf.as_mut_ptr()) };
+        r == 0 && buf[9] & ST_RDONLY != 0
+    }
+
+    /// The id of the mount the open file is on, as `/proc/self/mountinfo`
+    /// names it: the descriptor's `mnt_id`.
+    pub fn mount_id(f: &File) -> Option<u64> {
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd())).ok()?;
+        info.lines()
+            .find_map(|l| l.strip_prefix("mnt_id:"))
+            .and_then(|v| v.trim().parse().ok())
+    }
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    )
+)))]
+mod handle {
+    use std::fs::File;
+    use std::path::Path;
+    pub fn open(_: &Path) -> std::io::Result<File> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    pub fn read_only(_: &File) -> bool {
+        false
+    }
+    pub fn mount_id(_: &File) -> Option<u64> {
+        None
+    }
+}
+
 /// The first mount point at or under any of `dirs`, which no one can remove: a
 /// sandbox mounts a worktree's own git directory writable inside a read-only
-/// one, and stub files over a project's root.
+/// one, and stub files over a project's root; a person, a build cache.
 fn mount_under(dirs: &[&Path]) -> Option<PathBuf> {
+    let table = fs::read("/proc/self/mountinfo").ok()?;
+    mounted_under(&table, dirs, mount_root)
+}
+
+/// `mount_under` over `table`: the first mount point listed at or under
+/// `dirs` that `is_root` does not say is no mount root now. The table also
+/// lists mounts a later mount over a directory above them has hidden, whose
+/// path then names an ordinary directory or nothing at all; one that cannot
+/// be asked counts.
+fn mounted_under(
+    table: &[u8],
+    dirs: &[&Path],
+    is_root: impl Fn(&Path) -> Option<bool>,
+) -> Option<PathBuf> {
     let dirs: Vec<PathBuf> = dirs
         .iter()
         .filter_map(|d| fs::canonicalize(d).ok())
         .collect();
-    let table = fs::read("/proc/self/mountinfo").ok()?;
-    mount_points(&table).find(|m| dirs.iter().any(|d| m.starts_with(d)))
+    mount_points(table)
+        .filter(|m| dirs.iter().any(|d| m.starts_with(d)))
+        .find(|m| is_root(m) != Some(false))
 }
 
 /// The mount points `/proc/self/mountinfo` lists: its fifth field.
@@ -268,41 +538,187 @@ mod tests {
         }
     }
 
-    /// What a caller who owns `.git` can do to it does not read as a read-only mount.
+    /// A scratch directory, canonical, removed when dropped: on every path out
+    /// of a test, a failed assertion included.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let root = std::env::temp_dir().join(format!("5w-unit-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            Scratch(fs::canonicalize(&root).unwrap())
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// What a caller who owns `.git` can do to it does not read as confined.
     #[test]
-    fn a_forged_read_only_git_dir_is_not_a_read_only_mount() {
-        let root = std::env::temp_dir().join(format!("5w-unit-rom-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let git = root.join(".git");
+    fn a_forged_read_only_git_dir_is_not_confined() {
+        let root = Scratch::new("rom");
+        let git = root.0.join(".git");
         fs::create_dir_all(git.join("config.lock")).unwrap();
         fs::write(git.join("config"), "").unwrap();
-        let git = fs::canonicalize(&git).unwrap();
         let cfg = git.join("config");
-        {
-            let _ro = (Mode::new(&cfg, 0o444), Mode::new(&git, 0o555));
-            assert!(!read_only_mount(&cfg));
-            assert!(!read_only_mount(&git));
-            assert!(!read_only_mount(&git.join("config.lock")));
-        }
-        // A read-only mount, where this system has one, reads as one; but not
-        // through a symlink a caller could plant.
+        // Declared after `root`, so dropped first: the modes come back before
+        // the directory is removed.
+        let _ro = (Mode::new(&cfg, 0o444), Mode::new(&git, 0o555));
+        assert!(!confined(&git));
+        assert!(!on_read_only_bind(&git, false));
+        assert!(!on_read_only_bind(&git.join("config.lock"), false));
+    }
+
+    /// The mount lines `read_only_bind` reads, and those it must not take for
+    /// one: options are whole tokens, never substrings.
+    #[test]
+    fn only_a_read_only_bind_mount_reads_as_one() {
+        let t = b"\
+20 1 0:5 / / rw,relatime - ext4 /dev/sda1 rw
+21 20 0:5 /r/.git/config /r/.git/config ro,nosuid,relatime shared:4 master:1 - ext4 /dev/sda1 rw,errors=remount-ro
+22 20 7:0 / /media ro,relatime - squashfs /dev/loop0 ro
+23 20 0:5 /r /a\\040b rw,relatime - ext4 /dev/sda1 rw
+25 20 0:5 /y /y ro,relatime - - - rw
+26 20 0:5 /z /z ro,relatime
+30 20 0:5 /e /e rw,relatime - ext4 /dev/sda1 rw,errors=remount-ro
+31 20 0:5 /f /f nosuid,rw,nosymfollow,relatime - ext4 /dev/sda1 rw
+32 20 0:5 /g /g ro,relatime - ext4 /dev/sda1 ro,errors=remount-ro
+33 20 0:40 / /h ro,relatime - cifs //srv/share ro,vers=3.1.1,rwpidforward,uid=1000
+";
+        // A bind mount made read-only, optional fields and all.
+        assert!(read_only_bind(t, 21));
+        // Read-only media, a read-write mount, no such mount: none a read-only
+        // bind; a source named `-` still parses.
+        assert!(!read_only_bind(t, 22));
+        assert!(!read_only_bind(t, 20) && !read_only_bind(t, 23));
+        assert!(!read_only_bind(t, 99) && !read_only_bind(t, 2));
+        assert!(read_only_bind(t, 25));
+        // Read-write mounts, `ro` appearing only inside a superblock token
+        // (`errors=remount-ro`): no per-mount option name holds `ro`.
+        assert!(!read_only_bind(t, 30) && !read_only_bind(t, 31));
+        assert!(!read_only_bind(t, 32));
+        // Read-only, over a superblock holding `rw` only inside another token
+        // (cifs's `rwpidforward`): media, not a bind.
+        assert!(!read_only_bind(t, 33));
+        // A line cut short is no mount.
+        assert!(!read_only_bind(t, 26));
+        assert!(!read_only_bind(b"21 20 0:5 / /c ro - ext4", 21));
+    }
+
+    /// Never confined, on any system: a plain read-write file, and a file
+    /// reached through a symlink, a symlinked directory or a gitfile. What it
+    /// does not prove: that a symlink is refused rather than followed. Every
+    /// file here is on a read-write mount, so a probe that followed the links
+    /// would answer no as well; that half needs a real read-only bind mount
+    /// (`confinement_takes_a_real_bind_and_no_read_only_media`).
+    #[test]
+    fn confinement_follows_no_symlink() {
+        let root = Scratch::new("link");
+        let real = root.0.join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("config"), "").unwrap();
+        assert!(!confined(&real));
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(real.join("config"), &link).unwrap();
+        assert!(!on_read_only_bind(&link, true));
+        let dir = root.0.join("dir");
+        std::os::unix::fs::symlink(&real, &dir).unwrap();
+        assert!(!confined(&dir));
+        let gitfile = root.0.join(".git");
+        fs::write(&gitfile, format!("gitdir: {}\n", real.display())).unwrap();
+        assert!(!confined(&gitfile));
+    }
+
+    /// The same against the real mounts of this system. Needs, to assert
+    /// anything: a read-only bind mount over a regular file (a sandbox that
+    /// protects `.git/config` makes one) for the symlink half, and a mount
+    /// read-only in its superblock (media) for the other; CI often has neither.
+    #[test]
+    fn confinement_takes_a_real_bind_and_no_read_only_media() {
         let table = fs::read("/proc/self/mountinfo").unwrap_or_default();
-        let ro = table.split(|&b| b == b'\n').find_map(|l| {
-            let f: Vec<&[u8]> = l.split(|&b| b == b' ').collect();
-            let p = path_of(unescape(f.get(4)?));
-            let opts = std::str::from_utf8(f.get(5)?).ok()?;
-            (opts.split(',').any(|o| o == "ro")
-                && p.is_dir()
-                && fs::canonicalize(&p).ok().as_deref() == Some(p.as_path())
-                && access_w(&p).is_err_and(|e| e.kind() == std::io::ErrorKind::ReadOnlyFilesystem))
-            .then_some(p)
+        let lines: Vec<(u64, PathBuf)> = table
+            .split(|&b| b == b'\n')
+            .filter_map(|l| {
+                let f: Vec<&[u8]> = l.split(|&b| b == b' ').collect();
+                let id = std::str::from_utf8(f.first()?).ok()?.parse().ok()?;
+                Some((id, path_of(unescape(f.get(4)?))))
+            })
+            .collect();
+        let bind = lines.iter().find(|(id, p)| {
+            read_only_bind(&table, *id) && p.is_file() && on_read_only_bind(p, true)
         });
-        if let Some(p) = ro {
-            assert!(read_only_mount(&p), "{}", p.display());
-            let link = root.join("link");
-            std::os::unix::fs::symlink(&p, &link).unwrap();
-            assert!(!read_only_mount(&link));
+        if let Some((_, p)) = bind {
+            let root = Scratch::new("bind");
+            let link = root.0.join("link");
+            std::os::unix::fs::symlink(p, &link).unwrap();
+            assert!(!on_read_only_bind(&link, true));
+            let dir = root.0.join("dir");
+            std::os::unix::fs::symlink(p.parent().unwrap(), &dir).unwrap();
+            assert!(!on_read_only_bind(&dir.join(p.file_name().unwrap()), true));
+            let gitfile = root.0.join(".git");
+            fs::write(
+                &gitfile,
+                format!("gitdir: {}\n", p.parent().unwrap().display()),
+            )
+            .unwrap();
+            assert!(!confined(&gitfile));
+        } else {
+            println!("skipped: no read-only bind mount over a file here, so no symlink to one");
         }
-        let _ = fs::remove_dir_all(&root);
+        // Media: read-only in its superblock, refused as a read-only file system.
+        let media: Vec<&PathBuf> = lines
+            .iter()
+            .map(|(_, p)| p)
+            .filter(|p| {
+                access_w(p).is_err_and(|e| e.kind() == ErrorKind::ReadOnlyFilesystem)
+                    && handle::open(p).is_ok_and(|f| handle::read_only(&f))
+                    && handle::open(p)
+                        .ok()
+                        .and_then(|f| handle::mount_id(&f))
+                        .is_some_and(|id| !read_only_bind(&table, id))
+            })
+            .collect();
+        if media.is_empty() {
+            println!("skipped: no mount here is read-only in its superblock");
+        }
+        for p in media {
+            assert!(!on_read_only_bind(p, false), "{}", p.display());
+        }
+    }
+
+    /// A mount the table lists that a later mount above it hid is no mount
+    /// point now, and does not refuse, whether its path names an ordinary
+    /// directory or nothing; one that cannot be asked does.
+    #[test]
+    fn a_hidden_mount_is_no_mount_point() {
+        let root = Scratch::new("hid");
+        let wt = root.0.join("wt");
+        fs::create_dir_all(wt.join("target")).unwrap();
+        let t = format!(
+            "1 0 0:1 / / rw - ext4 /dev/a rw\n7 1 0:1 /x {} rw - ext4 /dev/a rw\n",
+            wt.join("target").display()
+        );
+        let t = t.as_bytes();
+        let want = Some(wt.join("target"));
+        assert_eq!(mounted_under(t, &[&wt], |_| Some(true)), want);
+        assert_eq!(mounted_under(t, &[&wt], |_| None), want);
+        assert_eq!(mounted_under(t, &[&wt], |_| Some(false)), None);
+        // Asked of the system, which needs `openat2` (Linux 5.6, and not
+        // refused by a seccomp filter): an ordinary directory is no mount root.
+        if handle::open(&wt).is_ok() {
+            assert_eq!(mount_root(&wt.join("target")), Some(false));
+            assert_eq!(mounted_under(t, &[&wt], mount_root), None);
+            // Hidden where its path is gone: ENOENT, no mount root either.
+            let gone = format!(
+                "1 0 0:1 / / rw - ext4 /dev/a rw\n8 1 0:1 /x {} rw - ext4 /dev/a rw\n",
+                wt.join("gone").display()
+            );
+            assert_eq!(mount_root(&wt.join("gone")), Some(false));
+            assert_eq!(mounted_under(gone.as_bytes(), &[&wt], mount_root), None);
+        } else {
+            println!("skipped: openat2 is not available here, so no mount root is asked");
+        }
     }
 }

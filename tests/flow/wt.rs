@@ -66,6 +66,39 @@ fn wt_new_and_ship_carry_on_when_git_config_cannot_be_written() {
     assert!(!r.main.join(".git/hooks/pre-commit").exists());
 }
 
+/// A plain file at `.git/config.lock` is a lock another git holds, or left behind
+/// (or, seen from outside a sandbox that protects the path, its placeholder): git
+/// will not take the lock, so the config cannot be written either, and the line
+/// says what holds it rather than that the git directory is read-only.
+#[test]
+fn a_stale_config_lock_is_named_as_a_lock_and_refuses_wt_setup_before_its_hook() {
+    let r = Repo::new("stalelock");
+    let lock = r.main.join(".git/config.lock");
+    std::fs::write(&lock, "").unwrap();
+    let held = format!(
+        "{} exists — another git process, or a sandbox's placeholder, holds the config lock",
+        lock.display()
+    );
+    let err = r.refuses(&r.main, &["wt", "setup"]);
+    assert!(
+        err.contains(&held)
+            && err.contains("run `5w wt setup` once it is gone, or `rm ")
+            && err.contains("` if it is stale"),
+        "{err}"
+    );
+    assert!(!r.main.join(".git/hooks/pre-commit").exists());
+    let out = r.ok(&r.main, &["wt", "new", "s/a"]);
+    assert!(
+        out.contains(&format!(
+            "s/a's parent not recorded: {held}; run `5w wt reparent s/a main` once it is gone"
+        )),
+        "{out}"
+    );
+    std::fs::remove_file(&lock).unwrap();
+    r.ok(&r.main, &["wt", "reparent", "s/a", "main"]);
+    r.ok(&r.main, &["wt", "setup"]);
+}
+
 /// A sandbox may mount `.git/worktrees` read-only: git keeps there the directory of
 /// each worktree it adds or removes. 5w refuses those before it changes anything.
 fn worktrees_read_only(r: &Repo) -> ReadOnly {
@@ -127,6 +160,32 @@ fn wt_prune_refuses_before_removing_anything_when_git_worktrees_is_read_only() {
     assert!(!a.exists() && !b.exists());
 }
 
+/// A read-only mount makes every directory under `.git/worktrees` read-only
+/// too: the run still refuses for `.git/worktrees`, and does not read each
+/// worktree's own directory as that branch's alone and keep them all.
+#[test]
+fn wt_prune_refuses_when_git_worktrees_and_each_directory_in_it_are_read_only() {
+    let r = Repo::new("rowtprunesub");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.ok(&r.main, &["wt", "new", "s/b"]);
+    let (a, b) = (r.wt("s/a"), r.wt("s/b"));
+    let dirs = r.main.join(".git/worktrees");
+    let ro = (
+        ReadOnly::new(dirs.join("s-a")),
+        ReadOnly::new(dirs.join("s-b")),
+        worktrees_read_only(&r),
+    );
+    let err = r.refuses(&r.main, &["wt", "prune", "--yes"]);
+    is_read_only_refusal(&err);
+    for (br, dir) in [("s/a", &a), ("s/b", &b)] {
+        assert_ne!(r.git(&r.main, &["branch", "--list", br]), "");
+        assert!(dir.join("README").exists());
+    }
+    drop(ro);
+    r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(!a.exists() && !b.exists());
+}
+
 #[test]
 fn ship_refuses_before_landing_a_branch_whose_worktree_cannot_be_removed() {
     let r = Repo::new("rowtship");
@@ -162,6 +221,28 @@ fn wt_prune_removes_branches_without_a_worktree_when_git_worktrees_is_read_only(
     let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
     assert!(out.contains("removed s/old (no worktree)"), "{out}");
     assert_eq!(r.git(&r.main, &["branch", "--list", "s/old"]), "");
+}
+
+/// What stops one worktree's removal alone (here a directory that cannot be
+/// written; a mount inside it is the other) keeps that branch, listed with why,
+/// and the rest are removed.
+#[test]
+fn wt_prune_keeps_a_branch_whose_worktree_cannot_be_removed_and_removes_the_rest() {
+    let r = Repo::new("prunekeep");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.ok(&r.main, &["wt", "new", "s/b"]);
+    let (a, b) = (r.wt("s/a"), r.wt("s/b"));
+    let ro = ReadOnly::new(a.clone());
+    let kept = format!("kept s/a — {} cannot be written", a.display());
+    let out = r.ok(&r.main, &["wt", "prune"]);
+    assert!(out.contains(&kept) && out.contains("remove s/b"), "{out}");
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(out.contains(&kept) && out.contains("removed s/b"), "{out}");
+    assert!(!b.exists() && a.join("README").exists());
+    assert_ne!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
+    drop(ro);
+    r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(!a.exists());
 }
 
 #[test]

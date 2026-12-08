@@ -280,12 +280,11 @@ fn rerun(repo: &Repo, cmd: &str, args: &[String]) -> String {
 }
 
 /// The one line for a setting `.git/config` would not take, which a sandbox can mount
-/// read-only: the `wt` command that records it, run where the file can be written.
+/// read-only or another git can hold locked: the `wt` command that records it, run where
+/// the file can be written (`writable::config_not_recorded`).
 pub fn config_unwritable(repo: &Repo, what: &str, cmd: &str) -> String {
-    format!(
-        "{what} not recorded: .git/config could not be written; run `{} {cmd}` where it can be",
-        repo.cfg.cmd_wt
-    )
+    let cmd = format!("{} {cmd}", repo.cfg.cmd_wt);
+    writable::config_not_recorded(&repo.common, what, &cmd)
 }
 
 /// Record `parent` as the parent of `branch`: the one lineage edit wt allows after the fact.
@@ -571,6 +570,8 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
     // (branch, tip, worktree) that may go; (branch, reason) that could but may not.
     let mut go: Vec<(String, String, Option<PathBuf>)> = Vec::new();
     let mut kept: Vec<(String, String)> = Vec::new();
+    let worktrees_writable =
+        writable::unwritable(repo, &[Part::Path(repo.common.join("worktrees"))]).is_none();
     for b in &branches {
         let parent = &parents[b.as_str()];
         if *b == repo.trunk
@@ -610,7 +611,19 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         } else if cwd.starts_with(&dir) {
             "you are in its worktree — run from elsewhere".to_string()
         } else {
-            worktree_blocker(repo, &w.path).unwrap_or_default()
+            // What stops this worktree's removal alone (a mount inside it, a
+            // directory that cannot be written) keeps this branch, not the run.
+            // Asked only where `.git/worktrees` takes a write: a read-only
+            // mount over it makes each worktree's own directory read-only too,
+            // and that is the whole run's refusal (below), not every branch's.
+            worktree_blocker(repo, &w.path)
+                .or_else(|| {
+                    worktrees_writable
+                        .then(|| writable::removal_blocker(&w.path))
+                        .flatten()
+                        .map(|why| why.clause())
+                })
+                .unwrap_or_default()
         };
         if why.is_empty() {
             go.push((b.clone(), tip, Some(w.path.clone())));
@@ -667,7 +680,7 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         return Ok(());
     }
     // Only a branch with a worktree needs more than its refs; asked of each before
-    // the first goes.
+    // the first goes. What is its own was asked above: here, `.git/worktrees`.
     let removals: Vec<Part> = go
         .iter()
         .filter_map(|(_, _, w)| w.clone().map(Part::Removal))
@@ -988,7 +1001,7 @@ pub fn moved_note(repo: &Repo) -> Option<String> {
 /// Hardened, whether the install may run: the command is the owner's, but it
 /// runs the worktree's own scripts (`package.json`, `build.rs`), which the
 /// caller writes. It runs when 5w is confined — the repository's `.git/config`
-/// is on a read-only mount (`writable::read_only_mount`), which a caller who
+/// is on a read-only bind mount (`writable::confined`), which a caller who
 /// owns `.git` cannot fake and whose sandbox it cannot leave behind — or when
 /// stdin and stdout are both terminals, a person's. Else the one line saying
 /// where to run it, which needs no write under `.git`. Without the allowlist,
@@ -998,12 +1011,12 @@ fn install_refused(repo: &Repo, dest: &Path) -> Option<String> {
     git::hardened()?;
     let cfg = repo.common.join("config");
     let person = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    if person || writable::read_only_mount(&cfg) {
+    if person || writable::confined(&repo.common) {
         return None;
     }
     let dest = repo.cwd.join(dest).display().to_string();
     Some(format!(
-        "install not run: 5w is not sandboxed ({} is not on a read-only mount) and not at a terminal; run `{}` inside the sandbox, or at a terminal",
+        "install not run: 5w is not sandboxed ({} is not on a read-only bind mount) and not at a terminal; run `{}` inside the sandbox, or at a terminal",
         cfg.display(),
         rerun(repo, "install", &[dest])
     ))
