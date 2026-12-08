@@ -1862,16 +1862,42 @@ pub fn commit_tree_parents(
     message: &str,
     env: &[(&str, &str)],
 ) -> Res<String> {
+    commit_tree_signed(dir, tree, parents, message, env, signs_commits(dir))
+}
+
+/// Whether git config asks for signed commits (`commit.gpgsign`), which
+/// `commit_tree` follows.
+pub fn signs_commits(dir: &Path) -> bool {
+    opt(dir, &["config", "--bool", "commit.gpgsign"]).as_deref() == Some("true")
+}
+
+/// `commit_tree` that never signs, whatever git config says (`--no-gpg-sign`):
+/// for a commit of content 5w's caller wrote, which the owner's key must not
+/// vouch for (`5w commit`).
+pub fn commit_tree_unsigned(dir: &Path, tree: &str, parent: &str, message: &str) -> Res<String> {
+    commit_tree_signed(dir, tree, &[parent], message, &[], false)
+}
+
+fn commit_tree_signed(
+    dir: &Path,
+    tree: &str,
+    parents: &[&str],
+    message: &str,
+    env: &[(&str, &str)],
+    sign: bool,
+) -> Res<String> {
     let mut args = vec!["commit-tree".to_string()];
     for p in parents {
         args.push("-p".into());
         args.push((*p).to_string());
     }
-    if opt(dir, &["config", "--bool", "commit.gpgsign"]).as_deref() == Some("true") {
+    if sign {
         match opt(dir, &["config", "user.signingkey"]).filter(|k| !k.is_empty()) {
             Some(k) => args.push(format!("-S{k}")),
             None => args.push("-S".into()),
         }
+    } else {
+        args.push("--no-gpg-sign".into());
     }
     args.extend(["-F", "-", "--end-of-options", tree].map(String::from));
     let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
@@ -3812,14 +3838,17 @@ pub fn head_one_level(dir: &Path) -> Option<String> {
 }
 
 /// Move `refs/heads/<branch>` itself (never a ref it points to) from `old` to
-/// `new`, refused by git if it moved meanwhile.
+/// `new`, refused by git if it moved meanwhile. The reflog message is fixed
+/// text, never the caller's: git appends it to the reflog file, and a reflog
+/// path the caller swapped for a link would carry it outside the repository
+/// (`refuse_linked_ref` refuses that, but only before the write).
 pub fn move_branch(
     dir: &Path,
     shut: &Shut,
     branch: &str,
     new: &str,
     old: &str,
-    reason: &str,
+    reason: &'static str,
 ) -> Res<()> {
     let name = format!("refs/heads/{branch}");
     shut.run(
@@ -3837,6 +3866,69 @@ pub fn move_branch(
         None,
     )
     .map(|_| ())
+}
+
+/// Refuse a symlink anywhere on the way to the ref `name` (`refs/heads/x`)
+/// under the common git directory `common`, or to its reflog
+/// (`logs/refs/heads/x`), the leaf included: git writes both through any
+/// link it finds there, so a link planted under `refs/heads` would move
+/// another repository's branch, and one under `logs` would append to a file
+/// outside the repository. A missing component ends the walk (git creates it
+/// as a directory). Checked before git writes, so a link put there between
+/// the check and the write is not seen: the README's *Committing from a
+/// sandbox* says so. For every ref 5w writes for a caller (#207).
+pub fn refuse_linked_ref(common: &Path, name: &str) -> Res<()> {
+    for rel in [name.to_string(), format!("logs/{name}")] {
+        let mut at = common.to_path_buf();
+        for c in Path::new(&rel).components() {
+            let std::path::Component::Normal(c) = c else {
+                return Err(format!("{} is not a plain ref name", esc_text(name)));
+            };
+            at.push(c);
+            match at.symlink_metadata() {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(format!(
+                        "{} is a symlink; 5w writes a ref and its reflog only through real directories — replace the link with what it points at, then run again",
+                        esc_path(&at)
+                    ));
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a symlink as the object store under `common`, or as any of its
+/// `objects/<xx>` fan-out directories, where git writes loose objects: through
+/// a link, a blob of the caller's would be written outside the repository.
+/// Check-then-use, as `refuse_linked_ref`.
+pub fn refuse_linked_objects(common: &Path) -> Res<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let objects = common.join("objects");
+    let link = |p: &Path| {
+        format!(
+            "{} is a symlink; 5w writes objects only through real directories — replace the link with what it points at, then run again",
+            esc_path(p)
+        )
+    };
+    let m = objects
+        .symlink_metadata()
+        .map_err(|e| format!("{}: {e}", esc_path(&objects)))?;
+    if m.file_type().is_symlink() {
+        return Err(link(&objects));
+    }
+    let dir = std::fs::read_dir(&objects).map_err(|e| format!("{}: {e}", esc_path(&objects)))?;
+    for e in dir {
+        let e = e.map_err(|e| format!("{}: {e}", esc_path(&objects)))?;
+        let name = e.file_name();
+        let fan_out = name.len() == 2 && name.as_bytes().iter().all(u8::is_ascii_hexdigit);
+        if fan_out && e.file_type().is_ok_and(|t| t.is_symlink()) {
+            return Err(link(&e.path()));
+        }
+    }
+    Ok(())
 }
 
 /// The version-control system's own version line, for a bug report; a fixed

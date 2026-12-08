@@ -539,12 +539,21 @@ fn commit_names_its_repository_and_switches_off_hooks_and_filters_on_every_call(
             assert!(line.contains(want), "{want} missing: {line}");
         }
     }
-    // Git is never given a worktree path to read: no add, no commit.
+    // Git is never given a worktree path to read: no add, no commit (the
+    // reflog message, fixed, is the only " commit ").
+    let verbs = calls.replace("-m 5w commit ", "");
     assert!(
-        !calls.contains(" add ") && !calls.contains(" commit "),
+        !verbs.contains(" add ") && !verbs.contains(" commit "),
         "{calls}"
     );
     assert!(!calls.contains("--author"), "{calls}");
+    // Never signed, whatever git config says.
+    assert!(
+        calls
+            .lines()
+            .any(|l| l.contains(" commit-tree ") && l.contains("--no-gpg-sign")),
+        "{calls}"
+    );
 }
 
 /// A git on PATH that, before running, does what a caller racing 5w could:
@@ -791,9 +800,236 @@ fn concurrent_commits_each_take_only_their_own_paths() {
         );
     }
     assert_eq!(log.lines().count(), done);
-    assert!(!r.main.join(".git/worktrees/s-par/5w-commit.lock").exists());
-    // A lock left by a killed run: one line naming it.
-    std::fs::write(r.main.join(".git/worktrees/s-par/5w-commit.lock"), "").unwrap();
+}
+
+#[test]
+fn a_lock_left_by_a_killed_commit_never_blocks_and_a_held_one_does() {
+    let (r, wt) = with_worktree("commit-lock", "s/lock");
+    let lock = r.main.join(".git/worktrees/s-lock/5w-commit.lock");
+    // What a killed run leaves: the file, no lock on it.
+    std::fs::write(&lock, "").unwrap();
+    write(&wt, "a", "a\n");
+    r.ok(&wt, &["commit", "-m", "a", "--all"]);
+    // Held by a run still going: one line, nothing staged.
+    let held = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&lock)
+        .unwrap();
+    held.try_lock().unwrap();
+    write(&wt, "b", "b\n");
+    let before = tip(&r, "s/lock");
+    let err = r.refuses(&wt, &["commit", "-m", "b", "--all"]);
+    assert!(err.contains("another 5w commit is running"), "{err}");
+    assert_eq!(tip(&r, "s/lock"), before);
+    assert_eq!(staged(&r, &wt), "");
+    drop(held);
+    r.ok(&wt, &["commit", "-m", "b", "--all"]);
+    // A symlink there is not followed, a FIFO not waited on.
+    let outside = r.root.join("lock-target");
+    std::fs::write(&outside, "keep\n").unwrap();
+    std::fs::remove_file(&lock).unwrap();
+    std::os::unix::fs::symlink(&outside, &lock).unwrap();
+    write(&wt, "c", "c\n");
+    let err = r.refuses(&wt, &["commit", "-m", "c", "--all"]);
+    assert!(
+        err.contains("5w-commit.lock") && err.contains("symlink"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep\n");
+    std::fs::remove_file(&lock).unwrap();
+    let fifo = Command::new("mkfifo").arg(&lock).status().unwrap();
+    assert!(fifo.success());
+    let err = r.refuses(&wt, &["commit", "-m", "c", "--all"]);
+    assert!(
+        err.contains("5w-commit.lock") && err.contains("not a regular file"),
+        "{err}"
+    );
+    assert_eq!(staged(&r, &wt), "");
+}
+
+#[test]
+fn the_reflog_gets_a_fixed_message_never_the_caller_s() {
+    let (r, wt) = with_worktree("commit-reflog", "s/log");
+    write(&wt, "f", "f\n");
+    r.ok(&wt, &["commit", "-m", "subject\n. ~/x", "--all"]);
+    let log = r.main.join(".git/logs/refs/heads/s/log");
+    let text = std::fs::read_to_string(&log).unwrap();
+    let last = text.lines().last().unwrap();
+    assert!(last.ends_with("\t5w commit"), "{last}");
+    assert!(!text.contains("subject"), "{text}");
+}
+
+/// The directory `rel` under the common git directory swapped for a symlink
+/// to `to`, which gets what was there.
+fn link_dir(r: &Repo, rel: &str, to: &Path) {
+    let at = r.main.join(".git").join(rel);
+    copy_dir(&at, to);
+    std::fs::remove_dir_all(&at).unwrap();
+    std::os::unix::fs::symlink(to, &at).unwrap();
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+#[test]
+fn commit_refuses_a_symlink_on_the_way_to_the_branch_ref_or_its_reflog() {
+    for (n, (rel, file)) in [
+        ("logs", "refs/heads/s/ll"),
+        ("logs/refs", "heads/s/ll"),
+        ("logs/refs/heads/s", "ll"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (r, wt) = with_worktree(&format!("commit-loglink-{n}"), "s/ll");
+        write(&wt, "f", "f\n");
+        let outside = r.root.join("outside-logs");
+        link_dir(&r, rel, &outside);
+        let before = std::fs::read_to_string(outside.join(file)).unwrap();
+        let err = r.refuses(&wt, &["commit", "-m", "m", "--all"]);
+        assert!(
+            err.contains("is a symlink") && err.contains(rel),
+            "{rel}: {err}"
+        );
+        let after = std::fs::read_to_string(outside.join(file)).unwrap();
+        assert_eq!(after, before, "{rel}: the reflog outside was written");
+        assert_eq!(staged(&r, &wt), "");
+    }
+    // Through a link under refs/heads, another repository's branch would move.
+    let (r, wt) = with_worktree("commit-reflink", "s/rl");
+    write(&wt, "f", "f\n");
+    let start = tip(&r, "s/rl");
+    let other = r.root.join("other");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            r.main.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    r.git(&other, &["branch", "s/rl", &start]);
+    let theirs = other.join(".git/refs/heads/s");
+    std::fs::remove_dir_all(r.main.join(".git/refs/heads/s")).unwrap();
+    std::os::unix::fs::symlink(&theirs, r.main.join(".git/refs/heads/s")).unwrap();
     let err = r.refuses(&wt, &["commit", "-m", "m", "--all"]);
-    assert!(err.contains("5w-commit.lock exists"), "{err}");
+    assert!(
+        err.contains("is a symlink") && err.contains("refs/heads/s"),
+        "{err}"
+    );
+    assert_eq!(r.git(&other, &["rev-parse", "refs/heads/s/rl"]), start);
+    assert_eq!(staged(&r, &wt), "");
+}
+
+#[test]
+fn commit_refuses_a_symlinked_object_directory() {
+    let (r, wt) = with_worktree("commit-objlink", "s/ol");
+    let body = "only in this test 7f3e\n";
+    write(&wt, "f", body);
+    let mut c = Command::new("git");
+    c.args(["hash-object", "--stdin"])
+        .current_dir(&wt)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    env(&mut c, &r.root);
+    let mut child = c.spawn().unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    let oid = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    let xx = &oid[..2];
+    let outside = r.root.join("outside-objects");
+    let at = r.main.join(".git/objects").join(xx);
+    if at.exists() {
+        link_dir(&r, &format!("objects/{xx}"), &outside);
+    } else {
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &at).unwrap();
+    }
+    let before = std::fs::read_dir(&outside).unwrap().count();
+    let err = r.refuses(&wt, &["commit", "-m", "m", "--all"]);
+    assert!(
+        err.contains("is a symlink") && err.contains(&format!("objects/{xx}")),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), before);
+    assert_eq!(staged(&r, &wt), "");
+}
+
+#[test]
+fn commit_never_signs_and_refuses_where_git_config_asks_for_it() {
+    let (r, wt) = with_worktree("commit-sign", "s/sig");
+    let ran = r.root.join("gpg-ran");
+    let gpg = r.root.join("fake-gpg");
+    executable(
+        &gpg,
+        &format!(
+            "#!/bin/sh\ncat >/dev/null\ntouch '{}'\necho '[GNUPG:] SIG_CREATED ' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nAAAA\\n-----END PGP SIGNATURE-----\\n'\n",
+            ran.display()
+        ),
+    );
+    r.git(&r.main, &["config", "gpg.program", gpg.to_str().unwrap()]);
+    r.git(&r.main, &["config", "user.signingkey", "owner"]);
+    r.git(&r.main, &["config", "commit.gpgsign", "true"]);
+    write(&wt, "f", "f\n");
+    let before = tip(&r, "s/sig");
+    let err = r.refuses(&wt, &["commit", "-m", "m", "--all"]);
+    assert!(err.contains("commit.gpgsign"), "{err}");
+    assert!(!ran.exists(), "the signing program ran");
+    assert_eq!(tip(&r, "s/sig"), before);
+    assert_eq!(staged(&r, &wt), "");
+    r.git(&r.main, &["config", "commit.gpgsign", "false"]);
+    r.ok(&wt, &["commit", "-m", "m", "--all"]);
+    assert!(!ran.exists(), "the signing program ran");
+    let raw = r.git(&wt, &["cat-file", "commit", "HEAD"]);
+    assert!(!raw.contains("gpgsig"), "{raw}");
+}
+
+#[test]
+fn a_file_replaced_by_a_directory_commits_as_its_deletion() {
+    let (r, wt) = with_worktree("commit-dir", "s/dir");
+    write(&wt, "one", "1\n");
+    write(&wt, "two", "2\n");
+    r.ok(&wt, &["commit", "-m", "files", "--all"]);
+    std::fs::remove_file(wt.join("one")).unwrap();
+    write(&wt, "one/inner", "i\n");
+    r.ok(&wt, &["commit", "-m", "one", "--", "one"]);
+    let files = r.git(&wt, &["show", "--name-status", "--format=", "HEAD"]);
+    assert_eq!(files, "D\tone\nA\tone/inner", "{files}");
+    std::fs::remove_file(wt.join("two")).unwrap();
+    std::fs::create_dir_all(wt.join("two")).unwrap();
+    write(&wt, "two/x", "x\n");
+    r.ok(&wt, &["commit", "-m", "two", "--all"]);
+    let files = r.git(&wt, &["show", "--name-status", "--format=", "HEAD"]);
+    assert_eq!(files, "D\ttwo\nA\ttwo/x", "{files}");
+    assert_eq!(r.git(&wt, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn the_brief_suggests_5w_commit_only_where_it_can_run() {
+    let r = Repo::new("commit-brief");
+    r.ok(&r.main, &["add", "code"]);
+    let brief = r.ok(&r.main, &["delegate", "1"]);
+    assert!(
+        !brief.contains("commit -m") && brief.contains("submit 1"),
+        "{brief}"
+    );
+    harden(&r);
+    let brief = r.ok(&r.main, &["delegate", "1"]);
+    assert!(brief.contains("5w commit -m <msg> --all"), "{brief}");
 }
