@@ -75,19 +75,41 @@ as before. Write it by hand: no 5w command writes it, `init` included.
 An entry is a checkout's root directory (`<root>/.git` is read as `<root>`, so older lists that
 name the git directory keep working), and it admits that checkout's `.git` only while `.git` is a
 real directory there — not a symlink, not a gitfile, either of which the caller could point at a
-repository whose config they wrote. Symlinks in the entry's own path are yours and are followed;
-what is compared is the real path. 5w then runs in: the checkout and any directory under it; its
-`.git` and any directory under that (as hooks do); and its linked worktrees, each admitted only
-through it — the worktree's `.git` must be a gitfile naming `<root>/.git/worktrees/<id>`, whose
-`gitdir` names that worktree back. A repository inside the checkout (a `git init` in a
-subdirectory) is a repository of its own, found first, and is refused unless it is listed itself;
-so is anything reached through a symlink in the checkout. An entry with no `.git` in it that is a
-git directory itself is a bare repository (a server's), admitted by its own path. All of this is
-read from the filesystem before any git process runs: git started in a repository reads its
-config (`includeIf`, `core.fsmonitor`), so nothing runs in one until it is admitted. A checkout
-whose git directory is kept elsewhere — `.git` a symlink, or a gitfile as `git init
---separate-git-dir` leaves — is refused; move the git directory into the checkout as `.git` (and
-`git config --unset core.worktree` if it was set) to run 5w there.
+repository whose config they wrote. Symlinks in the entry's own path are followed; what is
+compared is the real path. 5w then runs in: the checkout and any directory under it; its `.git`
+and any directory under that (as hooks do); and its linked worktrees, each admitted only through
+it — the worktree's `.git` must be a gitfile naming `<root>/.git/worktrees/<id>`, whose `gitdir`
+names that worktree back. Where 5w is started counts by its real path: a symlink in the checkout to
+another of its own directories is followed, and one to another repository finds that repository,
+refused unless listed. A repository inside the checkout (a `git init` in a subdirectory) is a
+repository of its own, found first, and refused. An entry with no `.git` in it that is a git
+directory itself is a bare repository (a server's), admitted by its own path; one that is a git
+directory and holds a `.git` admits nothing. All of this is read from the filesystem before any
+git process runs: git started in a repository reads its config (`includeIf`, `core.fsmonitor`),
+so nothing runs in one until it is admitted. Unlike git's own search, this one does not stop at
+`GIT_CEILING_DIRECTORIES` or at a filesystem boundary; it only ever admits what you listed.
+
+**The allowlist rests on one assumption: the caller cannot replace or create `<root>/.git`, nor
+write what is in it that git reads — `config`, `config.worktree`, `commondir`, `hooks`,
+`worktrees`.** In a sandbox, `.git` is a mount point or otherwise protected. Where the caller can
+replace `.git`, nothing 5w checks helps: it would be the caller's repository at your path. For the
+same reason **a repository inside a listed checkout or its worktrees cannot be listed safely**: the
+caller writes the directories around it, and can swap it for a symlink to a repository of theirs,
+or write its `.git/config` directly. Such an entry — its path, as written or real, inside another
+entry's checkout, a worktree that entry records, the directory those worktrees are in, or its
+default worktree root `../<repo>-wt` — admits nothing; 5w run in it says so, and `doctor` in the
+outer repository notes it. Keep such a repository outside, and list it there.
+
+Refused as well, while the file exists: a checkout whose git directory is kept elsewhere — `.git`
+a symlink, or a gitfile as `git init --separate-git-dir` leaves (move the git directory into the
+checkout as `.git`); a `core.worktree` naming any directory but the checkout that holds `.git`
+(`git config --unset core.worktree`); and a `.git/config.worktree`. Git reads that file as config
+once `extensions.worktreeConfig` is on (`git sparse-checkout` turns it on), and a sandbox that
+protects only `.git/config` may let the caller create it; 5w cannot ask git whether the extension
+is on without git reading it, so the file's presence alone is refused. Hardened mode does not
+support one in the main git directory: move any setting it keeps into `.git/config` and remove
+it, and use sparse checkouts in linked worktrees, whose `.git/worktrees/<id>/config.worktree` is
+under the protected `.git`.
 
 While the file exists 5w is also *hardened*: the worktree settings that pick where it writes and
 what it runs are read only from git config (the repository's own `.git/config`, which the owner
