@@ -1277,13 +1277,14 @@ mounts stub files at a project's root; a bind-mounted `target/` or `node_modules
 through): the line names the mount to unmount, or to run where it is not mounted. A mount point
 is one now: `/proc/self/mountinfo` also lists mounts a later mount above them has hidden, and those
 are not. `wt prune` lists a branch whose worktree alone cannot be removed as kept, with why, and
-removes the rest; only `.git/worktrees` refuses the whole run. `wt prune --yes` of
-branches with no worktree needs only refs, and is not refused. `ship --accepted` asks of each
-branch in turn, before it rebases or lands it: the branches before it have landed whole, worktree
-and branch gone, and the run stops there with that branch untouched. `update-files` needs the
-hook files in the repository it would rewrite (one shared read-only from outside it is left with a note), `hook install` the hook, `hook uninstall` the hooks directory; `wt
-setup` needs `.git/config` — a directory that takes the lock, no lock already there, and no mount
-point at the file, which git's rename cannot replace — and is refused before it installs the hook. A read-only `.git/config`
+removes the rest; only `.git/worktrees` refuses the whole run. `wt prune --yes` of branches with
+no worktree needs only refs, and is not refused. `ship --accepted` asks of each branch in turn,
+before it rebases or lands it: the branches before it have landed whole, worktree and branch gone,
+and the run stops there with that branch untouched. `update-files` needs the hook files in the
+repository it would rewrite (one shared read-only from outside it is left with a note), `hook
+install` the hook, `hook uninstall` the hooks directory; `wt setup` needs `.git/config` — a
+directory that takes the lock, no lock already there, and no mount point at the file, which git's
+rename cannot replace — and is refused before it installs the hook. A read-only `.git/config`
 alone refuses nothing else, as above. The probes write nothing: they ask the kernel whether the
 path is writable (`access`), and read the mount table. Without them those commands stopped halfway:
 a branch made with no worktree, so a retry said it already existed; a worktree stripped of its
