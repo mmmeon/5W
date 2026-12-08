@@ -78,16 +78,11 @@ pub fn headings(doc: &str) -> Vec<Heading> {
 /// The headings of the doc `rel` in the checkout `root`; `None` when it cannot
 /// be read. Resolved once — links inside the checkout followed — and then read
 /// at that resolved path, only when it is in the checkout, by
-/// `util::read_capped`: a link swapped in after the resolving is not followed,
-/// a FIFO not waited on, and nothing outside the checkout read.
+/// `util::read_capped`: a link swapped in for the file after the resolving is
+/// not followed and a FIFO not waited on. The directories on the way are not
+/// judged again, so one swapped for a link meanwhile is still followed (#184).
 pub fn load(root: &Path, rel: &str) -> Option<Vec<Heading>> {
-    if !crate::util::stays_inside(rel) {
-        return None;
-    }
-    let real = root.join(rel).canonicalize().ok()?;
-    if !real.starts_with(root.canonicalize().ok()?) {
-        return None;
-    }
+    let real = crate::util::resolved_inside(root, rel)?;
     crate::util::read_capped(&real, crate::util::QUEUE_CAP)
         .ok()
         .map(|d| headings(&d))

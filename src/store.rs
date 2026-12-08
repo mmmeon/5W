@@ -20,7 +20,7 @@ use crate::bail;
 use crate::config::{Config, Val};
 use crate::git;
 use crate::queue::{self, Doc};
-use crate::util::Res;
+use crate::util::{Res, shell_word};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
@@ -256,7 +256,7 @@ fn repair_config(primary: &Path, trunk: &str, bare: bool) -> Option<Config> {
         return None;
     }
     if let Some(w) = git::worktree_of(primary, trunk).ok().flatten()
-        && crate::util::read_in(&w, CONFIG_FILE, crate::util::SMALL_CAP)
+        && crate::util::read_in(&w, CONFIG_FILE, crate::util::SMALL_CAP, Some(trunk))
             .ok()
             .flatten()
             .as_deref()
@@ -379,10 +379,12 @@ impl Repo {
         let checkout = std::cell::Cell::new(false);
         // The checkout's copy only as a regular file in real directories: what a
         // link there points at is not 5w's to read, nor to print as a bad value.
-        let small = |root: &Path| crate::util::read_in(root, CONFIG_FILE, crate::util::SMALL_CAP);
+        let small = |root: &Path, t: &str| {
+            crate::util::read_in(root, CONFIG_FILE, crate::util::SMALL_CAP, Some(t))
+        };
         let on_trunk = |t: &str| -> Res<Option<String>> {
             let text = match git::worktree_of(&primary, t).ok().flatten() {
-                Some(w) => small(&w)?,
+                Some(w) => small(&w, t)?,
                 None => None,
             };
             checkout.set(text.is_some());
@@ -396,7 +398,7 @@ impl Repo {
         let mut src = on_trunk(&guess)?;
         let mut from_primary = src.is_none();
         if from_primary {
-            src = small(&primary)?;
+            src = small(&primary, &guess)?;
         }
         // `5w.trunk` is local: a clone has no pin, and its primary checkout may
         // be on a branch without the file. The committed config names the trunk.
@@ -606,7 +608,8 @@ impl Repo {
             }
         }
         if let Some(w) = checkout
-            && let Some(s) = crate::util::read_in(&w, name, crate::util::QUEUE_CAP)?
+            && let Some(s) =
+                crate::util::read_in(&w, name, crate::util::QUEUE_CAP, Some(&self.trunk))?
         {
             return Ok(Some(s));
         }
@@ -898,7 +901,7 @@ fn copies(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> Res<Co
         None => String::new(),
     };
     let working = match checkout {
-        Some(w) => crate::util::read_in(w, name, crate::util::QUEUE_CAP)?,
+        Some(w) => crate::util::read_in(w, name, crate::util::QUEUE_CAP, Some(&repo.trunk))?,
         None => None,
     };
     let staged_blob = checkout.and_then(|w| {
@@ -1399,15 +1402,10 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
     // asks of a queue edit; the file the link named can go in a commit of its own.
     // The link's text is the committer's: quoted so a control character in it
     // prints escaped (`$'…'`), never raw.
-    let at_p = crate::writable::command_line(
-        "",
-        &[match checkout {
-            Some(w) => w.join(&at).to_string_lossy().into_owned(),
-            None => at.to_string_lossy().into_owned(),
-        }],
-    )
-    .trim_start()
-    .to_string();
+    let at_p = shell_word(&match checkout {
+        Some(w) => w.join(&at).to_string_lossy().into_owned(),
+        None => at.to_string_lossy().into_owned(),
+    });
     let fix = format!("{git_c} rm -q {name_w} && cp {at_p} {name_p} && {git_c} add {name_w}");
     bail!(
         "{name} is a symlink on {trunk}; replace it with the file (`{fix}`) and commit — 5w edits the queue file itself"
@@ -2220,17 +2218,6 @@ fn same_fs(a: &Path, b: &Path) -> bool {
 #[cfg(not(unix))]
 fn same_fs(_: &Path, _: &Path) -> bool {
     false
-}
-
-/// A path as one shell word.
-fn shell_word(s: &str) -> String {
-    if s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || "/._-+:@,".contains(c))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
 }
 
 type Change<'a> = (

@@ -105,6 +105,52 @@ pub fn stays_inside(p: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+/// Where `rel` leads from the checkout `root`, links followed, when that is
+/// inside it: `rel` stays inside by its text (`stays_inside`) and its real
+/// path is under `root`'s. None for a path that is not there or leads out,
+/// alike, so a caller never tells the two apart.
+pub fn resolved_inside(root: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+    if !stays_inside(rel) {
+        return None;
+    }
+    let real = root.join(rel).canonicalize().ok()?;
+    real.starts_with(root.canonicalize().ok()?).then_some(real)
+}
+
+/// `s` as one shell word, to paste back: bare when it is letters, digits and
+/// `/._-=:@+,` alone; else in single quotes, or, with a newline or other
+/// control character in it, in `$'...'` with each such character escaped, so
+/// the line stays one and nothing raw reaches the terminal.
+pub fn shell_word(s: &str) -> String {
+    let safe = !s.is_empty()
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/._-=:@+,".contains(&c));
+    if safe {
+        return s.to_string();
+    }
+    if !s.chars().any(char::is_control) {
+        return format!("'{}'", s.replace('\'', r"'\''"));
+    }
+    let mut out = String::from("$'");
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            c if c.is_control() => {
+                let mut b = [0; 4];
+                for byte in c.encode_utf8(&mut b).bytes() {
+                    out.push_str(&format!("\\x{byte:02x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// Refuse when a directory between `root` and `rel` is a symlink: a write
 /// through one lands wherever it points, a read shows what is there. A missing directory ends the check (it
 /// is created, not followed); `rel` itself is the caller's to judge.
@@ -293,24 +339,26 @@ pub fn read_nofollow(path: &std::path::Path) -> std::io::Result<String> {
 /// `lstat` and the open does not make the open wait: it carries `O_NONBLOCK`,
 /// and the handle is refused (`read_open`).
 pub fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
-    let p = path.display();
+    let (p, q) = (path.display(), shell_word(&path.to_string_lossy()));
     let refuse = |why: String| Err(std::io::Error::other(why));
     let m = std::fs::symlink_metadata(path)?;
     if m.file_type().is_symlink() {
+        // Never a copy through the link: that would put what it points at in
+        // the checkout, fill the disk from /dev/zero, or wait on a FIFO.
         return refuse(format!(
-            "{p} is a symlink; 5w does not read through one — put the file itself there (`cp {p} {p}.new && mv {p}.new {p}`)"
+            "{p} is a symlink; 5w does not read through one — remove it (`rm {q}`) and put the file itself there"
         ));
     }
     if m.is_dir() {
         // Its own kind: nothing to follow or wait on, so `read_in` reads it as absent.
         return Err(std::io::Error::new(
             std::io::ErrorKind::IsADirectory,
-            format!("{p} is a directory, not a regular file — remove it (`rm -r {p}`)"),
+            format!("{p} is a directory, not a regular file — remove it (`rm -r {q}`)"),
         ));
     }
     if !m.is_file() {
         return refuse(format!(
-            "{p} is not a regular file (a FIFO or device?) — remove it (`rm {p}`)"
+            "{p} is not a regular file (a FIFO or device?) — remove it (`rm {q}`)"
         ));
     }
     read_open(path, cap)
@@ -336,7 +384,8 @@ fn read_open(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
         .open(path)?;
     let m = f.metadata()?;
     if !m.is_file() {
-        return refuse(format!("{p} is not a regular file — remove it (`rm {p}`)"));
+        let q = shell_word(&path.to_string_lossy());
+        return refuse(format!("{p} is not a regular file — remove it (`rm {q}`)"));
     }
     if m.len() > cap {
         return too_big();
@@ -371,10 +420,35 @@ fn linked_dir(root: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
 /// the caller links there from outside is never read or printed. None: absent,
 /// or unreadable as before (a directory, not UTF-8, no permission). Err: the
 /// one-line refusal for a symlink on the way or a symlink, FIFO or device in its
-/// place, or a file over `cap`.
-pub fn read_in(root: &std::path::Path, rel: &str, cap: u64) -> Res<Option<String>> {
+/// place, or a file over `cap`. A symlink's fix is its `rm`, then, where the
+/// branch `trunk` holds `rel`, a `git checkout` of it from there.
+pub fn read_in(
+    root: &std::path::Path,
+    rel: &str,
+    cap: u64,
+    trunk: Option<&str>,
+) -> Res<Option<String>> {
     refuse_linked_dirs(root, rel)?;
-    match read_capped(&root.join(rel), cap) {
+    let path = root.join(rel);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let rm = format!("rm {}", shell_word(&path.to_string_lossy()));
+        // Never a copy through the link (`read_capped`): the trunk's copy, or none.
+        let fix =
+            match trunk.filter(|t| crate::git::has_file(root, &format!("refs/heads/{t}"), rel)) {
+                Some(t) => format!(
+                    "replace the link with the file (`{rm} && git -C {} checkout {} -- {}`)",
+                    shell_word(&root.to_string_lossy()),
+                    shell_word(t),
+                    shell_word(rel)
+                ),
+                None => format!("remove it (`{rm}`) and put the file itself there"),
+            };
+        bail!(
+            "{} is a symlink; 5w does not read through one — {fix}",
+            path.display()
+        );
+    }
+    match read_capped(&path, cap) {
         Ok(s) => Ok(Some(s)),
         // `Other` is only ever a refusal above: std gives OS errors their own kinds.
         Err(e) if e.kind() == std::io::ErrorKind::Other => Err(e.to_string()),

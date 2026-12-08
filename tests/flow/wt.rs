@@ -499,8 +499,20 @@ fn a_links_file_linked_outside_or_a_fifo_is_never_read() {
         "{err}"
     );
     assert!(!err.contains("no match for"), "{err}");
+    // Not tracked on the trunk: the fix is the link's `rm` alone, never a copy
+    // through it, which would bring what it points at into the checkout.
+    assert!(
+        err.contains("— remove it (`rm ") && !err.contains("cp "),
+        "{err}"
+    );
+    follow_fix_in(
+        &r,
+        &r.main,
+        err.lines().find(|l| l.contains("no links")).unwrap(),
+    );
+    assert!(!r.main.join(".worktree-links").exists());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), SECRET);
 
-    std::fs::remove_file(r.main.join(".worktree-links")).unwrap();
     mkfifo(&r.main.join(".worktree-links"));
     let linked = r.wt("core/linked");
     for (cwd, cmd) in [

@@ -276,13 +276,19 @@ fn a_config_linked_outside_the_checkout_is_never_read() {
     std::fs::remove_file(r.main.join(".5w.toml")).unwrap();
     std::os::unix::fs::symlink(&secret, r.main.join(".5w.toml")).unwrap();
     never_shows_the_secret(&r);
+    // The fix removes the link and takes the trunk's copy: never a copy through
+    // the link, which would bring what it points at into the checkout.
     let err = r.refuses(&r.main, &["ready"]);
     assert!(
-        err.contains(
-            ".5w.toml is a symlink; 5w does not read through one — put the file itself there (`cp "
-        ),
+        err.contains(".5w.toml is a symlink; 5w does not read through one — replace the link with the file (`rm ")
+            && err.contains("checkout main -- .5w.toml`)"),
         "{err}"
     );
+    assert!(!err.contains("cp "), "{err}");
+    follow_fix_in(&r, &r.main, &err);
+    assert!(!r.main.join(".5w.toml").is_symlink());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), SECRET);
+    r.ok(&r.main, &["ready"]);
 }
 
 #[test]
@@ -327,6 +333,22 @@ fn a_config_error_escapes_and_cuts_what_it_echoes() {
         (
             format!("{cfg}\"\\u001b[2J{long}\" = 1\n"),
             "unknown key review.\\x1b[2Jvvvv",
+        ),
+        // A value the names check refuses, and a kind no lane has.
+        (
+            cfg.replace("file = \"TASKS.md\"", &format!("file = \"/{long}\"")),
+            "file must be a relative path inside the checkout, with no .. or .git and not starting with -: \"/vvvv",
+        ),
+        (
+            cfg.replace(
+                "file = \"TASKS.md\"",
+                &format!("file = \"a\\u001b[2J{long}\""),
+            ),
+            "file must not hold a control character: \"a\\x1b[2Jvvvv",
+        ),
+        (
+            format!("{cfg}\n[lanes.x]\nkind = \"{long}\"\n"),
+            "kind must be agent, restricted, manual or decision, not \"vvvv",
         ),
     ] {
         std::fs::write(r.main.join(".5w.toml"), &text).unwrap();
