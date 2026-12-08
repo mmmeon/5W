@@ -706,7 +706,7 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
 }
 
 /// `p` with `.` and `..` taken out by name, as git writes a relative path.
-fn lexical(p: &Path) -> PathBuf {
+pub fn lexical(p: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -939,6 +939,9 @@ fn git_cmd() -> Command {
         v.push(dir);
         c.arg("-c").arg(v);
     }
+    if let Some(v) = EVERY_CALL.get() {
+        c.args(v);
+    }
     harden(&mut c);
     c
 }
@@ -986,6 +989,42 @@ fn raw_at(
     env: &[(&str, &str)],
     input: Option<&[u8]>,
 ) -> Res<(bool, Vec<u8>, String)> {
+    let mut c = command_at(at, args, env);
+    c.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    run_at(at, c, input)
+}
+
+/// Spawn `c` (from `command_at`) once `at` is checked again, feeding it `input`.
+fn run_at(at: &Loc, mut c: Command, input: Option<&[u8]>) -> Res<(bool, Vec<u8>, String)> {
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    still_there(at)?;
+    let mut child = c.spawn().map_err(|e| format!("cannot run git: {e}"))?;
+    let writer = input.map(|s| {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let s = s.to_owned();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&s);
+        })
+    });
+    let o = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+    Ok((
+        o.status.success(),
+        o.stdout,
+        // Only ever carried into a refusal, which is one line.
+        crate::util::one_line(&String::from_utf8_lossy(&o.stderr)),
+    ))
+}
+
+/// The git command for one call at `at`: its git directory and work tree named
+/// outright, and the environment cleared of what could point it elsewhere.
+fn command_at(at: &Loc, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut c = git_cmd();
     let flag = |name: &str, p: &Path| {
         let mut s = std::ffi::OsString::from(name);
@@ -1030,32 +1069,7 @@ fn raw_at(
     for (k, v) in env {
         c.env(k, v);
     }
-    c.stdin(if input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    still_there(at)?;
-    let mut child = c.spawn().map_err(|e| format!("cannot run git: {e}"))?;
-    let writer = input.map(|s| {
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let s = s.to_owned();
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&s);
-        })
-    });
-    let o = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
-    if let Some(w) = writer {
-        let _ = w.join();
-    }
-    Ok((
-        o.status.success(),
-        o.stdout,
-        // Only ever carried into a refusal, which is one line.
-        crate::util::one_line(&String::from_utf8_lossy(&o.stderr)),
-    ))
+    c
 }
 
 /// What the environment can point a git call at other than the repository in
@@ -1851,16 +1865,42 @@ pub fn commit_tree_parents(
     message: &str,
     env: &[(&str, &str)],
 ) -> Res<String> {
+    commit_tree_signed(dir, tree, parents, message, env, signs_commits(dir))
+}
+
+/// Whether git config asks for signed commits (`commit.gpgsign`), which
+/// `commit_tree` follows.
+pub fn signs_commits(dir: &Path) -> bool {
+    opt(dir, &["config", "--bool", "commit.gpgsign"]).as_deref() == Some("true")
+}
+
+/// `commit_tree` that never signs, whatever git config says (`--no-gpg-sign`):
+/// for a commit of content 5w's caller wrote, which the owner's key must not
+/// vouch for (`5w commit`).
+pub fn commit_tree_unsigned(dir: &Path, tree: &str, parent: &str, message: &str) -> Res<String> {
+    commit_tree_signed(dir, tree, &[parent], message, &[], false)
+}
+
+fn commit_tree_signed(
+    dir: &Path,
+    tree: &str,
+    parents: &[&str],
+    message: &str,
+    env: &[(&str, &str)],
+    sign: bool,
+) -> Res<String> {
     let mut args = vec!["commit-tree".to_string()];
     for p in parents {
         args.push("-p".into());
         args.push((*p).to_string());
     }
-    if opt(dir, &["config", "--bool", "commit.gpgsign"]).as_deref() == Some("true") {
+    if sign {
         match opt(dir, &["config", "user.signingkey"]).filter(|k| !k.is_empty()) {
             Some(k) => args.push(format!("-S{k}")),
             None => args.push("-S".into()),
         }
+    } else {
+        args.push("--no-gpg-sign".into());
     }
     args.extend(["-F", "-", "--end-of-options", tree].map(String::from));
     let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
@@ -3545,6 +3585,372 @@ pub fn tree_with(dir: &Path, common: &Path, base: &str, files: &[(&str, &str)]) 
     })();
     let _ = std::fs::remove_file(&index);
     out
+}
+
+// --- `5w commit`: a commit in a worktree, made for a caller -------------------
+//
+// Git never opens a worktree file here for its content: `commit` opens each one
+// itself, without following a symlink anywhere on its path, and hands git the
+// bytes (`hash-object --stdin --no-filters`) and the index entry (`update-index
+// --index-info`); the commit is written from the index (`write-tree`,
+// `commit-tree`, `update-ref`), which reads no worktree file at all. What git
+// still does in the worktree is list it (`status`, which stats files and may
+// re-read one only to tell whether it changed) and read its attributes. Every
+// such call carries `Shut`: no hook, filter or fsmonitor runs.
+
+/// The hook events a call `5w commit` makes could fire.
+const COMMIT_EVENTS: [&str; 9] = [
+    "pre-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "post-index-change",
+    "reference-transaction",
+    "pre-auto-gc",
+    "post-rewrite",
+    "post-checkout",
+];
+
+/// What every call `5w commit` makes runs with: pathspecs read literally, no
+/// optional index write, a hooks directory that cannot exist, each hook event
+/// switched off (hooks git config defines, `hook.<name>.command`, ignore the
+/// directory), no fsmonitor, and every filter driver git config defines
+/// emptied, so none runs whatever attributes name it.
+pub struct Shut(Vec<String>);
+
+/// What `Shut::every_call` set: arguments every later git call starts with.
+static EVERY_CALL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+impl Shut {
+    pub fn new(dir: &Path) -> Res<Shut> {
+        let mut v: Vec<String> = [
+            "--literal-pathspecs",
+            "--no-optional-locks",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ]
+        .map(String::from)
+        .to_vec();
+        for e in COMMIT_EVENTS {
+            v.extend(["-c".into(), format!("hook.{e}.enabled=false")]);
+        }
+        for name in filter_drivers(dir)? {
+            let Some(name) = String::from_utf8(name.clone())
+                .ok()
+                .filter(|n| !n.contains(['=', '\n', '\0']))
+            else {
+                return Err(format!(
+                    "git config defines the filter driver {}, whose name 5w cannot switch off on git's command line; the owner renames or removes it",
+                    esc_bytes(&name)
+                ));
+            };
+            for k in ["clean", "smudge", "process"] {
+                v.extend(["-c".into(), format!("filter.{name}.{k}=")]);
+            }
+            v.extend(["-c".into(), format!("filter.{name}.required=false")]);
+        }
+        Ok(Shut(v))
+    }
+
+    /// From now on, every git call this run makes carries these settings too,
+    /// not only those handed a `Shut`: the pre-commit check `5w commit` runs
+    /// itself (`lint::run`) makes its own calls in the worktree, and each one
+    /// that reads the index would start `core.fsmonitor`. Pathspecs stay as
+    /// they are: that check reads `:(top)` magic.
+    pub fn every_call(&self) {
+        let v = self.0.iter().filter(|a| *a != "--literal-pathspecs");
+        let _ = EVERY_CALL.set(v.cloned().collect());
+    }
+
+    fn with<'a>(&'a self, args: &[&'a str]) -> Vec<&'a str> {
+        self.0
+            .iter()
+            .map(String::as_str)
+            .chain(args.iter().copied())
+            .collect()
+    }
+
+    fn run(&self, dir: &Path, args: &[&str], input: Option<&[u8]>) -> Res<Vec<u8>> {
+        let (ok, out, err) = raw_bytes(dir, &self.with(args), &[], input)?;
+        if !ok {
+            return Err(format!("git {}: {}", args[0], esc_text(err.trim())));
+        }
+        Ok(out)
+    }
+}
+
+/// `git config -z --name-only --get-regexp <pattern>`: the keys, or none when
+/// git says so (exit 1). Any other failure is an error: a reader of what could
+/// run must not take "could not ask" for "nothing".
+fn config_keys(dir: &Path, pattern: &str) -> Res<Vec<Vec<u8>>> {
+    let args = ["config", "-z", "--name-only", "--get-regexp", pattern];
+    let at = locate(dir)?;
+    let mut c = command_at(&at, &args, &[]);
+    c.stdin(Stdio::null());
+    still_there(&at)?;
+    let o = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    match o.status.code() {
+        Some(0) => Ok(o
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|k| !k.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()),
+        Some(1) => Ok(Vec::new()),
+        _ => Err(format!(
+            "git config --get-regexp {pattern}: {}",
+            esc_text(String::from_utf8_lossy(&o.stderr).trim())
+        )),
+    }
+}
+
+/// The filter drivers git config defines anything for.
+pub fn filter_drivers(dir: &Path) -> Res<Vec<Vec<u8>>> {
+    let mut v: Vec<Vec<u8>> = config_keys(dir, r"^filter\.")?
+        .into_iter()
+        .filter_map(|k| {
+            let k = k.strip_prefix(b"filter.")?;
+            let dot = k.iter().rposition(|b| *b == b'.')?;
+            Some(k[..dot].to_vec())
+        })
+        .collect();
+    v.sort();
+    v.dedup();
+    Ok(v)
+}
+
+/// The hooks git config defines (`hook.<name>.command` / `.event`), by key.
+pub fn config_hooks(dir: &Path) -> Res<Vec<Vec<u8>>> {
+    config_keys(dir, r"^hook\..*\.(command|event)$")
+}
+
+/// The top of the worktree holding `dir`, found as every call finds it
+/// (`locate`); `None` in the git directory itself.
+pub fn worktree_top(dir: &Path) -> Res<Option<PathBuf>> {
+    Ok(locate(dir)?.work_tree)
+}
+
+/// Every change in the worktree at `dir`: `XY <path>` entries, NUL-separated,
+/// untracked files each by name, renames as a deletion and an addition, and a
+/// submodule only by the commit it has checked out (`no_sub_status`).
+pub fn worktree_status(dir: &Path, shut: &Shut) -> Res<Vec<u8>> {
+    shut.run(
+        dir,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+            no_sub_status(dir),
+        ],
+        None,
+    )
+}
+
+/// Every path tracked or untracked-and-not-ignored in the worktree at `dir`,
+/// NUL-separated. Reads the index and the directories, no file's content.
+pub fn worktree_paths(dir: &Path, shut: &Shut) -> Res<Vec<u8>> {
+    shut.run(
+        dir,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+        None,
+    )
+}
+
+/// The `filter` attribute of each path on `paths` (NUL-separated), as
+/// `(path, value)`: `unspecified`, `set`, `unset` or a driver's name.
+pub fn filter_attrs(dir: &Path, shut: &Shut, paths: &[u8]) -> Res<Vec<(Vec<u8>, Vec<u8>)>> {
+    let out = shut.run(dir, &["check-attr", "-z", "--stdin", "filter"], Some(paths))?;
+    let f: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+    Ok(f.as_chunks::<3>()
+        .0
+        .iter()
+        .map(|[path, _, value]| (path.to_vec(), value.to_vec()))
+        .collect())
+}
+
+/// The index of the worktree at `dir`: `<mode> <oid> <stage>\t<path>`, NUL-separated.
+pub fn index_z(dir: &Path, shut: &Shut) -> Res<Vec<u8>> {
+    shut.run(dir, &["ls-files", "-s", "-z"], None)
+}
+
+/// The names staged in the worktree at `dir` against its HEAD, NUL-separated.
+pub fn staged_z(dir: &Path, shut: &Shut) -> Res<Vec<u8>> {
+    shut.run(
+        dir,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+        ],
+        None,
+    )
+}
+
+/// Write what `file` holds as a blob, streamed, as it is: no filter, no
+/// attribute read, no path.
+pub fn hash_file(dir: &Path, shut: &Shut, file: std::fs::File) -> Res<String> {
+    let at = locate(dir)?;
+    let args = ["hash-object", "-w", "--stdin", "--no-filters"];
+    let mut c = command_at(&at, &shut.with(&args), &[]);
+    c.stdin(Stdio::from(file));
+    let (ok, out, err) = run_at(&at, c, None)?;
+    if !ok {
+        return Err(format!("git hash-object: {}", esc_text(err.trim())));
+    }
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// Write `bytes` as a blob, as they are.
+pub fn hash_bytes(dir: &Path, shut: &Shut, bytes: &[u8]) -> Res<String> {
+    let out = shut.run(
+        dir,
+        &["hash-object", "-w", "--stdin", "--no-filters"],
+        Some(bytes),
+    )?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// Set index entries as `input` gives them, `<mode> <oid>\t<path>` NUL-separated
+/// (mode 0 removes the path): no file is read.
+pub fn index_info(dir: &Path, shut: &Shut, input: &[u8]) -> Res<()> {
+    shut.run(dir, &["update-index", "-z", "--index-info"], Some(input))
+        .map(|_| ())
+}
+
+/// The index of the worktree at `dir` written out as a tree.
+pub fn index_tree(dir: &Path, shut: &Shut) -> Res<String> {
+    let out = shut.run(dir, &["write-tree"], None)?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// The ref HEAD of the worktree at `dir` names, one level: not what that ref
+/// names in turn. Read from HEAD itself where git cannot say (older than 2.45).
+pub fn head_one_level(dir: &Path) -> Option<String> {
+    if let Some(r) = opt(dir, &["symbolic-ref", "-q", "--no-recurse", "HEAD"]) {
+        return Some(r);
+    }
+    let head = crate::util::read_nofollow(&locate(dir).ok()?.git_dir.join("HEAD")).ok()?;
+    head.strip_prefix("ref: ")
+        .map(|r| r.trim_end().to_string())
+        .filter(|r| r != "refs/heads/.invalid")
+}
+
+/// Move `refs/heads/<branch>` itself (never a ref it points to) from `old` to
+/// `new`, refused by git if it moved meanwhile. The reflog message is fixed
+/// text, never the caller's: git appends it to the reflog file, and a reflog
+/// path the caller swapped for a link would carry it outside the repository
+/// (`refuse_linked_ref` refuses that, but only before the write).
+pub fn move_branch(
+    dir: &Path,
+    shut: &Shut,
+    branch: &str,
+    new: &str,
+    old: &str,
+    reason: &'static str,
+) -> Res<()> {
+    let name = format!("refs/heads/{branch}");
+    shut.run(
+        dir,
+        &[
+            "update-ref",
+            "--no-deref",
+            "-m",
+            reason,
+            "--end-of-options",
+            &name,
+            new,
+            old,
+        ],
+        None,
+    )
+    .map(|_| ())
+}
+
+/// Refuse a symlink anywhere on the way to the ref `name` (`refs/heads/x`)
+/// under the common git directory `common`, or to its reflog
+/// (`logs/refs/heads/x`), the leaf included: git writes both through any
+/// link it finds there, so a link planted under `refs/heads` would move
+/// another repository's branch, and one under `logs` would append to a file
+/// outside the repository. A leaf that is there but no regular file is refused
+/// too: git would wait on a FIFO forever, with the caller's entries staged. A
+/// missing component ends the walk (git creates it as a directory). Checked
+/// before git writes, so a link put there between the check and the write is
+/// not seen: the README's *Committing from a sandbox* says so. For every ref 5w writes for a caller (#207).
+pub fn refuse_linked_ref(common: &Path, name: &str) -> Res<()> {
+    for rel in [name.to_string(), format!("logs/{name}")] {
+        let leaf = Path::new(&rel).components().count().saturating_sub(1);
+        let mut at = common.to_path_buf();
+        for (i, c) in Path::new(&rel).components().enumerate() {
+            let std::path::Component::Normal(c) = c else {
+                return Err(format!("{} is not a plain ref name", esc_text(name)));
+            };
+            at.push(c);
+            match at.symlink_metadata() {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(format!(
+                        "{} is a symlink; 5w writes a ref and its reflog only through real directories — replace the link with what it points at, then run again",
+                        esc_path(&at)
+                    ));
+                }
+                Ok(m) if i == leaf && !m.file_type().is_file() => {
+                    return Err(format!(
+                        "{} is not a regular file (a FIFO, socket, device or directory); remove it, then run again",
+                        esc_path(&at)
+                    ));
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a symlink as the object store under `common`, or as anything directly
+/// in it: the `objects/<xx>` fan-out directories git writes loose objects to,
+/// and `pack`, where a blob over `core.bigFileThreshold` is streamed instead.
+/// Through a link, a blob of the caller's would be written outside the
+/// repository. Check-then-use, as `refuse_linked_ref`.
+pub fn refuse_linked_objects(common: &Path) -> Res<()> {
+    let objects = common.join("objects");
+    let link = |p: &Path| {
+        format!(
+            "{} is a symlink; 5w writes objects only through real directories — replace the link with what it points at, then run again",
+            esc_path(p)
+        )
+    };
+    let m = objects
+        .symlink_metadata()
+        .map_err(|e| format!("{}: {e}", esc_path(&objects)))?;
+    if m.file_type().is_symlink() {
+        return Err(link(&objects));
+    }
+    let dir = std::fs::read_dir(&objects).map_err(|e| format!("{}: {e}", esc_path(&objects)))?;
+    for e in dir {
+        let e = e.map_err(|e| format!("{}: {e}", esc_path(&objects)))?;
+        if e.file_type().is_ok_and(|t| t.is_symlink()) {
+            return Err(link(&e.path()));
+        }
+    }
+    Ok(())
 }
 
 /// The version-control system's own version line, for a bug report; a fixed

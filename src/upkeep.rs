@@ -204,6 +204,12 @@ impl HookAt {
         Ok(HookAt { path, root })
     }
 
+    /// In the owner's place (`<common>/hooks`, or outside every checkout and
+    /// the git directory): a hook there is one no caller wrote.
+    pub fn owners(&self) -> bool {
+        self.root.is_none()
+    }
+
     /// The hook's place for reading and writing: below the resolved root, so
     /// no link above it is followed a second time.
     pub fn real(&self) -> PathBuf {

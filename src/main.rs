@@ -1,5 +1,6 @@
 mod audit;
 mod ci;
+mod commit;
 mod config;
 mod git;
 mod lint;
@@ -59,7 +60,10 @@ fn main() {
     if no_color {
         util::NO_COLOR_FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let reporting = args.first().is_some_and(|a| a == "report");
+    // Recording a failure finds the repository where the caller stands: not
+    // for a `commit` the gate refuses, which must run no git at all.
+    let reporting = args.first().is_some_and(|a| a == "report")
+        || (args.first().is_some_and(|a| a == "commit") && commit::gate().is_err());
     if let Err(e) = dispatch(args.clone()) {
         if !reporting {
             report::record_failure(&args, &e);
@@ -124,6 +128,7 @@ fn dispatch(args: Vec<String>) -> Res<()> {
         && cmd != "ci"
         && cmd != "report"
         && cmd != "audit"
+        && cmd != "commit"
     {
         println!(
             "{}",
@@ -144,6 +149,12 @@ fn dispatch(args: Vec<String>) -> Res<()> {
     }
     if cmd == "self-update" {
         return upkeep::self_update(rest);
+    }
+    // Help, or refused unless hardened, before any git runs where the caller stands.
+    if cmd == "commit"
+        && let Some(r) = commit::before_repo(rest)
+    {
+        return r;
     }
     git::check_env()?;
     // `ci` judges pushes on a server: one whose trunk config broke must still
@@ -192,6 +203,7 @@ fn run_command(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
         "ci" => ci::run(repo, rest),
         "hook" => lint::hook(repo, rest),
         "update-files" => upkeep::update_files(repo, rest),
+        "commit" => commit::run(repo, rest),
         _ => tasks::run(repo, cmd, rest),
     }
 }

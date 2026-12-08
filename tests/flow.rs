@@ -15,6 +15,8 @@ mod audit;
 mod ci;
 #[path = "flow/cli.rs"]
 mod cli;
+#[path = "flow/commit.rs"]
+mod commit;
 #[path = "flow/config.rs"]
 mod config;
 #[path = "flow/economy.rs"]
