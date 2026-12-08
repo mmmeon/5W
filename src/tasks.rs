@@ -1002,7 +1002,7 @@ fn cited_docs(root: &Path, cfg: &crate::config::Config, area: Option<&str>) -> V
         .context_docs
         .iter()
         .filter_map(|d| resolve_doc(root, d, area))
-        .filter(|f| inside(root, f))
+        .filter(|f| inside(root, f) && root.join(f).is_file())
         .collect();
     if let Some(a) = area {
         for d in &cfg.area_docs {
@@ -1213,8 +1213,12 @@ fn doctor(repo: &Repo) -> Res<()> {
 /// One note per `delegate.context` entry that names no file (an entry ending
 /// `/`: no directory) in the checkout, which briefs leave out. Missing and
 /// leading out of the checkout read alike (`util::resolved_inside`), so the note
-/// never tells whether a path outside exists.
+/// never tells whether a path outside exists. None in a bare repository, which
+/// has no checkout.
 fn missing_context_notes(repo: &Repo) -> Vec<String> {
+    if repo.bare {
+        return vec![];
+    }
     repo.cfg
         .context_docs
         .iter()

@@ -291,6 +291,34 @@ fn a_config_linked_outside_the_checkout_is_never_read() {
     r.ok(&r.main, &["ready"]);
 }
 
+/// A trunk that tracks the config as a link has no copy to restore: its
+/// `git checkout` would only bring the link back.
+#[test]
+fn a_config_the_trunk_tracks_as_a_link_is_not_checked_out_again() {
+    let r = Repo::new("config-trunk-linked");
+    let path = r.main.join(".5w.toml");
+    let cfg = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(r.main.join("real.toml"), &cfg).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("real.toml", &path).unwrap();
+    r.git(&r.main, &["add", ".5w.toml", "real.toml"]);
+    r.git(
+        &r.main,
+        &["commit", "-qm", "config is a link", "--no-verify"],
+    );
+    let err = r.refuses(&r.main, &["ready"]);
+    assert!(
+        err.contains(".5w.toml is a symlink; 5w does not read through one — remove it (`rm ")
+            && err.contains("and put the file itself there"),
+        "{err}"
+    );
+    assert!(!err.contains("checkout"), "{err}");
+    follow_fix_in(&r, &r.main, &err);
+    assert!(!path.is_symlink());
+    std::fs::write(&path, &cfg).unwrap();
+    r.ok(&r.main, &["ready"]);
+}
+
 #[test]
 fn a_fifo_device_or_oversized_config_is_refused_not_read() {
     let r = Repo::new("config-fifo");
@@ -349,6 +377,14 @@ fn a_config_error_escapes_and_cuts_what_it_echoes() {
         (
             format!("{cfg}\n[lanes.x]\nkind = \"{long}\"\n"),
             "kind must be agent, restricted, manual or decision, not \"vvvv",
+        ),
+        (
+            format!("{cfg}\n[lanes]\n\"\\u001b[2J{long}\" = 1\n"),
+            "bad lane key lanes.\\x1b[2Jvvvv",
+        ),
+        (
+            format!("{cfg}\n[lanes]\n\"\\u001b[2J{long}.kind\" = \"agent\"\n"),
+            "lane names are lowercase letters: \\x1b[2Jvvvv",
         ),
     ] {
         std::fs::write(r.main.join(".5w.toml"), &text).unwrap();
