@@ -123,8 +123,9 @@ cannot read (an unreadable file is not taken for one that sets nothing); and a
 only `.git/config` may let the caller create it; 5w cannot ask git whether the extension is on
 without git reading it, so any content refuses it, unread. An empty regular file is accepted: a
 sandbox that protects the path (as it should) mounts an empty read-only stub over it, which leaves
-an empty file behind. Hardened mode does not support settings in the main git directory's
-`config.worktree`: move them into `.git/config` and empty or remove the file, and use sparse
+an empty file behind. The check is made once, when 5w starts: it catches a file already there, not
+one created during the run, so the sandbox must protect the path. Hardened mode does not support
+settings in the main git directory's `config.worktree`: move them into `.git/config` and empty or remove the file, and use sparse
 checkouts in linked worktrees, whose `.git/worktrees/<id>/config.worktree` is under the protected
 `.git`.
 
