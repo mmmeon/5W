@@ -452,9 +452,12 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
         .iter()
         .map(|(kind, h)| {
             format!(
-                "the {kind} hook {} is from an older 5w and cannot be written here: left as it is; whoever can write it runs `{} hook install`",
+                "the {kind} hook {} is from an older 5w and cannot be written here: left as it is; whoever can write it runs `{}`",
                 h.path.display(),
-                repo.cfg.cmd_tasks
+                crate::writable::command_line(
+                    &repo.cfg.cmd_tasks,
+                    &["hook".into(), "install".into(), kind.to_string()]
+                )
             )
         })
         .collect();
