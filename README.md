@@ -1238,6 +1238,25 @@ gitignored: refusing would block a worktree for a missing ignore rule, while the
 set `worktrees.install` (hardened: `git config 5w.install`, run only confined or at a terminal,
 above) to run a real install per worktree.
 
+`wt link [<branch>|<path>]` and `wt install [<branch>|<path>]` act in a worktree: the one the branch
+has, the path named, or (with neither) the one holding the current directory. The destination must
+be the top of a worktree git records for this repository, matched by its real path against git's
+own records (so a recorded path that now leads through a symlink, a worktree of another repository,
+or any other directory matches nothing), and never the primary checkout; hardened, it must also sit
+under the worktree root. Anything else is refused in one line naming `5w wt ls` and `5w wt link
+<branch>`: called by a sandboxed agent, an unsandboxed 5w told to link into `~/.local/bin` would
+otherwise plant on PATH whatever the checkout holds. Unhardened, a worktree made by hand outside the
+root still takes links — the root then comes from the checkout, which proves nothing, and git's
+record is what stops the exploit. A link pattern with a `..` component is refused in one line (by
+`wt new` and `wt add` before the branch is made); a leading `/` anchors a pattern at the checkout's
+top, as in `.gitignore`, so an absolute path never reaches outside it. Hardened, a directory in the
+checkout that resolves outside it (a symlink) is not looked into: listing it, an unsandboxed 5w
+would show the caller names its sandbox hides (the link itself would grant nothing: reading through
+it is still the sandbox's to allow). Inside the worktree, the directories above a link are made or
+passed a component at a time without following a symlink: a link whose parent is a symlink or a
+file is skipped with a note, unless it is a link an earlier pattern made to that directory, and
+anything already at a link's own path, a symlink included, is left as it is, never followed.
+
 `wt rm` (and the removal at the end of `ship`, and `wt prune`) takes a worktree holding checked-out submodules, which
 git itself refuses to remove: it checks first, recursively into nested submodules (named `sub/inner`), that each submodule has no uncommitted or untracked
 files and no commit that no remote-tracking ref holds (the gitlink the branch records does not count,

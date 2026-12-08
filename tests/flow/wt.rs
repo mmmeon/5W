@@ -583,6 +583,234 @@ fn wt_new_reads_a_worktree_inside_the_checkout_as_its_own() {
     assert!(err.contains("not gitignored: .cache"), "{err}");
 }
 
+/// Whether `dir` holds nothing (or is not there).
+fn empty_dir(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).map_or(true, |mut d| d.next().is_none())
+}
+
+#[test]
+fn wt_link_and_install_refuse_a_destination_that_is_not_a_worktree_of_this_repository() {
+    let r = Repo::new("linkdest");
+    commit_worktrees_settings(&r, "install = \"touch ran\"");
+    // A file named for a command on PATH, listed to link.
+    std::fs::write(r.main.join("git"), "#!/bin/sh\n").unwrap();
+    std::fs::write(r.main.join(".worktree-links"), "git\n").unwrap();
+    let bin = r.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // A worktree of another repository.
+    let other = Repo::new("linkdest-other");
+    other.ok(&other.main, &["wt", "new", "core/o"]);
+    let theirs = other.wt("core/o");
+    // A worktree of this one whose path now leads elsewhere.
+    r.ok(&r.main, &["wt", "new", "core/s"]);
+    let swapped = r.wt("core/s");
+    let elsewhere = r.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    swap_for_link(&swapped, &elsewhere);
+    for (dest, why) in [
+        (&bin, "is not the top of a worktree of this repository"),
+        (&r.main, "is the primary checkout"),
+        (&theirs, "is not the top of a worktree of this repository"),
+        (&swapped, "is not the top of a worktree of this repository"),
+        (
+            &elsewhere,
+            "is not the top of a worktree of this repository",
+        ),
+    ] {
+        for cmd in ["link", "install"] {
+            let args = ["wt", cmd, dest.to_str().unwrap()];
+            let err = r.refuses(&r.main, &args);
+            assert!(
+                err.contains(why)
+                    && err.contains("`5w wt ls` lists them")
+                    && err.contains(&format!("`5w wt {cmd} <branch>`")),
+                "{args:?}: {err}"
+            );
+        }
+    }
+    assert!(empty_dir(&bin) && empty_dir(&elsewhere));
+    assert!(!r.main.join("ran").exists());
+    assert!(!theirs.join("git").exists() && !theirs.join("ran").exists());
+    // Honest use links as before: `wt new`, `wt add`, and `wt link` by branch or path.
+    r.ok(&r.main, &["wt", "new", "core/x"]);
+    let x = r.wt("core/x");
+    assert!(x.join("git").symlink_metadata().is_ok());
+    r.git(&r.main, &["branch", "core/y"]);
+    r.ok(&r.main, &["wt", "add", "core/y"]);
+    assert!(r.wt("core/y").join("git").symlink_metadata().is_ok());
+    std::fs::remove_file(x.join("git")).unwrap();
+    let out = r.ok(&r.main, &["wt", "link", "core/x"]);
+    assert!(out.contains("linked 1 artifact"), "{out}");
+    std::fs::remove_file(x.join("git")).unwrap();
+    std::fs::create_dir_all(x.join("sub")).unwrap();
+    // From a directory inside the worktree, the worktree's top.
+    let out = r.ok(&x.join("sub"), &["wt", "link"]);
+    assert!(out.contains("linked 1 artifact"), "{out}");
+    assert_eq!(
+        std::fs::read_link(x.join("git")).unwrap(),
+        r.main.join("git")
+    );
+    r.ok(&r.main, &["wt", "link", x.to_str().unwrap()]);
+}
+
+#[test]
+fn wt_link_refuses_a_pattern_that_climbs_out_of_the_checkout() {
+    let r = Repo::new("linkclimb");
+    std::fs::write(r.main.join(".env"), "x\n").unwrap();
+    r.ok(&r.main, &["wt", "new", "core/x"]);
+    let x = r.wt("core/x");
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret"), "s\n").unwrap();
+    std::fs::write(r.main.join(".worktree-links"), "../outside/secret\n").unwrap();
+    let err = r.refuses(&r.main, &["wt", "link", "core/x"]);
+    assert!(
+        err.contains("link pattern ../outside/secret has a `..` component")
+            && err.contains("remove it from .worktree-links"),
+        "{err}"
+    );
+    // Linked at the same path inside the worktree: beside it, in the worktree root.
+    assert!(!x.join("../outside").exists() && !x.join("secret").exists());
+    // Refused before a branch or worktree is made.
+    r.refuses(&r.main, &["wt", "new", "core/y"]);
+    assert!(!r.git(&r.main, &["branch", "--list"]).contains("core/y"));
+    r.git(&r.main, &["branch", "core/z"]);
+    r.refuses(&r.main, &["wt", "add", "core/z"]);
+    assert!(
+        r.fails(&r.main, &["wt", "path", "core/z"])
+            .contains("no worktree")
+    );
+    // An absolute pattern is anchored at the checkout, as in `.gitignore`: it
+    // matches the outside file by no path, and `/.env` is the checkout's `.env`.
+    let abs = outside.join("secret");
+    std::fs::write(
+        r.main.join(".worktree-links"),
+        format!("{}\n/.env\n", abs.display()),
+    )
+    .unwrap();
+    let out = r.ok(&r.main, &["wt", "link", "core/x"]);
+    assert!(
+        out.contains(&format!("no match for {}", abs.display())),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_link(x.join(".env")).unwrap(),
+        r.main.join(".env")
+    );
+    assert!(!x.join(abs.strip_prefix("/").unwrap()).exists());
+}
+
+#[test]
+fn wt_link_never_writes_through_a_symlink_in_the_worktree() {
+    let r = Repo::new("linkthrough");
+    r.ok(&r.main, &["wt", "new", "core/x"]);
+    let x = r.wt("core/x");
+    std::fs::create_dir_all(r.main.join("cache/deep")).unwrap();
+    std::fs::write(r.main.join("cache/a"), "a\n").unwrap();
+    std::fs::write(r.main.join("cache/deep/b"), "b\n").unwrap();
+    std::fs::write(r.main.join("conf"), "c\n").unwrap();
+    std::fs::write(
+        r.main.join(".worktree-links"),
+        "cache/a\ncache/deep/b\nconf\n",
+    )
+    .unwrap();
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    // A parent of a link, and a link's own path, each a symlink out of the worktree.
+    std::os::unix::fs::symlink(&outside, x.join("cache")).unwrap();
+    std::os::unix::fs::symlink(outside.join("conf"), x.join("conf")).unwrap();
+    let o = r.cli(&r.main, &["wt", "link", "core/x"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(
+        err.contains("not linking cache/a: cache in the worktree is a symlink"),
+        "{err}"
+    );
+    assert!(empty_dir(&outside), "{err}");
+    assert_eq!(
+        std::fs::read_link(x.join("conf")).unwrap(),
+        outside.join("conf")
+    );
+    // A link an earlier pattern made to the directory itself is no obstacle.
+    std::fs::remove_file(x.join("cache")).unwrap();
+    std::fs::remove_file(x.join("conf")).unwrap();
+    std::fs::write(r.main.join(".worktree-links"), "cache\ncache/a\nconf\n").unwrap();
+    let o = r.cli(&r.main, &["wt", "link", "core/x"]);
+    let (out, err) = (
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr),
+    );
+    assert!(o.status.success() && !err.contains("not linking"), "{err}");
+    assert!(
+        out.contains("linked 2 artifact(s), 1 already present"),
+        "{out}"
+    );
+}
+
+#[test]
+fn hardened_wt_link_keeps_to_the_worktree_root_and_out_of_symlinked_sources() {
+    let r = Repo::new("hardlinkdest");
+    std::fs::write(r.main.join("tool"), "t\n").unwrap();
+    // A directory in the checkout that is a symlink out of it.
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("id"), "k\n").unwrap();
+    std::os::unix::fs::symlink(&outside, r.main.join("secrets")).unwrap();
+    std::fs::write(
+        r.main.join(".worktree-links"),
+        "tool\nsecrets/*\nsecrets/id\n",
+    )
+    .unwrap();
+    // A worktree git records, made by hand outside the worktree root.
+    let by_hand = r.root.join("by-hand");
+    r.git(
+        &r.main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "core/h",
+            by_hand.to_str().unwrap(),
+        ],
+    );
+    // Not hardened: it may be linked into, and the symlinked directory is followed.
+    let out = r.ok(&r.main, &["wt", "link", "core/h"]);
+    assert!(
+        out.contains("linked 2 artifact(s), 1 already present"),
+        "{out}"
+    );
+    assert!(by_hand.join("secrets/id").symlink_metadata().is_ok());
+    std::fs::remove_file(by_hand.join("tool")).unwrap();
+    std::fs::remove_dir_all(by_hand.join("secrets")).unwrap();
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    r.git(&r.main, &["config", "--add", "5w.link", "tool"]);
+    r.git(&r.main, &["config", "--add", "5w.link", "secrets/*"]);
+    r.git(&r.main, &["config", "--add", "5w.link", "secrets/id"]);
+    for cmd in ["link", "install"] {
+        let err = r.refuses(&r.main, &["wt", cmd, "core/h"]);
+        assert!(
+            err.contains("is not under the worktree root")
+                && err.contains(&format!("`5w wt {cmd} <branch>`")),
+            "{err}"
+        );
+    }
+    assert!(empty_dir(&by_hand.join("secrets")) && !by_hand.join("tool").exists());
+    // Under the root it links, but nothing through the symlink out of the checkout.
+    r.ok(&r.main, &["wt", "new", "core/x"]);
+    let x = r.wt("core/x");
+    std::fs::remove_file(x.join("tool")).unwrap();
+    let o = r.cli(&r.main, &["wt", "link", "core/x"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(
+        err.contains("not linking through secrets: it leads out of the checkout"),
+        "{err}"
+    );
+    assert!(x.join("tool").symlink_metadata().is_ok());
+    assert!(!x.join("secrets").exists(), "{err}");
+}
+
 /// `.5w.toml` with `extra` added to its `[worktrees]` table, committed on the trunk.
 fn commit_worktrees_settings(r: &Repo, extra: &str) {
     let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
