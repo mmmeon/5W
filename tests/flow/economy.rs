@@ -337,6 +337,41 @@ fn a_brief_never_tells_whether_a_path_outside_exists() {
 }
 
 #[test]
+fn doctor_notes_a_context_doc_briefs_leave_out_alike_whether_missing_or_outside() {
+    let r = Repo::new("context-missing");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        &cfg.replace(
+            "context = []",
+            "context = [\"docs/x.md\", \"docs/z.md\", \"docs/y.md\", \"plan/\"]",
+        ),
+    );
+    std::fs::create_dir_all(r.main.join("docs")).unwrap();
+    std::fs::write(r.main.join("docs/y.md"), "# y\n").unwrap();
+    let probe = r.root.join("probe.md");
+    std::os::unix::fs::symlink(&probe, r.main.join("docs/x.md")).unwrap();
+    let note = |d: &str, what: &str| {
+        format!(
+            "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it), so briefs leave it out"
+        )
+    };
+    let absent = r.ok(&r.main, &["doctor"]);
+    for (d, what) in [
+        ("docs/x.md", "file"),
+        ("docs/z.md", "file"),
+        ("plan/", "directory"),
+    ] {
+        assert!(absent.contains(&note(d, what)), "{d}: {absent}");
+    }
+    assert!(!absent.contains("lists docs/y.md"), "{absent}");
+    // The link's target there or not, doctor says the same.
+    std::fs::write(&probe, "# 1 SECRET heading\n").unwrap();
+    assert_eq!(r.ok(&r.main, &["doctor"]), absent);
+}
+
+#[test]
 fn a_doc_link_inside_the_checkout_is_still_cited() {
     let r = Repo::new("refs-inside-link");
     std::fs::write(r.main.join("README.md"), "# 1 here\n").unwrap();

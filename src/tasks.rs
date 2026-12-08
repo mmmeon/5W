@@ -990,13 +990,9 @@ fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
 /// Whether a brief may cite `rel` in `root`: a path inside it by its text and,
 /// where it exists, where it leads, so no brief reads or names a file outside.
 fn inside(root: &Path, rel: &str) -> bool {
-    crate::util::stays_inside(rel)
-        && match (root.join(rel).canonicalize(), root.canonicalize()) {
-            (Ok(p), Ok(r)) => p.starts_with(r),
-            // Not there, or a link to nothing: not cited, so a brief never
-            // tells whether a path outside exists.
-            (Err(_), _) | (Ok(_), Err(_)) => false,
-        }
+    // Not there, or a link to nothing, reads as outside: not cited, so a
+    // brief never tells whether a path outside exists.
+    crate::util::resolved_inside(root, rel).is_some()
 }
 
 /// The docs a brief for a task in `area` cites whole, resolved against `root`:
@@ -1212,6 +1208,28 @@ fn doctor(repo: &Repo) -> Res<()> {
     } else {
         bail!("{} problem(s)", d.problems.len())
     }
+}
+
+/// One note per `delegate.context` entry that names no file (an entry ending
+/// `/`: no directory) in the checkout, which briefs leave out. Missing and
+/// leading out of the checkout read alike (`util::resolved_inside`), so the note
+/// never tells whether a path outside exists.
+fn missing_context_notes(repo: &Repo) -> Vec<String> {
+    repo.cfg
+        .context_docs
+        .iter()
+        .filter(|d| {
+            let dir = d.ends_with('/');
+            !crate::util::resolved_inside(&repo.primary, d.trim_end_matches('/'))
+                .is_some_and(|p| if dir { p.is_dir() } else { p.is_file() })
+        })
+        .map(|d| {
+            let what = if d.ends_with('/') { "directory" } else { "file" };
+            format!(
+                "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it), so briefs leave it out — fix the path or drop it"
+            )
+        })
+        .collect()
 }
 
 /// One note per doc that briefs cite whole (`delegate.context`, and the area docs
@@ -1510,6 +1528,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::wt::stack_notes(repo));
     notes.extend(crate::wt::moved_note(repo));
     notes.extend(heavy_doc_notes(repo, &tasks));
+    notes.extend(missing_context_notes(repo));
     notes.extend(section_notes(repo, &tasks));
     if long > 0 {
         notes.push(format!(

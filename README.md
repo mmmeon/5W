@@ -1044,8 +1044,10 @@ The queue is read by agents, so every read is priced in tokens.
   rebase main in its worktree first`. A brief cites nothing outside the checkout: a citation in a
   task's text that is absolute, holds `..`, or leads out through a symlink is left out, and so is a
   doc that is not there (a link to nothing too), so a brief never tells whether a path outside
-  exists. A cited doc is resolved once and read at that path as a regular file, never through a link
-  swapped in meanwhile.
+  exists; `doctor` notes a `delegate.context` entry left out so, in the same words either way. A
+  cited doc is resolved once and read at that path as a regular file of at most 32 MB, so a link
+  swapped in for the file meanwhile is not followed. The directories on the way are checked only in
+  that resolving: one swapped for a link during the run is still followed.
 - **Help is per command.** `5w <command> --help` prints that command's entry from the listing (and
   the `filters`, `out` or `ids` line it refers to), not the whole listing; bare `5w --help` prints
   all of it, ending with a `docs` line linking this README on the web (the `repository` field in
@@ -1450,17 +1452,19 @@ record and each report without following a symlink in its place. The queue and a
 and `update-files`' files, the lock, the failure record and the reports are never written through
 a symlink in the file's place either: those paths may be written by whoever runs 5w, which can run
 with more reach. Nor are the queue, the archive, `.5w.toml`, the links file and `PROTOCOL.md` read
-through one, in the file's place or on the way to it: 5w would print what it read there (as rows,
-as `bad value`, as `no match for`), and that may be a file its caller cannot read. Each must be a
-regular file in real directories; a file the owner keeps elsewhere on purpose and links in is
-refused in one line naming the fix: for the queue or archive the `rm` and `git checkout` (or, for a
-link the trunk tracks, the `git rm` and copy) above, for the others a `cp` and `mv` that put the
-file itself in the link's place. A FIFO or device in place of
+through one in the file's place: 5w would print what it read there (as rows, as `bad value`, as
+`no match for`), and that may be a file its caller cannot read. Each must be a regular file in real
+directories; a file the owner keeps elsewhere on purpose and links in is refused in one line naming
+the fix: for the queue or archive the `rm` and `git checkout` (or, for a link the trunk tracks, the
+`git rm` and copy) above, for the others the link's `rm` and, where the trunk has the file, a `git
+checkout` of it from there — never a copy through the link, which would bring what it points at
+into the checkout. The directories on the way are checked once, before the read, so a directory
+swapped for a link during the run is still followed. A FIFO or device in place of
 any of them, the lock, the failure record or the missed-archive marker is refused before it is
 opened (`rm` it), rather than waited on; only a swap in the instant between that check and the
-open can still make 5w wait. None is read past a size no honest one reaches: 32 MB for the queue
-and archive, 1 MB for `.5w.toml`, the links file and `PROTOCOL.md`, 16 MB for a report or the
-failure record; a larger one is refused. What an error quotes from them is escaped and cut short. The hooks follow the same rule wherever
+open can still make 5w wait. None is read past a size no honest one reaches: 32 MB for the queue,
+the archive and a doc a brief cites, 1 MB for `.5w.toml`, the links file and `PROTOCOL.md`, 16 MB
+for a report or the failure record; a larger one is refused. What an error quotes from them is escaped and cut short. The hooks follow the same rule wherever
 `core.hooksPath` puts them inside a checkout, a worktree or the git directory but not in its
 `hooks` (`.githooks`, `.husky`, `.git/5w`): `hook install` and `uninstall` refuse a symlink at the
 hook or on the way to it from the root, and `update-files` leaves such a hook as it is, which

@@ -1395,7 +1395,7 @@ fn doctor_names_a_cited_doc_over_the_size_limit_and_only_that() {
     assert!(out.contains("ara/README.md is 3 KB"), "{out}");
     assert!(!out.contains("DESIGN.md"), "{out}");
     assert!(
-        !out.contains("OTHER.md") && !out.contains("GONE.md"),
+        !out.contains("OTHER.md") && !out.contains("GONE.md is"),
         "{out}"
     );
 

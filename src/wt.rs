@@ -823,12 +823,17 @@ fn patterns(repo: &Repo) -> Vec<String> {
         Some(_) => git::config_all(&repo.primary, "5w.link"),
         // Only a regular file in real directories: each line comes back as
         // `no match for <line>`, so a link here would print what it points at.
-        None => crate::util::read_in(&repo.primary, &repo.cfg.links_file, crate::util::SMALL_CAP)
-            .unwrap_or_else(|e| {
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| eprintln!("wt: no links: {e}"));
-                None
-            }),
+        None => crate::util::read_in(
+            &repo.primary,
+            &repo.cfg.links_file,
+            crate::util::SMALL_CAP,
+            Some(&repo.trunk),
+        )
+        .unwrap_or_else(|e| {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| eprintln!("wt: no links: {e}"));
+            None
+        }),
     };
     s.as_deref().map(pattern_lines).unwrap_or_default()
 }
@@ -942,7 +947,7 @@ pub fn moved_note(repo: &Repo) -> Option<String> {
     let file = git::hardened()?;
     let p = &repo.primary;
     let unset = |k: &str| git::config_all(p, k).is_none_or(|v| v.trim().is_empty());
-    let links = crate::util::read_in(p, &repo.cfg.links_file, crate::util::SMALL_CAP)
+    let links = crate::util::read_in(p, &repo.cfg.links_file, crate::util::SMALL_CAP, None)
         .ok()
         .flatten()
         .is_some_and(|s| !pattern_lines(&s).is_empty());
