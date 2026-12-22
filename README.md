@@ -584,8 +584,10 @@ queue commits, rebases, and verifies the change again afterwards as `--sync` doe
 it still refuses and names `--sync`: that replay is one to ask for.
 
 **Removing a worktree deletes its gitignored files**, so ship lists them and refuses — an
-extraction's output or a local database dies silently otherwise. Symlinks `wt` made and anything
-named in `worktrees.disposable` (default `node_modules`, `target`, `.next`) are exempt;
+extraction's output or a local database dies silently otherwise. Symlinks `wt` made and anything in
+a directory `worktrees.disposable` names (default `node_modules`, `target`, `.next`) are exempt: a
+bare name is a directory of that name at any depth, an entry with a slash (`app/build`) one path
+from the worktree's root. A file so named, or a sibling like `app/build2`, is still listed.
 `--discard-ignored` accepts the loss.
 
 **The trunk moves first.** The fast-forward to what lands happens before the worktree is removed or

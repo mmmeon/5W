@@ -815,20 +815,36 @@ fn compose(p: &std::path::Path, base: &str, tip: &str) -> Res<String> {
 }
 
 /// Gitignored files in a worktree that removing it would delete: not the
-/// symlinks `wt` made, not anything under a `worktrees.disposable` name.
+/// symlinks `wt` made, not anything in a `worktrees.disposable` directory.
 pub fn ignored_files(repo: &Repo, w: &std::path::Path) -> Res<Vec<String>> {
     let out = git::status_with_ignored(w)?;
     Ok(out
         .lines()
         .filter_map(|l| l.strip_prefix("!! "))
-        .filter(|f| {
-            let first = f.trim_end_matches('/').split('/').next().unwrap_or("");
-            let last = f.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-            !repo.cfg.disposable.iter().any(|d| d == first || d == last)
-        })
+        .filter(|f| !repo.cfg.disposable.iter().any(|d| in_disposable(d, f)))
         .filter(|f| !w.join(f.trim_end_matches('/')).is_symlink())
         .map(String::from)
         .collect())
+}
+
+/// Whether `path`, as git status lists it (a directory ends in `/`), is in the
+/// directory a `worktrees.disposable` entry names: a bare name at any depth, an
+/// entry with a slash from the worktree's root. Whole components only, and a
+/// file is never the directory: `build` covers neither a file `build` nor
+/// `build2/`.
+fn in_disposable(entry: &str, path: &str) -> bool {
+    let entry = entry.trim_end_matches('/');
+    let Some((dirs, _)) = path.rsplit_once('/') else {
+        return false;
+    };
+    let mut dirs = dirs.split('/');
+    if entry.is_empty() {
+        false
+    } else if entry.contains('/') {
+        entry.split('/').all(|e| dirs.next() == Some(e))
+    } else {
+        dirs.any(|d| d == entry)
+    }
 }
 
 /// How `verify_reviewed` runs: `force` notes what it would otherwise refuse,

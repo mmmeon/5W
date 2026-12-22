@@ -55,7 +55,8 @@ kind = "decision"
 links_file = ".worktree-links"
 # install = "pnpm install --prefer-offline"
 # install_marker = "pnpm-lock.yaml"
-# Gitignored names ship may delete with a worktree without asking.
+# Gitignored directories ship may delete with a worktree without asking: a bare name at any
+# depth, an entry with a slash ("app/build") from the worktree's root.
 # disposable = ["node_modules", "target", ".next"]
 
 [delegate]
