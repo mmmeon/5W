@@ -91,7 +91,8 @@ submit, a rejection and a re-submit move no branch and cost no queue commit.
   `refs/5w/review/<id>` with the branch.
 - The file, not the ref, says whether a task is closed: a `[x]` row is closed whatever a ref left
   live beside it holds, and the accept never writes an event. Anything else takes its state, `branch:`, `submitted:`
-  and `rework:` from the ref's last event, and from the row itself when there is no ref.
+  and `rework:` from the ref's last event, and from the row itself when there is no ref. After a
+  reject, a `branch:` the row names wins over the event's: that is how a task moves to another branch.
 - A ref naming no row in `TASKS.md` or `DONE.md` is a review nobody can answer; `5w doctor` says so.
 
 ## Commits
