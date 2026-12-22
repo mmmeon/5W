@@ -469,7 +469,8 @@ cannot be changed without reopening it — otherwise a closure could be pointed 
 saw. The one exception is a **re-accept**: `accept <id> --at <commit>` on a row closed `via:review`
 whose change has not landed (its branch still there and off the trunk, the row not archived) moves
 only `reviewed:` and `submitted:` to the commit you read, in one `accept` commit — what a changed
-branch costs instead of reopen, submit, accept (#153). Field values are validated
+branch costs instead of reopen, submit, accept (#153). A worker who submits such a row again is
+refused with that command, which is the reviewer's to run. Field values are validated
 (branch names by `git check-ref-format`, no whitespace or control characters), so no value can
 write a second line into the file.
 

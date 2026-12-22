@@ -1877,6 +1877,15 @@ fn submit(repo: &Repo, args: &[String]) -> Res<()> {
     let q = Q::load(repo)?;
     let t = q.get(id)?;
     if t.state == State::Done {
+        // Accepted, not landed: what a changed branch needs is a second read.
+        if let Some(b) = &t.branch
+            && reaccept_allowed(repo, &q, t).is_ok()
+        {
+            bail!(
+                "#{id} is closed: accepted, not landed yet — if {b} changed since, the reviewer reads it again and runs `{} accept {id} --at {b}`",
+                repo.cfg.cmd_tasks
+            );
+        }
         bail!("#{id} is closed");
     }
     let branch = match (args.get(1), &t.branch) {
