@@ -435,6 +435,56 @@ fn accept_at_refuses_a_closed_row_that_landed_or_was_not_reviewed() {
     assert!(err.contains("already closed"), "{err}");
 }
 
+/// #210: a rejected branch its task moved off is still a rejected branch, with
+/// `require_task` off too: while the new branch is open, submitted, itself sent
+/// back, and once the task has closed and been archived.
+#[test]
+fn a_rejected_branch_stays_refused_after_its_task_moves() {
+    let r = Repo::new("rejectedstays");
+    r.ok(&r.main, &["add", "x"]);
+    r.ok(&r.main, &["wt", "new", "app/one"]);
+    r.commit_in(&r.wt("app/one"), "bad", "1\n");
+    r.ok(&r.main, &["submit", "1", "app/one"]);
+    r.ok(&r.main, &["reject", "1", "redo"]);
+    let refused = |old: &str, now: &str| {
+        let before = r.git(&r.main, &["rev-parse", "main"]);
+        let err = r.refuses(&r.main, &["ship", old]);
+        assert!(
+            err.contains(&format!("{old} was rejected for #1"))
+                && err.contains(&format!("now names {now}")),
+            "{err}"
+        );
+        assert_eq!(r.git(&r.main, &["rev-parse", "main"]), before);
+    };
+    for b in ["app/two", "app/three"] {
+        r.ok(&r.main, &["wt", "new", b]);
+        r.commit_in(&r.wt(b), "good", b);
+    }
+    r.ok(&r.main, &["set", "1", "branch", "app/two"]);
+    refused("app/one", "app/two");
+    r.ok(&r.main, &["submit", "1", "app/two"]);
+    refused("app/one", "app/two");
+    r.ok(&r.main, &["reject", "1", "again"]);
+    r.ok(&r.main, &["set", "1", "branch", "app/three"]);
+    refused("app/one", "app/three");
+    refused("app/two", "app/three");
+    r.ok(&r.main, &["submit", "1", "app/three"]);
+    r.ok(&r.main, &["accept", "1"]);
+    refused("app/one", "app/three");
+    r.ok(&r.main, &["ship", "app/three"]);
+    refused("app/one", "app/three");
+    r.ok(&r.main, &["archive"]);
+    refused("app/one", "app/three");
+
+    // --force means what it did, and a branch no review names still lands.
+    let out = r.ok(&r.main, &["ship", "app/one", "--sync", "--force"]);
+    assert!(out.contains("shipping unreviewed"), "{out}");
+    r.ok(&r.main, &["wt", "new", "u/y"]);
+    r.commit_in(&r.wt("u/y"), "y", "1\n");
+    let out = r.ok(&r.main, &["ship", "u/y"]);
+    assert!(out.contains("no task references u/y"), "{out}");
+}
+
 #[test]
 fn squash_lands_one_commit_on_the_verified_trunk() {
     let r = Repo::new("squash");

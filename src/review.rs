@@ -489,7 +489,7 @@ pub fn unfetched_remotes(repo: &Repo) -> Vec<String> {
 }
 
 /// Every task's review events, finished rounds included, by id and oldest
-/// first: one walk of both namespaces, for `audit`.
+/// first: one walk of both namespaces, for `audit` and `ship`.
 pub fn all_logs(repo: &Repo) -> HashMap<u64, Vec<Event>> {
     let trunk = format!("refs/heads/{}", repo.trunk);
     let mut out: HashMap<u64, Vec<Event>> = HashMap::new();
