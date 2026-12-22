@@ -836,6 +836,18 @@ pub fn ignored_files(repo: &Repo, w: &std::path::Path) -> Res<Vec<String>> {
         .collect())
 }
 
+/// How `verify_reviewed` runs: `force` notes what it would otherwise refuse,
+/// `quiet` says the checks again after a rebase without repeating their lines,
+/// and `closing` is the one submitted row this ship will accept.
+struct Verify {
+    force: bool,
+    quiet: bool,
+    closing: Option<u64>,
+    /// The check after `--sync`'s rebase, which a refusal rolls back: the
+    /// rebased commit is what there is to read and accept.
+    rebased: bool,
+}
+
 /// The task that sent `branch` back and has since moved to another, with the
 /// branch it names now: no row names `branch` any more, but its last review
 /// said no. Read from every round, since the reject stops being the task's last
@@ -850,18 +862,6 @@ fn rejected_and_moved(repo: &Repo, all: &[queue::Task], branch: &str) -> Option<
             .rfind(|e| e.branch.as_deref() == Some(branch))?;
         (last.kind == crate::review::Kind::Reject).then(|| (t.id, now.to_string()))
     })
-}
-
-/// How `verify_reviewed` runs: `force` notes what it would otherwise refuse,
-/// `quiet` says the checks again after a rebase without repeating their lines,
-/// and `closing` is the one submitted row this ship will accept.
-struct Verify {
-    force: bool,
-    quiet: bool,
-    closing: Option<u64>,
-    /// The check after `--sync`'s rebase, which a refusal rolls back: the
-    /// rebased commit is what there is to read and accept.
-    rebased: bool,
 }
 
 /// The reviewed change is the change that lands: compare what the branch adds
