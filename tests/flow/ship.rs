@@ -435,6 +435,36 @@ fn accept_at_refuses_a_closed_row_that_landed_or_was_not_reviewed() {
     assert!(err.contains("already closed"), "{err}");
 }
 
+/// #212: a submit of an accepted row that has not landed names the reviewer's
+/// re-accept; any other closed row is only closed.
+#[test]
+fn submit_of_an_accepted_unlanded_row_names_the_reaccept() {
+    let r = Repo::new("submitclosed");
+    r.ok(&r.main, &["add", "feature"]);
+    r.ok(&r.main, &["wt", "new", "f/a"]);
+    let wt = r.wt("f/a");
+    r.commit_in(&wt, "g", "1\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["accept", "1"]);
+    r.commit_in(&wt, "g", "2\n");
+    let err = r.refuses(&wt, &["submit", "1", "f/a"]);
+    assert!(
+        err.contains("#1 is closed")
+            && err.contains("the reviewer")
+            && err.contains("`5w accept 1 --at f/a`"),
+        "{err}"
+    );
+    r.ok(&r.main, &["accept", "1", "--at", "f/a"]);
+    r.ok(&r.main, &["ship", "f/a"]);
+    let err = r.refuses(&r.main, &["submit", "1", "f/a"]);
+    assert_eq!(err, "5w: #1 is closed\n");
+
+    r.ok(&r.main, &["add", "by hand"]);
+    r.ok(&r.main, &["done", "2", "--self"]);
+    let err = r.refuses(&r.main, &["submit", "2", "f/b"]);
+    assert_eq!(err, "5w: #2 is closed\n");
+}
+
 #[test]
 fn squash_lands_one_commit_on_the_verified_trunk() {
     let r = Repo::new("squash");
