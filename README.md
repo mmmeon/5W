@@ -363,7 +363,9 @@ are one chain, and it is what `audit` measures review by. In a batch the move wa
 since a refusal on a later line takes the close back and the review is still in flight.
 
 Every read of the queue puts the refs over the file: `review`, `ready`, `next`, `delegate`, `show`
-and `ship` see the same `[~]`, `branch:`, `submitted:` and `rework:` they always did, and `doctor`
+and `ship` see the same `[~]`, `branch:`, `submitted:` and `rework:` they always did (after a
+reject, a `branch:` the row itself names wins, so `5w set 14 branch parser/second` moves the task
+to another branch; `ship` still refuses the one sent back without `--force`), and `doctor`
 notes the rows that are out so a queue reading `[ ]` never looks idle while a branch waits. The
 file stays the authority on closure: a `[x]` row is closed whatever a ref left live beside it
 holds, and `doctor` says when one was. **The accept is

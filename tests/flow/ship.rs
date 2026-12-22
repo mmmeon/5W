@@ -348,6 +348,56 @@ fn a_moved_context_is_refused_with_its_range_diff_and_one_reaccept_lands_it() {
     r.lint_history();
 }
 
+/// #210: a rejected branch its task moved off is still a rejected branch, with
+/// `require_task` off too: while the new branch is open, submitted, itself sent
+/// back, and once the task has closed and been archived.
+#[test]
+fn a_rejected_branch_stays_refused_after_its_task_moves() {
+    let r = Repo::new("rejectedstays");
+    r.ok(&r.main, &["add", "x"]);
+    r.ok(&r.main, &["wt", "new", "app/one"]);
+    r.commit_in(&r.wt("app/one"), "bad", "1\n");
+    r.ok(&r.main, &["submit", "1", "app/one"]);
+    r.ok(&r.main, &["reject", "1", "redo"]);
+    let refused = |old: &str, now: &str| {
+        let before = r.git(&r.main, &["rev-parse", "main"]);
+        let err = r.refuses(&r.main, &["ship", old]);
+        assert!(
+            err.contains(&format!("{old} was rejected for #1"))
+                && err.contains(&format!("now names {now}")),
+            "{err}"
+        );
+        assert_eq!(r.git(&r.main, &["rev-parse", "main"]), before);
+    };
+    for b in ["app/two", "app/three"] {
+        r.ok(&r.main, &["wt", "new", b]);
+        r.commit_in(&r.wt(b), "good", b);
+    }
+    r.ok(&r.main, &["set", "1", "branch", "app/two"]);
+    refused("app/one", "app/two");
+    r.ok(&r.main, &["submit", "1", "app/two"]);
+    refused("app/one", "app/two");
+    r.ok(&r.main, &["reject", "1", "again"]);
+    r.ok(&r.main, &["set", "1", "branch", "app/three"]);
+    refused("app/one", "app/three");
+    refused("app/two", "app/three");
+    r.ok(&r.main, &["submit", "1", "app/three"]);
+    r.ok(&r.main, &["accept", "1"]);
+    refused("app/one", "app/three");
+    r.ok(&r.main, &["ship", "app/three"]);
+    refused("app/one", "app/three");
+    r.ok(&r.main, &["archive"]);
+    refused("app/one", "app/three");
+
+    // --force means what it did, and a branch no review names still lands.
+    let out = r.ok(&r.main, &["ship", "app/one", "--sync", "--force"]);
+    assert!(out.contains("shipping unreviewed"), "{out}");
+    r.ok(&r.main, &["wt", "new", "u/y"]);
+    r.commit_in(&r.wt("u/y"), "y", "1\n");
+    let out = r.ok(&r.main, &["ship", "u/y"]);
+    assert!(out.contains("no task references u/y"), "{out}");
+}
+
 /// `--sync` puts a refused branch back, so its refusal names the rebased
 /// commit to read and accept, and `ship --sync` to land it.
 #[test]

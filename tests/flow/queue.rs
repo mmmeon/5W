@@ -516,6 +516,49 @@ fn reject_reason_survives_every_special_character() {
     assert!(r.ok(&r.main, &["delegate", "1"]).contains(reason));
 }
 
+/// #210: the reject's event names the old branch, and the row's `branch:`,
+/// set since, is the newer word.
+#[test]
+fn a_rejected_task_moves_to_the_branch_its_row_names() {
+    let r = Repo::new("rejectmove");
+    r.ok(&r.main, &["add", "x"]);
+    r.ok(&r.main, &["wt", "new", "app/one"]);
+    r.commit_in(&r.wt("app/one"), "f", "1\n");
+    r.ok(&r.main, &["submit", "1", "app/one"]);
+    r.ok(&r.main, &["reject", "1", "redo"]);
+    // The row names no branch: the event's still stands.
+    let show = r.ok(&r.main, &["show", "1"]);
+    assert!(show.contains("branch app/one"), "{show}");
+    let err = r.refuses(&r.main, &["submit", "1", "app/two"]);
+    assert!(err.contains("names branch app/one"), "{err}");
+
+    r.git(&r.main, &["branch", "app/two", "app/one"]);
+    r.ok(&r.main, &["set", "1", "branch", "app/two"]);
+    r.ok(&r.main, &["wt", "add", "app/two"]);
+    let show = r.ok(&r.main, &["show", "1"]);
+    assert!(
+        show.contains("branch app/two") && show.contains("rework: redo"),
+        "{show}"
+    );
+    let brief = r.ok(&r.main, &["delegate", "1"]);
+    assert!(
+        brief.contains("submit 1 app/two") && !brief.contains("app/one"),
+        "{brief}"
+    );
+    let err = r.refuses(&r.main, &["submit", "1", "app/one"]);
+    assert!(err.contains("names branch app/two"), "{err}");
+    let out = r.ok(&r.main, &["submit", "1", "app/two"]);
+    assert!(out.contains("submitted — app/two"), "{out}");
+    r.ok(&r.main, &["accept", "1"]);
+    let l = r.line(1);
+    assert!(
+        l.contains("branch:app/two") && !l.contains("app/one"),
+        "{l}"
+    );
+    r.ok(&r.main, &["ship", "app/two"]);
+    r.lint_history();
+}
+
 #[test]
 fn commits_after_submit_block_accept_until_reviewed() {
     let r = Repo::new("drift");

@@ -299,7 +299,8 @@ pub fn last(repo: &Repo, id: u64) -> Option<Event> {
 
 /// The state the refs put over what the file says. A closed row is closed —
 /// the file is the death certificate — and anything else takes its state,
-/// `submitted:`, `branch:` and `rework:` from its last review event.
+/// `submitted:`, `branch:` and `rework:` from its last review event — but for
+/// the branch of a rejected row that names one, which is the row's own.
 pub fn overlay(repo: &Repo, tasks: &mut [Task]) {
     if tasks.iter().all(|t| t.state == State::Done) {
         return;
@@ -324,7 +325,10 @@ pub fn apply(events: &HashMap<u64, Event>, tasks: &mut [Task]) {
             }
             Kind::Land => {}
         }
-        if let Some(b) = &e.branch {
+        // Sent back, a task may move to another branch: `set <id> branch` is
+        // newer than the event, which only fills in for a row naming none.
+        let moved = e.kind == Kind::Reject && t.branch.is_some();
+        if !moved && let Some(b) = &e.branch {
             t.branch = Some(b.clone());
         }
     }
@@ -485,7 +489,7 @@ pub fn unfetched_remotes(repo: &Repo) -> Vec<String> {
 }
 
 /// Every task's review events, finished rounds included, by id and oldest
-/// first: one walk of both namespaces, for `audit`.
+/// first: one walk of both namespaces, for `audit` and `ship`.
 pub fn all_logs(repo: &Repo) -> HashMap<u64, Vec<Event>> {
     let trunk = format!("refs/heads/{}", repo.trunk);
     let mut out: HashMap<u64, Vec<Event>> = HashMap::new();

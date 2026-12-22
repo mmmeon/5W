@@ -344,6 +344,11 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         .collect();
     let mut notices = Vec::new();
     if rows.is_empty() {
+        if !force && let Some((id, now)) = rejected_and_moved(repo, &all, &branch) {
+            bail!(
+                "{branch} was rejected for #{id}, which now names {now} — ship that one (--force ships {branch} unreviewed)"
+            );
+        }
         if repo.cfg.require_task && !force {
             bail!(
                 "no task names branch:{branch} and require_task is on (--force ships unreviewed)"
@@ -857,6 +862,22 @@ struct Verify {
     /// The check after `--sync`'s rebase, which a refusal rolls back: the
     /// rebased commit is what there is to read and accept.
     rebased: bool,
+}
+
+/// The task that sent `branch` back and has since moved to another, with the
+/// branch it names now: no row names `branch` any more, but its last review
+/// said no. Read from every round, since the reject stops being the task's last
+/// event once the new branch is submitted, and leaves the live ref at the close.
+fn rejected_and_moved(repo: &Repo, all: &[queue::Task], branch: &str) -> Option<(u64, String)> {
+    let logs = crate::review::all_logs(repo);
+    all.iter().find_map(|t| {
+        let now = t.branch.as_deref().filter(|b| *b != branch)?;
+        let last = logs
+            .get(&t.id)?
+            .iter()
+            .rfind(|e| e.branch.as_deref() == Some(branch))?;
+        (last.kind == crate::review::Kind::Reject).then(|| (t.id, now.to_string()))
+    })
 }
 
 /// The reviewed change is the change that lands: compare what the branch adds
