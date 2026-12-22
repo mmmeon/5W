@@ -256,6 +256,65 @@ fn ignored_files_in_the_worktree_stop_ship_until_discarded() {
     r.ok(&r.main, &["ship", "f/a", "--discard-ignored"]);
 }
 
+/// #211: a bare name is a directory at any depth, an entry with a slash a path
+/// from the root, and neither reaches a file so named or a longer sibling.
+#[test]
+fn disposable_directories_match_nested_and_by_path_but_only_whole() {
+    let r = Repo::new("disposable");
+    std::fs::write(r.main.join(".gitignore"), "node_modules/\nout*\ngen*/\n").unwrap();
+    let toml = r.main.join(".5w.toml");
+    let cfg = std::fs::read_to_string(&toml).unwrap();
+    let default = "# disposable = [\"node_modules\", \"target\", \".next\"]\n";
+    assert!(cfg.contains(default), "{cfg}");
+    let cfg = cfg.replace(
+        default,
+        "disposable = [\"node_modules\", \"out\", \"app/gen/\"]\n",
+    );
+    std::fs::write(&toml, cfg).unwrap();
+    r.git(&r.main, &["add", ".gitignore", ".5w.toml"]);
+    r.git(&r.main, &["commit", "-qm", "ignore"]);
+    r.ok(&r.main, &["wt", "new", "f/a"]);
+    let wt = r.wt("f/a");
+    r.commit_in(&wt, "x", "x\n");
+    let put = |f: &str| {
+        let f = wt.join(f);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, "\n").unwrap();
+    };
+    let disposable = [
+        "node_modules/p/i.js",
+        "app/node_modules/p/i.js",
+        "app/web/out/a/b",
+        "app/gen/a/b",
+    ];
+    let kept = [
+        "lib/out",
+        "app/out2/f",
+        "app/gen2/f",
+        "gen/f",
+        "lib/app/gen/f",
+    ];
+    for f in disposable.iter().chain(&kept) {
+        put(f);
+    }
+    let err = r.refuses(&r.main, &["ship", "f/a"]);
+    let listed = err
+        .split("ignored files: ")
+        .nth(1)
+        .and_then(|s| s.split(" — ").next())
+        .unwrap_or_else(|| panic!("no list in: {err}"));
+    let mut listed: Vec<&str> = listed.split(", ").collect();
+    listed.sort();
+    let mut want = kept.to_vec();
+    want.sort();
+    assert_eq!(listed, want, "{err}");
+    for f in kept {
+        std::fs::remove_file(wt.join(f)).unwrap();
+    }
+    r.ok(&r.main, &["ship", "f/a"]);
+    assert!(!wt.exists());
+}
+
 #[test]
 fn a_crlf_queue_still_gates_its_branches() {
     let r = Repo::new("crlf");
