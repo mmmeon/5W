@@ -19,8 +19,8 @@ read
   ready [filters] [out]   unblocked delegable work, easiest first (default)
   next [filters] [out]    the first ready task, with its body
   ls [filters] [out]      open and submitted tasks
-  blocked | levels | all  what waits on what · counts · every queued task
   status [filters] [out]  who each open row waits on, and the state of its branch
+  blocked | levels | all  what waits on what · counts · every queued task
   show <id> [--json]      one task, archived ones included
   delegate <id> [--agent <name>] [--param <key>=<value>]...   the brief for whoever does it; flags go in it, nothing is stored
   review [--checklist] [--json|--ids]   submitted work, with drift since submit
