@@ -77,7 +77,8 @@ fn main() {
 
 /// `--no-color` is global: taken out wherever it stands as its own argument,
 /// so every command accepts it, except where it is text — the value of a flag
-/// that takes one (`--body`, `--expected`, `-m`/`--message`), `reject`'s reason
+/// that takes one (`--body`, `--expected`, `-m`/`--message`, and `ci`'s, whose
+/// branch name is a stranger's), `reject`'s reason
 /// and `report`'s text once they begin, and anything after `--`.
 fn take_no_color(args: Vec<String>) -> (Vec<String>, bool) {
     let mut out: Vec<String> = Vec::with_capacity(args.len());
@@ -104,10 +105,33 @@ fn take_no_color(args: Vec<String>) -> (Vec<String>, bool) {
                 }
                 _ => false,
             };
-        value = matches!(a.as_str(), "--body" | "--expected" | "-m" | "--message");
+        value = matches!(a.as_str(), "--body" | "--expected" | "-m" | "--message")
+            || out.first().is_some_and(|c| c == "ci") && ci::VALUED.contains(&a.as_str());
         out.push(a);
     }
     (out, found)
+}
+
+/// The help of a command that keeps its own, when `rest` asks for it: `help` or
+/// a help flag first. After that only where no argument is a value or text:
+/// `ci --branch --help` judges a branch somebody named that, and `ci` and
+/// `audit` find a help flag among their own.
+fn own_help(cmd: &str, rest: &[String]) -> Option<&'static str> {
+    let flag = |a: &String| a == "-h" || a == "--help";
+    let first = rest.first()?;
+    let later = rest.iter().any(flag);
+    let (usage, later) = match cmd {
+        "wt" => (wt::USAGE, later),
+        "lint" => (lint::USAGE, later),
+        "ci" => (ci::USAGE, false),
+        "audit" => (audit::USAGE, false),
+        "report" => (
+            report::USAGE,
+            later && matches!(first.as_str(), "list" | "ls" | "show" | "rm" | "send"),
+        ),
+        _ => return None,
+    };
+    (first == "help" || flag(first) || later).then_some(usage)
 }
 
 fn dispatch(args: Vec<String>) -> Res<()> {
@@ -139,6 +163,11 @@ fn dispatch(args: Vec<String>) -> Res<()> {
                 tasks::command_usage(&cmd).unwrap_or_else(|| tasks::USAGE.to_string())
             }
         );
+        return Ok(());
+    }
+    // The commands with help of their own, here so that no repository is needed.
+    if let Some(usage) = own_help(&cmd, rest) {
+        println!("{usage}");
         return Ok(());
     }
     if cmd == "report" {

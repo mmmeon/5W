@@ -40,6 +40,11 @@ Needs full history in the checkout. Exit 0 clean, 1 with one line per finding.
 An event commits to refs/heads/<trunk> and does not push; re-running one is a
 no-op. Exit 0 done or nothing to do, 1 refused.";
 
+/// The flags of `ci`, each of which takes a value.
+pub const VALUED: &[&str] = &[
+    "--base", "--head", "--ref", "--branch", "--trunk", "--event", "--at", "--task",
+];
+
 pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     let (mut base, mut head, mut refname, mut branch, mut trunk_ref) =
         (None, None, None, None, None);
@@ -50,6 +55,10 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         if matches!(a, "-h" | "--help" | "help") {
             println!("{USAGE}");
             return Ok(());
+        }
+        // Empty is a variable CI left unset; nothing at all is a value that got lost.
+        if VALUED.contains(&a) && i + 1 == args.len() {
+            bail!("{a} needs a value ({} ci --help)", repo.cfg.cmd_tasks);
         }
         let v = args.get(i + 1).cloned().filter(|v| !v.is_empty());
         match a {

@@ -351,6 +351,68 @@ fn symlinked_as_tasks_wt_ship() {
     assert!(r.git(&r.main, &["branch", "--list", "x/y"]).contains("x/y"));
 }
 
+#[test]
+fn every_command_prints_its_help_outside_a_repository() {
+    let r = Repo::new("helpoutside");
+    let out = r.root.join("nowhere");
+    std::fs::create_dir(&out).unwrap();
+    for cmd in [
+        "add", "set", "submit", "ship", "commit", "doctor", "audit", "lint", "ci", "wt", "report",
+    ] {
+        for flag in ["--help", "-h"] {
+            let o = r.cli(&out, &[cmd, flag]);
+            assert!(o.status.success(), "{cmd} {flag}: {o:?}");
+            assert!(o.stderr.is_empty(), "{cmd} {flag}: {o:?}");
+            assert_eq!(o.stdout, r.cli(&r.main, &[cmd, flag]).stdout, "{cmd}");
+        }
+    }
+    // The ones with subcommands or flags of their own, after those too.
+    for args in [
+        &["wt", "rm", "--help"][..],
+        &["report", "show", "--help"],
+        &["wt", "help"],
+        &["lint", "help"],
+    ] {
+        assert!(r.ok(&out, args).contains(args[0]), "{args:?}");
+    }
+}
+
+/// A pull request's author picks its branch's name, and CI hands it to `ci`: one
+/// called like a help flag is judged, not answered with the usage and a pass.
+#[test]
+fn ci_judges_a_branch_named_like_a_help_flag() {
+    let r = Repo::new("cihelp");
+    let base = r.git(&r.main, &["rev-parse", "main"]);
+    r.git(&r.main, &["checkout", "-q", "-b", "c/x"]);
+    let edited = format!("{}- [ ] #9 mine\n", r.tasks());
+    r.commit_in(&r.main, "TASKS.md", &edited);
+    r.git(&r.main, &["checkout", "-q", "main"]);
+    for name in ["c/x", "--help", "-h", "help", "--no-color"] {
+        let args = ["ci", "--base", &base, "--head", "c/x", "--branch", name];
+        let err = String::from_utf8_lossy(&r.cli(&r.main, &args).stderr).to_string();
+        assert!(!r.cli(&r.main, &args).status.success(), "{name} passed");
+        assert!(err.contains("queue edits go on main"), "{name}: {err}");
+        // Judged as that branch, not as a range nobody named.
+        assert!(!err.contains("finding(s) — range"), "{name}: {err}");
+    }
+    let err = r.refuses(&r.main, &["ci", "--head", "c/x", "--branch"]);
+    assert!(err.contains("--branch needs a value"), "{err}");
+    let help = r.ok(&r.main, &["ci", "--base", &base, "--help"]);
+    assert_eq!(help, r.ok(&r.main, &["ci", "--help"]));
+}
+
+#[test]
+fn a_malformed_set_names_its_help_and_what_a_dash_does() {
+    let r = Repo::new("setusage");
+    for args in [&["set"][..], &["set", "1"], &["set", "1", "--help"]] {
+        let err = refusal(&r.cli(&r.main, args), args);
+        assert!(
+            err.contains("(5w set --help)") && err.contains("- reads stdin for body"),
+            "{err}"
+        );
+    }
+}
+
 /// The usage block is read by agents, so it has to say what the commands do.
 /// `accept` takes several ids in one commit (#126) and `submit`/`reject` write
 /// `refs/5w/review/<id>` and commit nothing (#133) — help that says otherwise
