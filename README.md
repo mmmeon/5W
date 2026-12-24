@@ -1686,7 +1686,7 @@ through one in the file's place: 5w would print what it read there (as rows, as 
 `no match for`), and that may be a file its caller cannot read. Each must be a regular file in real
 directories; a file the owner keeps elsewhere on purpose and links in is refused in one line naming
 the fix: for the queue or archive the `rm` and `git checkout` (or, for a link the trunk tracks, the
-`git rm` and copy) above, for the others the link's `rm` and, where the trunk has the file, a `git
+git commands) above, for the others the link's `rm` and, where the trunk has the file, a `git
 checkout` of it from there — never a copy through the link, which would bring what it points at
 into the checkout. The directories on the way are checked once, before the read, so a directory
 swapped for a link during the run is still followed. A FIFO or device in place of
