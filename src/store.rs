@@ -1255,9 +1255,52 @@ fn record(repo: &Repo, side: Side, old: &str, new: &str) {
     let _ = crate::util::write_file(&marker_path(repo, side), format!("{from} {new}\n"));
 }
 
-/// The checkout caught up: the marker goes.
+/// The checkout caught up: the marker goes, an empty directory in its place too.
 fn clear(repo: &Repo, side: Side) {
-    let _ = fs::remove_file(marker_path(repo, side));
+    let path = marker_path(repo, side);
+    if fs::remove_file(&path).is_err() {
+        let _ = fs::remove_dir(&path);
+    }
+}
+
+/// A marker recorded for a commit before the trunk takes it, so that a run
+/// killed between the two leaves no checkout behind with nothing to tell.
+struct Marked {
+    side: Side,
+    was: bool,
+    text: Option<String>,
+}
+
+impl Marked {
+    fn before(repo: &Repo, side: Side, old: &str, new: &str) -> Marked {
+        let held = Marked {
+            side,
+            was: marked(repo, side),
+            text: crate::util::read_nofollow(&marker_path(repo, side)).ok(),
+        };
+        record(repo, side, old, new);
+        held
+    }
+
+    /// The marker as it was: the commit did not land, or this copy took it.
+    fn undo(&self, repo: &Repo) {
+        match &self.text {
+            Some(t) => {
+                let _ = crate::util::write_file(&marker_path(repo, self.side), t);
+            }
+            None if !self.was => clear(repo, self.side),
+            None => {}
+        }
+    }
+
+    /// `undo` once this copy took the commit; a marker from before it goes too
+    /// where the copy has caught up with it.
+    fn taken(&self, repo: &Repo, w: &Path) {
+        self.undo(repo);
+        if self.was && left_over(repo, w, self.side) {
+            clear(repo, self.side);
+        }
+    }
 }
 
 /// Whether a marker is left over: the checkout has caught up with it.
@@ -1786,7 +1829,7 @@ impl Stand {
             .map(|(n, _)| shell_word(n))
             .collect();
         let staged = staged.join(" ");
-        let g = format!("git -C {}", shell_word(&self.checkout.to_string_lossy()));
+        let g = format!("git -C {}", shell_path(&self.checkout));
         let reset = format!("`{g} reset -q -- {staged}` drops what is staged there");
         let [here, there, after] =
             [&self.here, &files, &self.after].map(|t| [t[0].as_str(), t[1].as_str()]);
@@ -2589,7 +2632,16 @@ fn write(
         })();
         let _ = fs::remove_file(&index);
         let commit = result?;
+        let marks = checkout.map(|w| {
+            (
+                w,
+                [Side::Index, Side::Files].map(|s| Marked::before(repo, s, old, &commit)),
+            )
+        });
         git::update_ref(&repo.primary, &trunk_ref, &commit, old, subject).map_err(|e| {
+            for m in marks.iter().flat_map(|(_, m)| m) {
+                m.undo(repo);
+            }
             format!(
                 "{} moved while this ran; nothing written, retry ({e})",
                 repo.trunk
@@ -2597,7 +2649,7 @@ fn write(
         })?;
 
         println!("  committed: {subject}");
-        if let Some(w) = checkout {
+        if let Some((w, [index, files])) = marks {
             // The trunk has moved: a failure from here on says so, and the fix
             // applies the commit's own diff, keeping anything else in the checkout.
             let ids = changed_per_file(
@@ -2626,22 +2678,14 @@ fn write(
                 );
             };
             if let Err(e) = mirror_index(repo, w, &changes, &blobs) {
-                record(repo, Side::Index, old, &commit);
-                record(repo, Side::Files, old, &commit);
                 landed(e);
                 return Ok(());
             }
             // What was staged by hand can still lack the rows missed.
-            if left_over(repo, w, Side::Index) {
-                clear(repo, Side::Index);
-            }
+            index.taken(repo, w);
             match pending.finish() {
-                Ok(()) if left_over(repo, w, Side::Files) => clear(repo, Side::Files),
-                Ok(()) => {}
-                Err((e, _)) => {
-                    record(repo, Side::Files, old, &commit);
-                    landed(e);
-                }
+                Ok(()) => files.taken(repo, w),
+                Err((e, _)) => landed(e),
             }
             return Ok(());
         }
