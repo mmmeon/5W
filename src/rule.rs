@@ -176,12 +176,21 @@ fn parse(text: &str) -> Res<Vec<Grant>> {
     Ok(out)
 }
 
-/// The grant of `all` for `repo`, by real path.
+/// The grant of `all` for `repo`, by real path: the first that no session could have
+/// led here, else the first.
 fn of(all: Vec<Grant>, repo: &Repo) -> Res<Option<Grant>> {
     let here = std::fs::canonicalize(&repo.primary).map_err(|e| e.to_string())?;
-    Ok(all
+    let mut mine: Vec<Grant> = all
         .into_iter()
-        .find(|g| std::fs::canonicalize(&g.path).is_ok_and(|p| p == here)))
+        .filter(|g| std::fs::canonicalize(&g.path).is_ok_and(|p| p == here))
+        .collect();
+    let sound = |g: &Grant| matches!(git::swappable(&g.path), Ok(None));
+    let i = match mine.len() {
+        0 => return Ok(None),
+        1 => 0,
+        _ => mine.iter().position(sound).unwrap_or(0),
+    };
+    Ok(Some(mine.swap_remove(i)))
 }
 
 /// Whether the grant file names `repo`, whoever owns the file: what decides
@@ -195,7 +204,8 @@ fn named(repo: &Repo) -> Res<bool> {
     }
 }
 
-/// The grant covering `repo`, held to what a grant rests on.
+/// The grant covering `repo`, held to what a grant rests on. Its path is not judged: a
+/// submit or a rejection is recorded all the same (`judged` is what a landing asks).
 fn covering(repo: &Repo) -> Res<Option<Grant>> {
     if matches!(named(repo), Ok(false)) {
         return Ok(None);
@@ -216,8 +226,23 @@ fn covering(repo: &Repo) -> Res<Option<Grant>> {
     Ok(found)
 }
 
+/// `covering`, refused where a session could have led the grant's path to `repo`: the
+/// owner may have granted it to another repository.
+fn judged(repo: &Repo) -> Res<Option<Grant>> {
+    let found = covering(repo)?;
+    if let Some(g) = &found
+        && let Some(why) = git::swappable(&g.path)?
+    {
+        bail!(
+            "the grant repos.{} counts for nothing: {why}; the owner writes the repository's real path there",
+            g.name
+        );
+    }
+    Ok(found)
+}
+
 fn needed(repo: &Repo) -> Res<Grant> {
-    covering(repo)?.ok_or_else(|| {
+    judged(repo)?.ok_or_else(|| {
         let at = place().0;
         let here = shell_path(&repo.primary);
         match at.exists() {
@@ -882,7 +907,7 @@ pub fn pending_here(repo: &Repo) -> Res<()> {
         .filter(|t| t.state == State::Done)
         .map(|t| t.id)
         .collect();
-    let g = covering(repo);
+    let g = judged(repo);
     let title = |t: &Task| crate::util::shown(&t.text, 80);
     let mut lines = Vec::new();
     for t in &tasks {
