@@ -219,6 +219,14 @@ impl HookAt {
                 Some(Component::Normal(_) | Component::RootDir) => at.push(&part),
                 _ => continue,
             }
+            // As the disk spells it: one that takes no notice of case has the root
+            // under more names than one.
+            if fs::read_link(&at).is_err()
+                && let Ok(real) = at.canonicalize()
+                && roots.contains(&real)
+            {
+                at = real;
+            }
             let rest: PathBuf = left.iter().rev().collect();
             // The outermost, so that a link anywhere below it is seen.
             let root = roots
@@ -281,19 +289,32 @@ impl HookAt {
         let Some((root, rel)) = &self.root else {
             return Ok(());
         };
+        if rel
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            bail!(
+                "{} leads into {} by a path with `..` in it, which 5w does not follow there — link to the hook's plain path",
+                self.path.display(),
+                root.display()
+            );
+        }
         crate::util::refuse_linked_dirs(root, &rel.to_string_lossy())?;
         let (real, shown) = (self.real(), self.shown());
-        let (p, q) = (shown.display(), crate::util::shell_path(&shown));
+        // To remove, the hook as configured: what a link of the owner's leads to
+        // may be a folder of the checkout, or all of it.
+        let (p, q) = (shown.display(), crate::util::shell_path(&self.path));
         self.not_a_dir()?;
         match fs::symlink_metadata(&real) {
             Ok(m) if m.file_type().is_symlink() => bail!(
-                "{p} is a symlink in a checkout or the git directory, which 5w neither reads nor writes through — call 5w from the script it points at, or remove it (`rm {q}`)"
+                "{p} is a symlink in a checkout, the worktree root or the git directory, which 5w neither reads nor writes through — call 5w from the script it points at, or remove the hook (`rm {q}`)"
             ),
             Ok(m) if m.is_dir() => {
-                bail!("{p} is a directory, not a regular file — remove it (`rm -r {q}`)")
+                let rm = if self.linked { "rm" } else { "rm -r" };
+                bail!("{p} is a directory, not a regular file — remove the hook (`{rm} {q}`)")
             }
             Ok(m) if !m.is_file() => {
-                bail!("{p} is not a regular file (a FIFO or device?) — remove it (`rm {q}`)")
+                bail!("{p} is not a regular file (a FIFO or device?) — remove the hook (`rm {q}`)")
             }
             Ok(_) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -313,10 +334,11 @@ impl HookAt {
             .take_while(|a| *a != root.as_path())
         {
             if fs::symlink_metadata(a).is_ok_and(|m| !m.is_dir()) {
-                let (p, q) = (self.path.display(), crate::util::shell_path(a));
+                let rm = if self.linked { &self.path } else { a };
+                let (p, q) = (self.path.display(), crate::util::shell_path(rm));
                 let a = a.display();
                 bail!(
-                    "{p} cannot be used: {a} is not a directory (a file or FIFO?) — remove it (`rm {q}`)"
+                    "{p} cannot be used: {a} is not a directory (a file or FIFO?) — remove what is in the way (`rm {q}`)"
                 );
             }
         }
@@ -341,7 +363,7 @@ impl HookAt {
         let m = fs::symlink_metadata(self.real()).ok()?;
         if m.file_type().is_symlink() {
             return Some(format!(
-                "the {kind} hook {p} is a symlink in a checkout or the git directory: 5w does not read or write through it, so leaves it as it is and cannot tell whether it calls 5w (if it does, nothing to do; for 5w to keep it current, replace the link with a file and `5w hook install`)"
+                "the {kind} hook {p} is a symlink in a checkout, the worktree root or the git directory: 5w does not read or write through it, so leaves it as it is and cannot tell whether it calls 5w (if it does, nothing to do; for 5w to keep it current, replace the link with a file and `5w hook install`)"
             ));
         }
         self.judge().err().map(left)
@@ -627,9 +649,7 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
             Ok(Some(t)) if HookAt::ours(&t) => t,
             // What `judge` refuses, a link in a checkout, is `skipped`'s to say.
             Err(e) if hook.judge().is_ok() => {
-                if here(kind) {
-                    out.push(e);
-                }
+                out.push(e);
                 continue;
             }
             _ => continue,

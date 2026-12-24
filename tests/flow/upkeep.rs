@@ -447,6 +447,22 @@ fn an_owners_link_into_the_checkout_leads_no_further() {
         left_alone(&to);
     }
 
+    // A folder, or the checkout whole: what is to be removed is the link.
+    for to in [r.main.clone(), r.main.join("scripts")] {
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::remove_file(&hook).unwrap();
+        symlink(&to, &hook).unwrap();
+        let err = r.refuses(&r.main, &["hook", "install"]);
+        assert!(
+            err.contains("is a directory") && err.contains(&format!("(`rm {}`)", hook.display())),
+            "{err}"
+        );
+    }
+    std::fs::remove_file(&hook).unwrap();
+    symlink(r.main.join("scripts/../missing"), &hook).unwrap();
+    let err = r.refuses(&r.main, &["hook", "install"]);
+    assert!(err.contains("by a path with `..`"), "{err}");
+
     // A script the project tracks is kept current through the owner's link, and an
     // uninstall takes the link, not the script.
     let tracked = r.main.join("tracked");
@@ -610,7 +626,7 @@ fn a_hooks_path_inside_the_git_dir_but_outside_its_hooks_is_judged_as_the_checko
     r.git(&r.main, &["config", "core.hooksPath", ".git/5w/hooks"]);
     let err = r.refuses(&r.main, &["hook", "install"]);
     assert!(
-        err.contains("is a symlink in a checkout or the git directory"),
+        err.contains("is a symlink in a checkout, the worktree root or the git directory"),
         "{err}"
     );
     r.ok(&r.main, &["update-files"]);
