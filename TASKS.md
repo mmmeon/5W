@@ -107,6 +107,10 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   From the work on #217, 2026-12-24, by reading only, not reproduced. of() in src/rule.rs matches a grant's repository by where its path leads now. If any step of that path lies in a checkout a session writes, the session can turn it into a symlink to another repository on the allowlist, which then lands by rule although the owner granted it nothing. A repository not on the allowlist is still refused.
   Fix: judge a grant's path as #217 judges an allowlist entry (walk() in src/git.rs): a step in any listed checkout's territory makes the grant count for nothing, and the refusal says so.
   Acceptance: a test that makes the swap, failing without the fix; a grant naming the real path still works.
+- [ ] #236 ship moves the trunk while the trunk itself is mid-rebase, and the rebase then cannot finish @ship !3 needs:220 from:#220
+  From the review of #220, 2026-12-24, reproduced by the reviewer; on main before it. With main stopped in a git rebase in the primary, 5w finds no trunk worktree (it shows detached), and "ship s/p --sync" moves refs/heads/main with update-ref and exits 0. git rebase --continue then fails: cannot lock ref refs/heads/main. The landing is kept. A bisect of the trunk is harmless.
+  Fix: ship's preflight also asks busy_branches for the trunk, for a rebase only. Look at the other commands that commit to the trunk (add, set, accept, submit's row): they may do the same.
+  Acceptance: a test with main mid-rebase; trunk, branch and row unchanged, one line; fails without the fix.
 
 ## Done
 
