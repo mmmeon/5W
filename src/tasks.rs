@@ -1840,15 +1840,6 @@ fn normalise_field(a: &str) -> String {
     }
 }
 
-/// The first word of `text` that a task line would read as a field.
-fn field_word(text: &str) -> Option<&str> {
-    queue::tokenize(text)
-        .into_iter()
-        .map(|t| (t.kind, &text[t.start..t.end]))
-        .find(|&(kind, w)| kind != Kind::Text || queue::branch_lookalike(w))
-        .map(|(_, w)| w)
-}
-
 fn add(repo: &Repo, args: &[String]) -> Res<()> {
     let usage =
         "usage: 5w add <text> [@area] [!n] [>lane] [needs:#1,#2] [from:#n] [--body <text>|-]";
@@ -1900,7 +1891,7 @@ fn add(repo: &Repo, args: &[String]) -> Res<()> {
             lane = f[1..].to_string();
         }
     }
-    if let Some(w) = field_word(&text) {
+    if let Some(w) = queue::field_word(&text, &[]) {
         bail!(
             "text contains {w:?}, which reads as a field — pass fields as separate arguments, or reword it"
         );
@@ -1909,7 +1900,7 @@ fn add(repo: &Repo, args: &[String]) -> Res<()> {
     if let Some((title, rest)) = queue::split_title(&text, repo.cfg.title_max) {
         // The cut drops punctuation, so `needs:#9;` in prose would end the
         // title as `needs:#9`, a field nobody checked.
-        if let Some(w) = field_word(&title) {
+        if let Some(w) = queue::field_word(&title, &[]) {
             bail!("splitting the title would leave {w:?}, which reads as a field — reword it");
         }
         println!(
@@ -3019,7 +3010,8 @@ fn archive(repo: &Repo) -> Res<()> {
     Ok(())
 }
 
-/// Shorten over-long titles into title + body, in one commit.
+/// Shorten over-long titles into title + body, in one commit: every one of them
+/// or, when a title cannot be split without making a field of its prose, none.
 fn split(repo: &Repo, args: &[String]) -> Res<()> {
     let all = args.iter().any(|a| a == "--all");
     let max = repo.cfg.title_max;
@@ -3051,7 +3043,17 @@ fn split(repo: &Repo, args: &[String]) -> Res<()> {
             for &id in &ids {
                 // A copy that lacks the task (not yet committed) is left alone.
                 if f.queue.block(id).is_some() {
-                    f.queue.split_title(id, max)?;
+                    f.queue.split_title(id, max, |state, w| {
+                        // A closed row is reworded only once it is open again.
+                        let reopen = match state {
+                            State::Done => format!("`{} open {id}`, then ", repo.cfg.cmd_tasks),
+                            _ => String::new(),
+                        };
+                        format!(
+                            "splitting #{id} would leave {w:?} in its title, which reads as a field — {reopen}reword it in {}; nothing split",
+                            repo.cfg.file
+                        )
+                    })?;
                 }
             }
             Ok(())
