@@ -661,16 +661,17 @@ pub fn all_logs(repo: &Repo) -> Result<HashMap<u64, Vec<Event>>, Unread> {
             }
         }
     }
-    if git::is_shallow(p)
-        && let Some(l) = logs.iter().find(|l| shallow_end(repo, l))
-    {
+    let ends = |l: &RefLog| Some(l.root.as_ref()?.commit.clone());
+    let written = git::written_parents(p, &logs.iter().filter_map(ends).collect::<Vec<_>>());
+    let written = written.map_err(|e| unread(repo, None, &e))?;
+    if let Some(l) = logs.iter().find(|l| shallow_end(l, &written)) {
         return Err(Unread {
             what: format!(
                 "this clone is shallow and holds only the end of {}",
                 git::esc_text(&l.name)
             ),
             // Under `--refmap=` no configured refspec moves the local review refs.
-            fix: "fetch the rest (`git fetch --unshallow --refmap= <remote> '+refs/5w/*:refs/restored/*'` leaves unpushed reviews as they are)",
+            fix: "fetch the rest (`git fetch --unshallow --no-tags --refmap= <remote> '+refs/5w/*:refs/restored/*'` leaves unpushed reviews as they are)",
         });
     }
     let mut out: HashMap<u64, Vec<Event>> = HashMap::new();
@@ -687,13 +688,13 @@ pub struct Unread {
 }
 
 /// Whether a chain that ends at a commit without parents does so only because the
-/// clone is shallow there: the commit itself still names them. One that opens its
+/// clone is shallow there: as `written`, the commit names some. One that opens its
 /// review is the end all the same (`walk`).
-fn shallow_end(repo: &Repo, l: &RefLog) -> bool {
+fn shallow_end(l: &RefLog, written: &HashMap<String, Vec<String>>) -> bool {
     let Some(root) = &l.root else {
         return false;
     };
-    let Ok(parents) = git::written_parents(&repo.primary, &root.commit) else {
+    let Some(parents) = written.get(&root.commit) else {
         return true;
     };
     let opens = |at: &String| parents.len() == 1 && parents[0].starts_with(&at.to_lowercase());

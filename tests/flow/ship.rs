@@ -688,7 +688,7 @@ fn a_review_log_a_shallow_fetch_cut_ships_nothing() {
             "+refs/5w/*:refs/5w/*",
         ],
     );
-    let named = "git fetch --unshallow --refmap= <remote> '+refs/5w/*:refs/restored/*'";
+    let named = "git fetch --unshallow --no-tags --refmap= <remote> '+refs/5w/*:refs/restored/*'";
     assert!(err.contains(named), "{err}");
     let line = named.replace("<remote>", "origin").replace('\'', "");
     r.git(&clone, &line.split(' ').skip(1).collect::<Vec<_>>());

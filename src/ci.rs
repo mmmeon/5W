@@ -1137,6 +1137,10 @@ fn submit_event(repo: &Repo, branch: &str, head: Option<&str>, task: Option<u64>
                 "5w ci: #{id} was rejected at {} — a new commit on {branch} submits it again",
                 short(&r)
             ),
+            // The reject is there and the submit it answered is not: it may be this one.
+            None if t.rework.is_some() && git::is_shallow(&repo.primary) => bail!(
+                "ci: #{id} was rejected, and this shallow clone does not say at which commit — fetch full history (`git fetch --unshallow`; fetch-depth: 0, GIT_DEPTH: 0)"
+            ),
             _ => {
                 // The change request's text is its author's: it names no worker.
                 crate::tasks::submit_at(repo, &t, branch, &head, &Default::default())?
