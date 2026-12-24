@@ -1711,6 +1711,50 @@ fn a_fold_reaches_a_hooked_server_once_its_review_is_pushed() {
     assert!(ok, "{err}");
 }
 
+/// #221: `core.bare` is the repository's, and a linked worktree of a bare one
+/// answers that it is not bare: 5w looked for the branch beside the directory.
+#[test]
+fn a_branch_ships_from_a_linked_worktree_of_a_bare_repository() {
+    for name in ["hub.git", "hub/.git"] {
+        let r = Repo::new("shipbare");
+        r.ok(&r.main, &["add", "one"]);
+        let bare = r.root.join(name);
+        r.git(
+            &r.root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                r.main.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        let trunk = r.root.join("trunk");
+        let wt = r.root.join("work");
+        r.git(
+            &bare,
+            &["worktree", "add", "-q", trunk.to_str().unwrap(), "main"],
+        );
+        r.git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "s/p",
+                wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        r.commit_in(&wt, "f", "a\n");
+        r.ok(&wt, &["submit", "1", "s/p"]);
+        r.ok(&trunk, &["accept", "1"]);
+        r.ok(&trunk, &["ship", "s/p"]);
+        assert_eq!(r.git(&bare, &["show", "main:f"]).trim(), "a", "{name}");
+    }
+}
+
 /// A queue commit after the submit makes ship rebase before it squashes, so
 /// the close records the rebased tip as reviewed — a commit the squash leaves
 /// off the trunk. The task's log has to carry it, or `ci` on the push, in a
