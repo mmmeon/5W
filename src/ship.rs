@@ -466,7 +466,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             );
         }
         // What the removal at the end checks, asked while refusing is still free.
-        if let Some((path, why)) = wt::removal_blocker(w, &subs, false)? {
+        if let Some((path, why)) = wt::submodule_blocker(&subs, false)? {
             bail!(
                 "submodule {} in {} has {why}; {} before shipping",
                 path,
