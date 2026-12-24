@@ -160,6 +160,10 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   From the work on #229, 2026-12-24, by reading only. HookAt::new (src/upkeep.rs) joins a relative core.hooksPath to repo.primary, the bare directory; git resolves it from the worktree for pre-commit (and from the bare directory for pre-receive). So doctor, and probably hook install pre-commit, look in the wrong place there.
   Fix: confirm what git does with plain git first, then resolve per kind.
   Acceptance: a test with a bare repository, a worktree and core.hooksPath=.githooks: install puts pre-commit where git runs it, doctor finds it; fails without the fix.
+- [ ] #244 split --all may leave a closed row that lint then calls changed @queue !3 needs:222 from:#222
+  From the review of #222, 2026-12-24, by reading only, and on main before it. split drops the punctuation it cuts at ("; ", ", ", ": "); words() in src/lint.rs, which decides that a closed row was only reflowed, keeps punctuation inside a word, so "limit;" and "limit" differ and 5w lint should say a closed row changed. The existing test covers only a cut at the end of a sentence.
+  Settle it first: split --all on such a closed row, then lint.
+  Acceptance: if it holds, a test for each of the three cuts, failing without the fix.
 
 ## Done
 
