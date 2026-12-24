@@ -1355,6 +1355,135 @@ fn a_queue_the_trunk_tracks_as_a_link_outside_is_never_read() {
     assert!(err.contains("TASKS.md is a symlink on main"), "{err}");
 }
 
+/// Commit the queue as a symlink to `to`, with whatever else is staged.
+fn commit_queue_link(r: &Repo, to: &std::path::Path) {
+    std::fs::remove_file(r.main.join("TASKS.md")).unwrap();
+    std::os::unix::fs::symlink(to, r.main.join("TASKS.md")).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    r.git(&r.main, &["commit", "-qm", "link", "--no-verify"]);
+}
+
+/// A queue linked to a `.md` file the trunk does not track: the fix the refusal
+/// names restores the queue, and never copies or stages the file.
+#[test]
+fn the_fix_for_a_queue_linked_to_an_untracked_file_never_copies_it() {
+    // Outside absolutely, by climbing, and through a link the checkout holds;
+    // then in `.git` by name and by a chain, ignored, a loop, and nothing.
+    for (i, to) in [
+        "",
+        "../secret.md",
+        "up/secret.md",
+        ".git/secret.md",
+        "chain.md",
+        "private.md",
+        "TASKS.md",
+        "missing.md",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = Repo::new(&format!("queue-link-untracked-{i}"));
+        r.ok(&r.main, &["add", "first"]);
+        let queue = r.tasks();
+        let outside = r.main.parent().unwrap().join("secret.md");
+        for f in [
+            outside.clone(),
+            r.main.join(".git/secret.md"),
+            r.main.join("private.md"),
+        ] {
+            std::fs::write(f, "TOP SECRET\n").unwrap();
+        }
+        std::fs::write(r.main.join(".gitignore"), "private.md\n").unwrap();
+        std::os::unix::fs::symlink("..", r.main.join("up")).unwrap();
+        std::os::unix::fs::symlink(".git/secret.md", r.main.join("chain.md")).unwrap();
+        r.git(&r.main, &["add", ".gitignore", "up", "chain.md"]);
+        let to = match *to {
+            "" => outside.as_path(),
+            to => std::path::Path::new(to),
+        };
+        commit_queue_link(&r, to);
+        let err = r.refuses(&r.main, &["add", "second"]);
+        follow_fix(&r, &err);
+        assert_eq!(r.tasks(), queue, "{to:?}: {err}");
+        let staged = r.git(&r.main, &["show", ":TASKS.md"]);
+        assert_eq!(staged.trim(), queue.trim(), "{to:?}: {err}");
+        assert!(err.contains("no file main tracks"), "{to:?}: {err}");
+        r.git(&r.main, &["commit", "-qm", "queue back in place"]);
+        r.ok(&r.main, &["add", "second"]);
+    }
+}
+
+/// The fix takes the queue the trunk tracks, never the file on disk: that one
+/// can be another branch's, or be made a link once the refusal is printed.
+#[test]
+fn the_fix_for_a_linked_queue_copies_what_the_trunk_tracks_not_the_disk() {
+    for detached in [false, true] {
+        let r = Repo::new(&format!("queue-link-disk-{detached}"));
+        r.ok(&r.main, &["add", "first"]);
+        let queue = r.tasks();
+        link_queue(&r);
+        let secret = r.main.parent().unwrap().join("secret.md");
+        std::fs::write(&secret, "TOP SECRET\n").unwrap();
+        if detached {
+            r.git(&r.main, &["checkout", "-q", "--detach"]);
+        }
+        let err = r.refuses(&r.main, &["add", "second"]);
+        std::fs::remove_file(r.main.join("docs/TASKS.md")).unwrap();
+        std::os::unix::fs::symlink(&secret, r.main.join("docs/TASKS.md")).unwrap();
+        follow_fix(&r, &err);
+        assert_eq!(r.tasks(), queue, "{err}");
+        let staged = r.git(&r.main, &["show", ":TASKS.md"]);
+        assert_eq!(staged.trim(), queue.trim(), "{err}");
+    }
+}
+
+/// A tracked `.md` file that is no queue is not offered as one, and with the
+/// trunk checked out nowhere the fix says where to run it.
+#[test]
+fn the_fix_for_a_queue_linked_to_a_tracked_document_restores_the_rows() {
+    let r = Repo::new("queue-link-document");
+    r.ok(&r.main, &["add", "first"]);
+    let queue = r.tasks();
+    commit_queue_link(&r, std::path::Path::new("PROTOCOL.md"));
+    r.git(&r.main, &["checkout", "-q", "--detach"]);
+    let err = r.refuses(&r.main, &["ls"]);
+    assert!(err.contains("at the top of a checkout of main"), "{err}");
+    r.git(&r.main, &["checkout", "-q", "main"]);
+    let err = r.refuses(&r.main, &["ls"]);
+    assert!(err.contains("not a queue file"), "{err}");
+    follow_fix(&r, &err);
+    assert_eq!(r.tasks(), queue, "{err}");
+}
+
+/// A link that reaches a tracked queue by another spelling of the checkout's
+/// path, or through a linked folder in it, keeps the rows added since.
+#[test]
+fn the_fix_for_a_linked_queue_follows_the_link_to_the_tracked_file() {
+    for through_alias in [true, false] {
+        let r = Repo::new(&format!("queue-link-alias-{through_alias}"));
+        r.ok(&r.main, &["add", "first"]);
+        r.ok(&r.main, &["add", "second"]);
+        let queue = r.tasks();
+        std::fs::create_dir_all(r.main.join("docs")).unwrap();
+        std::fs::copy(r.main.join("TASKS.md"), r.main.join("docs/TASKS.md")).unwrap();
+        let alias = r.root.join("alias");
+        std::os::unix::fs::symlink(&r.main, &alias).unwrap();
+        std::os::unix::fs::symlink("docs", r.main.join("d")).unwrap();
+        r.git(&r.main, &["add", "docs", "d"]);
+        let to = match through_alias {
+            true => alias.join("docs/TASKS.md"),
+            false => PathBuf::from("d/TASKS.md"),
+        };
+        commit_queue_link(&r, &to);
+        let moved = queue.replace("second", "second, edited since");
+        std::fs::write(r.main.join("docs/TASKS.md"), &moved).unwrap();
+        r.git(&r.main, &["commit", "-qam", "edit", "--no-verify"]);
+        let err = r.refuses(&r.main, &["ls"]);
+        follow_fix(&r, &err);
+        assert_eq!(r.tasks(), moved, "{to:?}: {err}");
+    }
+}
+
 #[test]
 fn a_queue_links_text_is_printed_escaped() {
     let r = Repo::new("queue-link-text");

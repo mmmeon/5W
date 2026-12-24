@@ -25,7 +25,7 @@ use crate::bail;
 use crate::git;
 use crate::queue::{self, State};
 use crate::store::Repo;
-use crate::util::{Res, short};
+use crate::util::{Res, shell_word, short};
 use crate::wt;
 use std::collections::HashSet;
 
@@ -395,6 +395,19 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // --- preflight ------------------------------------------------------------------
     let branch_wt = git::worktree_of(p, &branch)?;
     if let Some(w) = &branch_wt {
+        // The primary worktree is not ours to remove: the ship would land, then
+        // fail. Refusing here also keeps a rebase from rewriting its checkout.
+        if w == p {
+            // A trunk checked out elsewhere cannot be switched to.
+            let to = match git::worktree_of(p, trunk)? {
+                Some(_) => "--detach",
+                None => trunk,
+            };
+            bail!(
+                "{branch} is checked out in the primary worktree; `git switch {to}` there, `{} add {branch}`, then ship again",
+                repo.cfg.cmd_wt
+            );
+        }
         wt::refuse_locked(w)?;
         let subs = git::submodules(w)?;
         if git::dirty_deep(w, &subs)? {
@@ -486,7 +499,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // Eligible: before the first write (a rebase, or the landing), the worktree
     // it removes once landed has to be removable. Under `--accepted` this stops
     // the run here, with every branch before it landed whole.
-    if let Some(w) = branch_wt.as_ref().filter(|w| **w != *p) {
+    if let Some(w) = &branch_wt {
         let removal = [crate::writable::Part::Removal(w.clone())];
         crate::writable::require(repo, &removal, rerun)?;
     }
@@ -737,8 +750,10 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         && let Err(e) = wt::remove(repo, &branch, false)
     {
         bail!(
-            "{branch} landed on {trunk}, but its worktree could not be removed ({e}); `{} rm {branch}` then `git update-ref -d refs/heads/{branch}`",
-            repo.cfg.cmd_wt
+            "{branch} landed on {trunk}, but its worktree could not be removed ({e}); `{} rm {}` then `{}`",
+            repo.cfg.cmd_wt,
+            shell_word(&branch),
+            wt::delete_ref_command(&branch, &tip)
         );
     }
 
@@ -768,7 +783,10 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     }
     // Not `git branch -D`: that also rewrites `.git/config`, which may be read-only.
     git::delete_branch_at(p, &branch, &tip).map_err(|e| {
-        format!("{branch} landed on {trunk}, but its branch was not deleted ({e}); `git update-ref -d refs/heads/{branch}`")
+        format!(
+            "{branch} landed on {trunk}, but its branch was not deleted ({e}); `{}`",
+            wt::delete_ref_command(&branch, &tip)
+        )
     })?;
     git::config_remove_section(p, &format!("git-town-branch.{branch}"));
     println!(
