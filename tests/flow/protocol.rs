@@ -2335,6 +2335,125 @@ fn an_edit_staged_on_an_old_queue_is_refused_after_a_write_caught_the_files_up()
 }
 
 #[test]
+fn text_staged_on_an_old_queue_that_the_files_lack_is_named_before_it_is_dropped() {
+    // Prose outside any row; the file is then put right without it.
+    let r = missed_a_branch("behind-staged-prose");
+    let t = r
+        .tasks()
+        .replace("## Open\n", "## Open\n\nkeep this note\n");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    follow_fix(&r, "`git show main:TASKS.md > TASKS.md`");
+    let (ok, err) = commits(&r, &["commit", "-qm", "wip"]);
+    assert!(
+        !ok && err.contains("has text as the files do not: `git -C ")
+            && err.contains(" diff --cached -- TASKS.md` shows it")
+            && !err.contains("the files hold too"),
+        "{err}"
+    );
+    // Kept in the file, it is dropped from the index without a loss.
+    let t = r
+        .tasks()
+        .replace("## Open\n", "## Open\n\nkeep this note\n");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    let (ok, err) = commits(&r, &["commit", "-qm", "wip"]);
+    assert!(!ok && err.contains("the files hold too"), "{err}");
+    follow_fix(&r, &err);
+    let (ok, err) = commits(&r, &["commit", "-qam", "a note"]);
+    assert!(ok, "{err}");
+    let queue = r.git(&r.main, &["show", "main:TASKS.md"]);
+    assert!(
+        queue.contains("s/new") && queue.contains("keep this note"),
+        "{queue}"
+    );
+}
+
+#[test]
+fn a_row_staged_beside_a_missed_one_and_then_changed_is_named_and_no_diff_promised() {
+    let r = missed_a_branch("behind-staged-row");
+    let first = r.line(1);
+    let t = r
+        .tasks()
+        .replace(&first, &format!("{first}\n- [ ] #9 by hand"));
+    std::fs::write(r.main.join("TASKS.md"), &t).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    std::fs::write(
+        r.main.join("TASKS.md"),
+        t.replace("#9 by hand", "#9 changed"),
+    )
+    .unwrap();
+    let (ok, err) = commits(&r, &["commit", "-qm", "add #9"]);
+    assert!(
+        !ok && err.contains("what is staged there has #9 as the files do not: `git -C ")
+            && err.contains(" diff --cached -- TASKS.md` shows it")
+            && !err.contains("catches it up")
+            && !err.contains(" apply"),
+        "{err}"
+    );
+    // The file's #9 is the one to keep: what is staged goes, a write takes #1 in.
+    follow_fix(&r, &err);
+    let reset = err.split('`').nth(3).unwrap();
+    assert!(reset.contains(" reset -q -- TASKS.md"), "{err}");
+    follow_fix(&r, &format!("`{reset}`"));
+    r.ok(&r.main, &["set", "1", "level", "3"]);
+    let (ok, err) = commits(&r, &["commit", "-qam", "add #9"]);
+    assert!(ok, "{err}");
+    let queue = r.git(&r.main, &["show", "main:TASKS.md"]);
+    assert!(
+        queue.contains("s/new") && queue.contains("#9 changed"),
+        "{queue}"
+    );
+}
+
+#[test]
+fn the_hook_refuses_a_missed_row_reworded_by_hand_until_it_is_settled() {
+    let r = missed_a_branch("behind-commit-reworded");
+    let t = r.tasks().replace("#1 first", "#1 first, reworded");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    let (ok, err) = commits(&r, &["commit", "-qam", "chore(tasks): set #1 title"]);
+    assert!(
+        !ok && err.contains("it undoes main's #1 — settle #1 by hand, `git -C "),
+        "{err}"
+    );
+    follow_fix(&r, &err);
+    let t = r.tasks().replace("s/old", "s/new");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    let (ok, err) = commits(&r, &["commit", "-qam", "chore(tasks): set #1 title"]);
+    assert!(ok, "{err}");
+    let queue = r.git(&r.main, &["show", "main:TASKS.md"]);
+    assert!(
+        queue.contains("s/new") && queue.contains("#1 first, reworded"),
+        "{queue}"
+    );
+}
+
+#[test]
+fn an_index_marker_older_than_the_files_keeps_its_start() {
+    let r = Repo::new("behind-older-marker");
+    r.ok(&r.main, &["add", "first", "branch:s/old"]);
+    r.ok(&r.main, &["add", "second"]);
+    let start = r.git(&r.main, &["rev-parse", "main"]);
+    r.ok(&r.main, &["set", "2", "level", "3"]);
+    let mid = r.git(&r.main, &["rev-parse", "main"]);
+    {
+        let _ro = sandboxed(&r);
+        r.lands_behind(&r.main, &["set", "1", "branch", "s/new"]);
+    }
+    let tip = r.git(&r.main, &["rev-parse", "main"]);
+    // As if the index had missed the commit before, which it now has.
+    let marker = r.main.join(".git/5w-missed-main");
+    std::fs::write(&marker, format!("{start} {mid}\n")).unwrap();
+    let t = r.tasks().replace("## Done", "- [ ] #9 by hand\n\n## Done");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+
+    let err = r.fails(&r.main, &["lint", "--staged"]);
+    assert!(err.contains("it undoes main's #1 — "), "{err}");
+    let text = std::fs::read_to_string(&marker).unwrap();
+    assert_eq!(text, format!("{start} {tip}\n"));
+}
+
+#[test]
 fn the_hook_refuses_the_old_archive_a_checkout_left_behind_would_commit() {
     let r = Repo::new("behind-commit-archive");
     r.commit_in(&r.main, "f", "a\n");
@@ -2411,10 +2530,13 @@ fn a_checkout_left_behind_commits_what_does_not_undo_the_queue() {
 
 #[test]
 fn a_hand_edit_over_a_marker_left_over_commits() {
-    // The row the missed commits changed, edited anew; then put back as it was
+    // On the row the missed commits changed: what they changed edited anew, one
+    // of two such fields, and the title alone. Then the row put back as it was
     // before them, while another row they changed reads as main has it.
     let edits = [
+        (["set", "1", "branch", "s/newer"], "s/newer", "s/other"),
         (["set", "1", "level", "3"], "!3", "!1"),
+        (["set", "1", "level", "3"], "#1 first", "#1 first, reworded"),
         (["add", "second", "--body", "b"], "s/new", "s/old"),
     ];
     for (missed, from, to) in edits {
