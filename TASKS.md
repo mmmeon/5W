@@ -120,6 +120,11 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   (3) doctor flags an entry under a configured 5w.worktreeRoot by its real path only, so after a swap the note goes away. Test the steps too, or say in the README that a symlink through such a root is neither refused nor reliably flagged.
   Nits: rewrap the doc comment of inner_entry_notes; an entry that passes through one listed repository and lies inside a second is reported only as passing through the first.
   Acceptance: a test for (1) and (2) that ends in a refusal, failing without the fix; modes restored at the end.
+- [ ] #238 The pre-commit hook and ship do not know that a checkout is behind: a commit of the stale TASKS.md undoes the edit @queue !2 needs:230 from:#230
+  From the review of #230, 2026-12-24, both reproduced there and both on main before it.
+  (1) With the hook installed: an edit (set 1 branch s/new) that the checkout missed, then git commit -am "chore(tasks): set #1 title" there. It exits 0 and the trunk is back to the old branch. A missed add is refused already ("deleted"). Fix: lint --staged reads the marker of #230; refuse when the staged queue file is, byte for byte, one of the older trunk versions while the marker stands, naming the fix.
+  (2) ship with a checkout that is behind stops on git's own "Please commit your changes or stash them", and committing there is the harmful move of (1). Fix: name 5w's fix in that refusal.
+  Acceptance: a test for each, failing without the fix; the trunk's row unchanged in (1).
 
 ## Done
 
