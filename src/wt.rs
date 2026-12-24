@@ -972,6 +972,12 @@ pub fn refuse_busy(repo: &Repo, branch: &str, ops: &[&str], then: &str) -> Res<(
             "{branch} is mid-{op} in {at}, which is gone (if it was moved, git worktree repair <its new path> keeps the {op}); {unlock}`git worktree prune` to drop that {op}, then {then}"
         );
     }
+    // Its `.git` file alone can be written again; a prune would drop the
+    // operation and the commits made in it.
+    let repair = match *dir == repo.primary || dir.join(".git").exists() {
+        true => "",
+        false => "its .git file is gone: `git worktree repair`, then ",
+    };
     // Its ref moved all the same (by hand, by a 5w before #236, in a race): the
     // rebase cannot finish, and an abort would put the ref back where it began.
     let moved = ["rebase-merge", "rebase-apply"].iter().find_map(|d| {
@@ -983,19 +989,13 @@ pub fn refuse_busy(repo: &Repo, branch: &str, ops: &[&str], then: &str) -> Res<(
     });
     if let Some(now) = moved {
         bail!(
-            "{branch} is mid-rebase in {at} and has moved since that began, so it cannot finish; `git rebase --quit` there ends it and leaves {branch} at {} (`--abort` would take it back), then {then}",
+            "{branch} is mid-rebase in {at} and has moved since that began, so it cannot finish; {repair}`git rebase --quit` there ends it and leaves {branch} at {} (`--abort` would take it back), then {then}",
             crate::util::short(&now)
         );
     }
     let how = match *op {
         "bisect" => "`git bisect reset`",
         _ => "`git rebase --continue` or `git rebase --abort`",
-    };
-    // Its `.git` file alone can be written again; a prune would drop the
-    // operation and the commits made in it.
-    let repair = match *dir == repo.primary || dir.join(".git").exists() {
-        true => "",
-        false => "its .git file is gone: `git worktree repair`, then ",
     };
     bail!("{branch} is mid-{op} in {at}; {repair}finish or abort it there ({how}), then {then}");
 }
