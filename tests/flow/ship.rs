@@ -1038,6 +1038,106 @@ fn ship_refuses_a_locked_worktree_before_the_trunk_moves() {
     assert!(!r.main.join("thing.txt").exists());
 }
 
+/// What a refused ship leaves alone: trunk, branch, worktree and the task row.
+fn nothing_landed(r: &Repo, wt: &std::path::Path, trunk: &str, branch: &str, row: &str) {
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    assert_ne!(r.git(&r.main, &["branch", "--list", branch]), "");
+    assert!(wt.exists());
+    assert_eq!(r.line(1), row);
+}
+
+// A guard: #189's `submodule_blocker` already refuses this on main, so this test
+// passes without #187's changes.
+#[test]
+fn ship_refuses_a_submodule_commit_no_remote_has_before_landing() {
+    let r = Repo::new("shipsubunpushed");
+    let up = r.root.join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    r.git(&up, &["init", "-q", "-b", "main"]);
+    r.commit_in(&up, "f", "1\n");
+    let file = ["-c", "protocol.file.allow=always", "submodule"];
+    let mut add = file.to_vec();
+    add.extend(["add", "-q", up.to_str().unwrap(), "sub"]);
+    r.git(&r.main, &add);
+    r.git(&r.main, &["commit", "-qm", "add submodule"]);
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    let mut init = file.to_vec();
+    init.extend(["update", "-q", "--init", "sub"]);
+    r.git(&wt, &init);
+    r.commit_in(&wt.join("sub"), "f", "2\n");
+    r.git(&wt, &["commit", "-qam", "bump sub"]);
+    r.ok(&wt, &["submit", "1"]);
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let row = r.line(1);
+    let err = r.refuses(&r.main, &["ship", "core/thing"]);
+    assert!(
+        err.contains("submodule sub") && err.contains("commits no remote has"),
+        "{err}"
+    );
+    nothing_landed(&r, &wt, &trunk, "core/thing", &row);
+}
+
+#[test]
+fn ship_refuses_a_read_only_subdirectory_before_landing() {
+    let r = Repo::new("shiprosub");
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    std::fs::create_dir_all(wt.join("sub")).unwrap();
+    r.commit_in(&wt, "sub/f", "f\n");
+    r.commit_in(&wt, "top", "t\n");
+    r.ok(&wt, &["submit", "1"]);
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let row = r.line(1);
+    let ro = ReadOnly::new(wt.join("sub"));
+    let err = r.refuses(&r.main, &["ship", "core/thing"]);
+    assert!(
+        err.contains("sub") && err.contains("cannot be changed"),
+        "{err}"
+    );
+    nothing_landed(&r, &wt, &trunk, "core/thing", &row);
+    assert!(wt.join("top").exists() && wt.join("sub/f").exists());
+    drop(ro);
+    // Writable but not to be searched: its entries cannot be removed either.
+    // And one of the worktree's own git directory's.
+    use std::os::unix::fs::PermissionsExt;
+    let own = r.main.join(".git/worktrees/core-thing/logs");
+    for (dir, mode) in [(wt.join("sub"), 0o666), (own, 0o555)] {
+        let set = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        set(mode);
+        let o = r.cli(&r.main, &["ship", "core/thing"]);
+        set(0o755);
+        assert!(!o.status.success(), "{dir:?}: {o:?}");
+        nothing_landed(&r, &wt, &trunk, "core/thing", &row);
+    }
+    r.ok(&r.main, &["ship", "core/thing"]);
+    assert!(r.main.join("top").exists() && !wt.exists());
+}
+
+/// `git branch -D` rewrites `.git/config`; the follow-up names the ref
+/// deletion, quoted for the shell, and a name with `$` shows why.
+#[test]
+fn a_ship_that_cannot_delete_its_branch_suggests_update_ref_quoted() {
+    let r = Repo::new("shipnodel");
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "core/it$s"]);
+    let wt = r.wt("core/it$s");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    // The loose ref cannot be deleted from a directory that takes no entries.
+    let tip = r.git(&wt, &["rev-parse", "HEAD"]);
+    let ro = ReadOnly::new(r.main.join(".git/refs/heads/core"));
+    let err = r.fails(&r.main, &["ship", "core/it$s"]);
+    assert!(
+        err.contains(&format!("git update-ref -d 'refs/heads/core/it$s' {tip}`"))
+            && !err.contains("branch -D"),
+        "{err}"
+    );
+    drop(ro);
+}
+
 #[test]
 fn a_stacked_branch_changed_after_review_is_refused_once_its_parent_landed() {
     let r = Repo::new("stackdrift");
@@ -1681,4 +1781,99 @@ fn the_pre_commit_hook_lints_under_a_commit_run_with_dash_c() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success(), "the hook did not run: {err}");
     assert!(err.contains("a queue edit is its own commit"), "{err}");
+}
+
+/// A submitted (or accepted) branch, its worktree removed and the branch checked out
+/// in the primary worktree: what no ship can finish, since that one is not removed.
+fn branch_in_the_primary(name: &str, accept: bool) -> Repo {
+    let r = Repo::new(name);
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "s/p"]);
+    let wt = r.wt("s/p");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    if accept {
+        r.ok(&r.main, &["accept", "1"]);
+    }
+    r.ok(&r.main, &["wt", "rm", "s/p"]);
+    r.git(&r.main, &["checkout", "-q", "s/p"]);
+    r
+}
+
+fn nothing_moved(r: &Repo, args: &[&str], trunk: &str, tasks: &str) {
+    let out = r.refuses(&r.main, args);
+    assert!(
+        out.contains("checked out in the primary worktree")
+            && out.contains("switch")
+            && !out.contains("landed"),
+        "{out}"
+    );
+    assert_eq!(out.trim().lines().count(), 1, "{out}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    r.git(&r.main, &["rev-parse", "--verify", "-q", "refs/heads/s/p"]);
+    assert_eq!(r.git(&r.main, &["show", "main:TASKS.md"]), tasks);
+}
+
+#[test]
+fn ship_refuses_a_branch_checked_out_in_the_primary_before_the_trunk_moves() {
+    for (name, accept, args) in [
+        ("primaryforce", false, vec!["ship", "s/p", "--force"]),
+        ("primaryplain", false, vec!["ship", "s/p"]),
+        ("primarysync", false, vec!["ship", "s/p", "--sync"]),
+        ("primaryaccepted", true, vec!["ship", "s/p"]),
+    ] {
+        let r = branch_in_the_primary(name, accept);
+        // Behind the trunk, so --sync has a rebase to make in the primary's checkout.
+        if args.contains(&"--sync") {
+            r.git(&r.main, &["checkout", "-q", "main"]);
+            r.commit_in(&r.main, "other.txt", "more\n");
+            r.git(&r.main, &["checkout", "-q", "s/p"]);
+        }
+        let trunk = r.git(&r.main, &["rev-parse", "main"]);
+        let tasks = r.git(&r.main, &["show", "main:TASKS.md"]);
+        let tip = r.git(&r.main, &["rev-parse", "s/p"]);
+        nothing_moved(&r, &args, &trunk, &tasks);
+        assert_eq!(r.git(&r.main, &["rev-parse", "s/p"]), tip);
+    }
+}
+
+/// The steps the refusal names work as written, with the trunk free and with it
+/// checked out in another worktree, where it cannot be switched to.
+#[test]
+fn the_steps_out_of_the_primary_worktree_let_the_branch_ship() {
+    for (name, elsewhere) in [("primaryfix", false), ("primaryfixelse", true)] {
+        let r = branch_in_the_primary(name, true);
+        if elsewhere {
+            let wt = r.root.join("trunk");
+            r.git(
+                &r.main,
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+            );
+        }
+        let out = r.refuses(&r.main, &["ship", "s/p"]);
+        let to = if elsewhere { "--detach" } else { "main" };
+        let steps = format!("`git switch {to}` there, `5w wt add s/p`, then ship again");
+        assert!(out.contains(&steps), "{out}");
+        r.git(&r.main, &["switch", "-q", to]);
+        r.ok(&r.main, &["wt", "add", "s/p"]);
+        r.ok(&r.main, &["ship", "s/p"]);
+        assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+    }
+}
+
+#[test]
+fn ship_accepted_stops_before_a_branch_checked_out_in_the_primary_lands() {
+    let r = branch_in_the_primary("primaryacceptedrun", true);
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let tasks = r.git(&r.main, &["show", "main:TASKS.md"]);
+    let out = r.fails(&r.main, &["ship", "--accepted"]);
+    assert!(
+        out.contains("stopped at s/p: s/p is checked out in the primary worktree")
+            && out.contains("none shipped"),
+        "{out}"
+    );
+    assert_eq!(out.trim().lines().count(), 1, "{out}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    r.git(&r.main, &["rev-parse", "--verify", "-q", "refs/heads/s/p"]);
+    assert_eq!(r.git(&r.main, &["show", "main:TASKS.md"]), tasks);
 }
