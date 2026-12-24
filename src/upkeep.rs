@@ -339,13 +339,12 @@ impl HookAt {
             )))
         })
         .map_err(|e| {
+            let p = self.path.display().to_string();
+            let mode = fs::metadata(self.real())
+                .map_or(0o755, |m| Self::with_execute(m.permissions().mode() & 0o7777));
+            let fix = crate::writable::command_line("chmod", &[format!("{mode:o}"), p.clone()]);
             format!(
-                "cannot make {} executable, and git ignores it as it is: {e}; its owner runs `{}`",
-                self.path.display(),
-                crate::writable::command_line(
-                    "chmod",
-                    &["a+rx".into(), self.path.display().to_string()]
-                )
+                "cannot make {p} executable, and git ignores it for whoever cannot run it: {e}; its owner runs `{fix}` where it can be changed"
             )
         })
     }
