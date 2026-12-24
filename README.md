@@ -319,7 +319,10 @@ worktree has uncommitted, the age of its last commit, and whether it is submitte
 sent back. It reads only git and the queue, so it cannot say whether an agent is still at work; the
 age is the hint. `--json` gives a row a line, with `group` and a `git` object (null with no branch):
 `name`, `tip`, `ahead`, `behind`, `merged`, `committed` (epoch seconds), `worktree`, `dirty`,
-`review`, `moved` (since the submit) and `since`, by how many commits (null when it was rewritten).
+`review`, `moved` (since the submit) and `since`, by how many commits. `moved` and `since` are null
+on a row not submitted; `since` is also null when the branch was rewritten, and both are when
+`submitted:` names no one commit (a prefix several share, or no sha). A sha this clone lacks counts
+as moved.
 `dirty` is null with no `worktree`, and with one that git could not read. `--json` and `--ids` list
 the waiting rows too, last, with `group` `blocked`.
 
@@ -890,6 +893,10 @@ the same command runs under any CI, in a server hook, and by hand:
 5w ci --base <old> --head <new> --branch <name>           # a change request into the trunk
 ```
 
+`ci` prints its usage only when `help`, `-h` or `--help` comes first. One further on that is no
+flag's value is refused, and so is a flag whose value is another flag's name: an unquoted empty
+variable does not turn a check into a pass.
+
 - **A push to the trunk:** every commit in the range is linted as landing on the trunk, and under
   `gate_trunk` each one that adds code is covered by a landing record (*What the gate guarantees*).
   A new tip whose `.5w.toml` the config rejects is refused, naming its line and error (a `requires`
@@ -1223,8 +1230,8 @@ The queue is read by agents, so every read is priced in tokens.
   start with `--`.
 - **Colour only for a person:** styling is off when stdout is not a terminal, under `NO_COLOR` or
   `TERM=dumb`, and with `--no-color`. That flag is global — any command, any position — except where
-  it is text: a `--body`, `--expected` or `-m` value, any value of a `ci` flag, `reject`'s reason and `report`'s text once
-  they begin, and anything after `--`.
+  it is text: a `--body`, `--expected` or `-m` value, any value of a `ci` flag, `reject`'s reason
+  and `report`'s text once they begin, and anything after `--`.
   A refusal (`5w: <error>`) is red by the same rules, judged on stderr: coloured only when stderr is
   a terminal, byte-identical otherwise.
 - **The brief is the worker's only document.** `delegate` prints the task, the rework note, the

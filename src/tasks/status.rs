@@ -54,6 +54,8 @@ enum Review {
     Rejected,
     /// Submitted, and the commits since; `None` when that cannot be counted.
     Submitted(Option<u64>),
+    /// Submitted, at what names no one commit: moved or not, nothing says.
+    Unclear,
 }
 
 impl Review {
@@ -64,6 +66,7 @@ impl Review {
             Review::Submitted(Some(0)) => Some("submitted".into()),
             Review::Submitted(Some(n)) => Some(format!("submitted, moved since (+{n} commits)")),
             Review::Submitted(None) => Some("submitted, moved since".into()),
+            Review::Unclear => Some("submitted, cannot tell if moved".into()),
         }
     }
 }
@@ -127,6 +130,7 @@ impl Branch {
             Review::Rejected => ("\"rejected\"", "null", None),
             Review::Submitted(Some(0)) => ("\"submitted\"", "false", Some(0)),
             Review::Submitted(n) => ("\"submitted\"", "true", n),
+            Review::Unclear => ("\"submitted\"", "null", None),
         };
         let dirty = self.dirty.as_ref().map_or("null".into(), |files| {
             let files: Vec<String> = files.iter().map(|f| js(f)).collect();
@@ -173,14 +177,15 @@ fn branch_of(q: &Q, t: &Task, wts: &[git::Worktree]) -> Option<Branch> {
         .find(|w| w.branch.as_deref() == Some(name.as_str()) && w.path.is_dir())
         .map(|w| w.path.clone());
     let review = match (t.state, &t.rework, &t.submitted) {
-        (State::Review, _, sub) => Review::Submitted(sub.as_ref().and_then(|sub| {
-            match git::recorded(p, sub) {
-                // Rewritten since, the submitted commit is no ancestor: how many
-                // commits it moved by says nothing.
-                git::Recorded::Commit(c) if git::is_ancestor(p, &c, &tip) => count(&c, &tip),
-                _ => None,
+        (State::Review, _, sub) => match sub.as_ref().map(|sub| git::recorded(p, sub)) {
+            // Rewritten since, the submitted commit is no ancestor: how many
+            // commits it moved by says nothing.
+            Some(git::Recorded::Commit(c)) if git::is_ancestor(p, &c, &tip) => {
+                Review::Submitted(count(&c, &tip))
             }
-        })),
+            Some(git::Recorded::Ambiguous | git::Recorded::Invalid) => Review::Unclear,
+            _ => Review::Submitted(None),
+        },
         (_, Some(_), _) => Review::Rejected,
         _ => Review::None,
     };

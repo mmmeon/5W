@@ -52,12 +52,10 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if matches!(a, "-h" | "--help" | "help") {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        // Empty is a variable CI left unset; nothing at all is a value that got lost.
-        if VALUED.contains(&a) && i + 1 == args.len() {
+        // Empty is a variable CI left unset; nothing at all, or the next flag, is a
+        // value that got lost, as an unquoted empty variable is.
+        let lost = args.get(i + 1).is_none_or(|v| VALUED.contains(&&**v));
+        if VALUED.contains(&a) && lost {
             bail!("{a} needs a value ({} ci --help)", repo.cfg.cmd_tasks);
         }
         let v = args.get(i + 1).cloned().filter(|v| !v.is_empty());
