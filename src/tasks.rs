@@ -1370,7 +1370,7 @@ fn doctor(repo: &Repo) -> Res<()> {
 
 /// One note per `delegate.context` entry that names no file (an entry ending
 /// `/`: no directory) in the checkout, which briefs leave out. Missing and
-/// leading out of the checkout read alike (`util::resolved_inside`), so the note
+/// leading out of the checkout read alike (`inside`), so the note
 /// never tells whether a path outside exists. An entry that is outside by its
 /// text is `skipped_doc_notes`'s. None in a bare repository, which has no
 /// checkout.
@@ -1384,14 +1384,15 @@ fn missing_context_notes(repo: &Repo) -> Vec<String> {
         .filter(|d| crate::config::doc_path_ok(d))
         .filter(|d| {
             let dir = d.ends_with('/');
-            !crate::util::resolved_inside(&repo.primary, d.trim_end_matches('/'))
-                .is_some_and(|p| if dir { p.is_dir() } else { p.is_file() })
+            let rel = d.trim_end_matches('/');
+            let p = repo.primary.join(rel);
+            !(inside(&repo.primary, rel) && if dir { p.is_dir() } else { p.is_file() })
         })
         .map(|d| {
             let what = if d.ends_with('/') { "directory" } else { "file" };
             let d = crate::util::shown(d, 120);
             format!(
-                "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it), so briefs leave it out — fix the path or drop it"
+                "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it or into .git), so briefs leave it out — fix the path or drop it"
             )
         })
         .collect()

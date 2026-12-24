@@ -1005,6 +1005,10 @@ fn an_area_doc_is_judged_as_written_and_a_link_by_where_it_leads() {
     let doctor = r.ok(&r.main, &["doctor"]);
     let skipped = doctor.matches("is skipped by every brief").count();
     assert_eq!(skipped, 3, "{doctor}");
+    assert!(
+        doctor.contains("delegate.context lists gl/config"),
+        "{doctor}"
+    );
 }
 
 /// #201: a brief escapes the doc paths it prints, and a task's body never cites
