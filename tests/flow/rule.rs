@@ -216,6 +216,41 @@ fn a_rejected_commit_stays_rejected_when_submitted_again() {
     no(&r, "y", &["reviewed", "1", "--at", &at], "was rejected at");
 }
 
+/// The trunk holding #1's review events (#231) neither clears the rejected
+/// commit nor keeps the rework from being submitted, reviewed and landed.
+#[test]
+fn a_review_ref_merged_into_the_trunk_changes_no_evidence() {
+    if !testable() {
+        return;
+    }
+    for require_task in [false, true] {
+        let (r, w) = submitted("rule-merged", PASS, "");
+        if require_task {
+            let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+            let on = cfg.replace("require_task = false", "require_task = true");
+            assert_ne!(on, cfg);
+            std::fs::write(r.main.join(".5w.toml"), on).unwrap();
+            r.git(&r.main, &["commit", "-qam", "chore: require a task"]);
+        }
+        let at = tip(&r);
+        ok(&r, "y", &["reviewed", "1", "--at", &at]);
+        ok(&r, "z", &["reject", "1", "no"]);
+        r.git(
+            &r.main,
+            &["merge", "-q", "-s", "ours", "--no-edit", "refs/5w/review/1"],
+        );
+        no(&r, "x", BY_RULE, "#1 is not submitted");
+        ok(&r, "author", &["submit", "1", "f/x"]);
+        no(&r, "x", BY_RULE, "was rejected at");
+        r.commit_in(&w, "fix", "1\n");
+        ok(&r, "author", &["submit", "1", "f/x"]);
+        no(&r, "x", BY_RULE, "no review of");
+        ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
+        ok(&r, "x", BY_RULE);
+        assert!(r.main.join("fix").exists());
+    }
+}
+
 #[test]
 fn a_fix_on_top_of_a_rejected_commit_lands() {
     if !testable() {
@@ -581,4 +616,30 @@ fn a_decision_and_a_gated_trunk_stay_the_owners() {
         .fold("gate_trunk = true\n".into(), |s, l| s + l + "\n");
     r.commit_in(&r.main, ".5w.toml", &gated);
     no(&r, "x", BY_RULE, "gate_trunk is on");
+}
+
+/// #220: a landing by rule goes through ship's preflight, before the check runs.
+#[test]
+fn a_branch_mid_rebase_does_not_land_by_rule() {
+    if !testable() {
+        return;
+    }
+    let (r, w) = submitted("rule-busy", PASS, "");
+    ok(&r, "reviewer", &["reviewed", "1", "--at", &tip(&r)]);
+    let (before, at) = (trunk(&r), tip(&r));
+    r.git(
+        &w,
+        &[
+            "-c",
+            "sequence.editor=sed -i 1s/pick/edit/",
+            "rebase",
+            "-qi",
+            "HEAD~1",
+        ],
+    );
+    no(&r, "x", BY_RULE, "f/x is mid-rebase in ");
+    assert_eq!((trunk(&r), tip(&r)), (before, at));
+    assert!(r.line(1).starts_with("- [ ]"), "{}", r.line(1));
+    let log = std::fs::read_to_string(r.root.join("records/r/1")).unwrap();
+    assert!(!log.contains("using"), "{log}");
 }

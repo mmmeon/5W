@@ -302,63 +302,88 @@ fn logged(rec: &str) -> Option<Logged<'_>> {
     Some((f.next()?, f.next()?, f.next()?, f.next()?))
 }
 
-/// The events of task `id` among `commits`, a first-parent line newest first; a
-/// commit among them that is no event, a note, is passed over. The line ends at
-/// the event that opened the review, whose one parent is the commit it submits
-/// (`record`; every later event has the one before it first): below lies the
-/// work, whose messages are the worker's and no events.
-fn walk<'a>(commits: impl Iterator<Item = Logged<'a>>, id: u64) -> Vec<Event> {
+/// The events of task `id` on the chain whose last commit is `tip`, newest first,
+/// and the commit the walk would have read next: `None` where the chain ended.
+/// `commits` is the first-parent line from `tip` down; one that is no event, a
+/// note, is passed over. The chain ends at the event that opened the review,
+/// whose one parent is the commit it submits (`record`; every later event has
+/// the one before it first): below lies the work, whose messages are the
+/// worker's and no events. After a history rewrite that parent is not what `At:`
+/// says, so a submit or land with one parent ends it too, unless that parent is
+/// an event of the task. A note there, or an event `commits` leaves out, reads as
+/// the work would: 5w writes neither below a submit with one parent.
+fn walk<'a>(
+    tip: &'a str,
+    commits: impl Iterator<Item = Logged<'a>>,
+    id: u64,
+) -> (Vec<Event>, Option<&'a str>) {
     let mut out: Vec<Event> = Vec::new();
-    let mut tip = None;
+    let mut next = Some(tip);
+    let mut lone = false;
     for (sha, parents, time, body) in commits {
-        let tip: &str = tip.get_or_insert(sha);
-        let Ok(time) = time.parse::<i64>() else {
-            continue;
-        };
-        let Some(mut e) = parse(sha, time, body).filter(|e| e.id == id) else {
+        let event = time
+            .parse::<i64>()
+            .ok()
+            .and_then(|t| parse(sha, t, body))
+            .filter(|e| e.id == id);
+        if lone && event.is_none() {
+            break;
+        }
+        next = parents.split(' ').next().filter(|p| !p.is_empty());
+        let Some(mut e) = event else {
             continue;
         };
         if out.is_empty() {
             e.commit = tip.to_string();
         }
-        let opens = e
-            .at
-            .as_ref()
-            .is_some_and(|at| !parents.contains(' ') && parents.starts_with(&at.to_lowercase()));
+        let single = next.is_some() && !parents.contains(' ');
+        let opens = single
+            && e.at
+                .as_ref()
+                .is_some_and(|at| parents.starts_with(&at.to_lowercase()));
+        lone = single && matches!(e.kind, Kind::Submit | Kind::Land);
         out.push(e);
         if opens {
-            break;
+            return (out, None);
         }
     }
-    out
+    (out, next.filter(|_| !lone))
 }
 
-/// `walk` over `git::review_log`'s text, which is oldest first.
-fn chain(text: &str, id: u64) -> Vec<Event> {
-    walk(text.split('\x01').rev().filter_map(logged), id)
+/// The events of `id` on the ref `name`, whose tip is `tip`, newest first.
+/// `done` is the tip of the task's log where the rounds it holds are left out.
+///
+/// The trunk is excluded to save reading the work under the chain, and for
+/// nothing else: a landing that kept another task's review ref as a parent puts
+/// events on the trunk, and a chain cut short there is read again whole (#231).
+fn chain(repo: &Repo, name: &str, tip: &str, id: u64, done: Option<&str>) -> Res<Vec<Event>> {
+    let p = &repo.primary;
+    let trunk = format!("refs/heads/{}", repo.trunk);
+    // A clone may hold the trunk only as `origin/<trunk>`.
+    let trunk = git::rev(p, &trunk).map(|_| trunk);
+    // `git::review_log` is oldest first.
+    let read = |not: &[&str]| {
+        let text = git::review_log(p, name, not)?;
+        let (events, next) = walk(tip, text.split('\x01').rev().filter_map(logged), id);
+        Ok::<_, String>((events, next.is_some_and(|n| Some(n) != done)))
+    };
+    let not: Vec<&str> = trunk.as_deref().into_iter().chain(done).collect();
+    let (events, cut) = read(&not)?;
+    if !cut || trunk.is_none() {
+        return Ok(events);
+    }
+    read(&not[1..]).map(|(events, _)| events)
 }
 
 /// Every event on one task's ref, oldest first: the task's review history, and
 /// what `audit` measures instead of the trunk's queue commits.
 pub fn log(repo: &Repo, id: u64) -> Vec<Event> {
     let name = ref_name(id);
-    if git::rev(&repo.primary, &name).is_none() {
-        return Vec::new();
-    }
-    let trunk = format!("refs/heads/{}", repo.trunk);
-    let done = log_ref_name(id);
-    let mut not: Vec<&str> = Vec::new();
-    // A clone may hold the trunk only as `origin/<trunk>`.
-    if git::rev(&repo.primary, &trunk).is_some() {
-        not.push(&trunk);
-    }
-    if git::rev(&repo.primary, &done).is_some() {
-        not.push(&done);
-    }
-    let Ok(text) = git::review_log(&repo.primary, &name, &not) else {
+    let Some(tip) = git::rev(&repo.primary, &name) else {
         return Vec::new();
     };
-    let mut out = chain(&text, id);
+    let done = git::rev(&repo.primary, &log_ref_name(id));
+    let mut out = chain(repo, &name, &tip, id, done.as_deref()).unwrap_or_default();
     out.reverse();
     out
 }
@@ -369,24 +394,16 @@ pub fn log(repo: &Repo, id: u64) -> Vec<Event> {
 /// has to be one somebody submitted for it (#136).
 pub fn submits(repo: &Repo, id: u64) -> Option<Vec<String>> {
     let p = &repo.primary;
-    let trunk = format!("refs/heads/{}", repo.trunk);
-    let names: Vec<String> = [ref_name(id), log_ref_name(id)]
+    let names: Vec<(String, String)> = [ref_name(id), log_ref_name(id)]
         .into_iter()
-        .filter(|n| git::rev(p, n).is_some())
+        .filter_map(|n| git::rev(p, &n).map(|tip| (n, tip)))
         .collect();
     if names.is_empty() {
         return None;
     }
     let mut out = Vec::new();
-    for name in &names {
-        let not: Vec<&str> = match git::rev(p, &trunk) {
-            Some(_) => vec![&trunk],
-            None => vec![],
-        };
-        let Ok(text) = git::review_log(p, name, &not) else {
-            continue;
-        };
-        for e in chain(&text, id) {
+    for (name, tip) in &names {
+        for e in chain(repo, name, tip, id, None).unwrap_or_default() {
             if let (Kind::Submit, Some(at)) = (e.kind, e.at)
                 && !out.contains(&at)
             {
@@ -599,18 +616,38 @@ pub fn unfetched_remotes(repo: &Repo) -> Vec<String> {
 
 /// Every task's review events, finished rounds included, by id and oldest
 /// first: one walk of both namespaces, for `audit` and `ship`. Each ref's chain
-/// is read as `log` reads it, so a message on the submitted work is no event.
+/// is read as `log` reads it, so a message on the submitted work is no event,
+/// and those of a task the trunk cut short come from a second walk without it.
 pub fn all_logs(repo: &Repo) -> HashMap<u64, Vec<Event>> {
+    let p = &repo.primary;
     let trunk = format!("refs/heads/{}", repo.trunk);
-    let mut out: HashMap<u64, Vec<Event>> = HashMap::new();
     // A clone may hold the trunk only as `origin/<trunk>`.
-    let not = git::rev(&repo.primary, &trunk).map(|_| trunk.as_str());
-    let (Ok(text), Ok(tips)) = (
-        git::review_events(&repo.primary, not),
-        git::review_tips(&repo.primary),
-    ) else {
-        return out;
+    let not = git::rev(p, &trunk).map(|_| trunk.as_str());
+    let Ok(tips) = git::review_tips(p) else {
+        return HashMap::new();
     };
+    let read = |not| git::review_events(p, not).map(|text| logs_of(&text, &tips));
+    let Ok((mut out, cut)) = read(not) else {
+        return HashMap::new();
+    };
+    if !cut.is_empty()
+        && not.is_some()
+        && let Ok((mut whole, _)) = read(None)
+    {
+        // Only theirs: below another's opener lies work, whose messages a history
+        // rewrite can make read as events.
+        for id in cut {
+            out.extend(whole.remove_entry(&id));
+        }
+    }
+    out
+}
+
+/// The events of each ref in `git::review_tips`' text, from the commits in
+/// `git::review_events`', and the tasks whose chain ran on to a commit not there.
+fn logs_of(text: &str, tips: &str) -> (HashMap<u64, Vec<Event>>, HashSet<u64>) {
+    let mut out: HashMap<u64, Vec<Event>> = HashMap::new();
+    let mut cut = HashSet::new();
     let commits: HashMap<&str, Logged> = text
         .split('\x01')
         .filter_map(logged)
@@ -633,7 +670,8 @@ pub fn all_logs(repo: &Repo) -> HashMap<u64, Vec<Event>> {
             continue;
         };
         let mut at = tip;
-        let mut events = walk(
+        let (mut events, next) = walk(
+            tip,
             std::iter::from_fn(|| {
                 let c = commits.get(at)?;
                 at = c.1.split(' ').next().unwrap_or("");
@@ -641,10 +679,13 @@ pub fn all_logs(repo: &Repo) -> HashMap<u64, Vec<Event>> {
             }),
             id,
         );
+        if next.is_some_and(|n| !seen.contains(&(id, n))) {
+            cut.insert(id);
+        }
         events.reverse();
         out.entry(id).or_default().extend(events);
     }
-    out
+    (out, cut)
 }
 
 /// A closed row whose review never ended: `doctor`'s line, and what a failed

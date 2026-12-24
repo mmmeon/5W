@@ -103,22 +103,26 @@ same reason **a repository inside a listed checkout, its worktrees or its worktr
 listed safely**: the caller writes the directories around it, and can swap it for a symlink to a
 repository of theirs, or write its `.git/config` directly. Such an entry admits nothing; 5w run in
 it says it "lies inside" the other, and `doctor` in the outer repository notes it. Keep such a
-repository outside, and list it there. An entry's territory is its root (as written and as real
-path), each worktree its `.git` records, `$FIVEW_WT_ROOT` and the default `../<repo>-wt`. Every
-entry claims its territory, whether or not it admits anything itself. One written inside another's
-checkout is reached through directories the caller writes, so a caller who swaps it for a symlink
-can have your other entries refused wherever it leads: list that repository's real path instead, if
-that is outside every listed checkout. Removing the line, or the caller removing what it names,
-drops its claim too, and an entry inside where it led is then admitted: take such an entry off the
-list with it. **Listing `~`** (a dotfiles repository) makes everything under your home directory its
-territory, so every other entry there is refused: leave `~` out, or keep that repository's checkout
-in a directory of its own. A root set with `git config 5w.worktreeRoot` is not part of an entry's
-territory: 5w cannot see it without reading every listed repository's config on every run. So a
-repository kept inside another repository's configured worktree root must not be listed: `doctor` in
-the outer repository flags it ("lies inside this repository's worktree root"), but unless that root
-is the default, 5w admits it (only a repository inside one of the worktrees there is refused). A
-worktree you add by hand elsewhere (`git worktree add ~/src/x`) is territory itself, but the
-directory it is in is not: do not keep a listed repository inside a directory the caller writes.
+repository outside, and list it there. An entry is judged by every path its symlinks pass through,
+not only as written and where it ends: `~/a`, your symlink to `<root>/vendor/n`, admits nothing
+wherever `vendor/n` leads now ("passes through"), as does one that enters `<root>` and leaves it by
+`..`. A symlink that passes through no other entry's territory admits what it leads to. An entry's
+territory is its root (as written and as real path), each worktree its `.git` records,
+`$FIVEW_WT_ROOT` and the default `../<repo>-wt`. Every entry claims its territory, whether or not it
+admits anything itself. One written inside another's checkout is reached through directories the
+caller writes, so a caller who swaps it for a symlink can have your other entries refused wherever
+it leads: list that repository's real path instead, if that is outside every listed checkout.
+Removing the line, or the caller removing what it names, drops its claim too, and an entry inside
+where it led is then admitted: take such an entry off the list with it. **Listing `~`** (a dotfiles
+repository) makes everything under your home directory its territory, so every other entry there is
+refused: leave `~` out, or keep that repository's checkout in a directory of its own. A root set
+with `git config 5w.worktreeRoot` is not part of an entry's territory: 5w cannot see it without
+reading every listed repository's config on every run. So a repository kept inside another
+repository's configured worktree root must not be listed: `doctor` in the outer repository flags it
+("lies inside this repository's worktree root"), but unless that root is the default, 5w admits it
+(only a repository inside one of the worktrees there is refused). A worktree you add by hand
+elsewhere (`git worktree add ~/src/x`) is territory itself, but the directory it is in is not: do
+not keep a listed repository inside a directory the caller writes.
 
 **Each worktree's own git directory, `.git/worktrees/<n>`, is trusted like `.git/config` and
 `.git/hooks`, so the sandbox must keep it read-only for the caller, the worktrees a session made
@@ -526,28 +530,51 @@ such fix is `git -C <checkout>` with absolute paths, so typed in a worktree it s
 trunk checkout; and `5w ci --branch` reports a queue or archive that is a
 symlink on the trunk rather than reading the link as an empty queue. A temporary file or private index a killed run left in the
 git dir (`5w-write-<pid>-<n>-<file>`, `5w-index-<pid>`) is removed by the next write, under the lock. If the checkout cannot take a change the trunk already has
-(its `index.lock` held), the refusal names the rows committed and a fix that applies that commit's
-own diff to the working files and index, keeping anything else in them (`--3way` where a hand
-edit is in the way); both index entries change in one `update-index`, so a failure leaves neither
+(its `index.lock` held, or its files read-only, as a sandbox mounts them), the edit has landed: it
+exits 0, since a caller that reads a failure repeats the edit and an `add` adds twice, and says on
+stderr which rows were committed and a fix. A commit that did not land still exits 1. The fix is one
+command for every commit the checkout missed so far, the same one `5w doctor` names: it applies the trunk's
+diff to the working files and index, each where it is behind. Where a working file is edited by hand a diff can meet the
+edit (and `git apply --3way` refuses a file that is not as the index has it), so the message names a write instead: any 5w edit made
+where the checkout can be written takes the missed rows in and keeps the hand edits; both index entries change in one `update-index`, so a failure leaves neither
 moved and that diff applies. Left so, the next write usually catches the checkout up first (`checkout caught up:
-#2`): where its index entries are a recent trunk commit's files exactly, the index takes the
+#2`): where its index entries are, exactly, the files of a trunk commit since the marker's (with no marker, one of the last ten before the tip), the index takes the
 trunk's, and each working row changed since takes the trunk's version unless edited there by
-hand. Not after a repo's first archive: the checkout's queue still holds the rows the trunk's new
-archive has, so every command refuses on duplicate ids before a write can run, and that refusal
-names the same diff to apply. Its index lacks the archive too, so an ordinary `git commit` there
-would take the archive off the trunk (after a later archive, its new rows): `5w doctor` names that
-diff as well, and `lint` (the pre-commit hook, a push) refuses the closed rows it would move back into
+hand.
+
+Until then the checkout's files are behind the trunk, and a marker says so: `5w-behind-<trunk>` in
+the git dir, holding the trunk's tip before the first commit the working files missed and after the
+last. With no marker, a read takes the working file as before and pays one file lookup for the queue and one for the archive, and no git
+command, to know it. With one, the working files are compared, byte for byte, with the trunk's versions
+from its tip back to that commit and no further, however long the history. Files that are one of those versions
+hold no edit, so every command, reads and edits, takes the trunk's committed copy. With a hand edit in either
+file (a row added on top of an old copy), both are read as the checkout has them, the archive without the rows
+the checkout's queue still holds. The checkout is behind while a row the missed commits changed reads there
+otherwise than the trunk has it, and one line on stderr says so: the rows it lacks, which the next write that can reach the
+files takes in, and the rows it differs on (an id both took, a row reworded or deleted), which stay as they are and
+are named, and the marker kept, until they are settled by hand. A marker whose first commit is not on the trunk's history
+(reset, rewritten), or that is garbage or no regular file, is not trusted: the trunk's last 1000 commits are looked through instead, and a file
+that is none of their versions is read as it is. An older version put back by hand while no commit
+was missed has no marker, and is read as it is, like any other hand edit; put back while a marker stands, it
+cannot be told from the miss, and reads as the trunk. `5w doctor` notes files left behind. It also looks
+through the trunk's last 1000 commits where there is no marker, for a checkout an older 5w left behind, so it notes
+such a hand revert too. The next write that reaches the checkout, or `5w lint --staged`, removes a
+marker the checkout has caught up with.
+
+After a missed first archive the checkout reads as above, but its index lacks the archive too, so an ordinary `git commit` there
+would take the archive off the trunk (after a later archive, its new rows): `5w doctor` names
+what catches it up as well (that diff, or a write), and `lint` (the pre-commit hook, a push) refuses the closed rows it would move back into
 the queue. The hook cannot see the commit's subject yet, and a missed archive stages exactly what a
 deliberate unarchive does, so a commit the checkout's index missed leaves a marker,
 `5w-missed-<trunk>` in the git dir, holding the trunk's tip before and after: the hook reads an
-archived row back in the queue as the missed commit, naming the diff, only while the marker stands
+archived row back in the queue as the missed commit, naming the same, only while the marker stands
 for the checkout — while a row those commits changed or moved reads, in its staged queue and
 archive, otherwise than the trunk has it. Other staged edits do not matter: a row added by hand
-over a missed archive is still refused. Once the checkout is fixed by hand (that diff applied, or
+over a missed archive is still refused. Once the checkout is fixed by hand (the diff applied, or
 the files restored), the marker is left over and a deliberate unarchive staged after passes; its
 limit is a row the missed commits archived themselves, which reads as the miss while the marker
-stands (`5w lint --staged` before staging that unarchive clears it). A write that catches the checkout up or updates its index removes it, and so does the hook
-(`5w lint --staged`) once it no longer stands; `5w doctor` names the diff while it stands and notes
+stands (`5w lint --staged` before staging that unarchive clears it). A write that catches the checkout up or updates its index removes `5w-missed-<trunk>`, and so does the hook
+(`5w lint --staged`) once it no longer stands; `5w doctor` names what catches it up while it stands and notes
 one left over, removing nothing. While the queue or archive is in conflict in the trunk checkout
 (unmerged, mid-merge), writes refuse until it is resolved and `git add`ed: one would collapse the
 conflict to a single entry and leave the markers in the file. `5w doctor` names such a conflict, a git conflict
@@ -684,10 +711,11 @@ commits; merge instead, or ship again.
   net change, as ship's check is, and one accepted change may land more than once.
 
 **Ship refuses before it acts**, naming the fix: trunk or perennial branch; a row nobody submitted,
-or more than one row still `[~]` on the branch; stacked on
-an unshipped parent (ship the bottom first; children are reparented after); behind the trunk by
-anything but queue commits (use `--sync`); a dirty branch worktree; tracked changes in the trunk's
-checkout (uncommitted queue rows excepted). Untracked strays do not block it.
+or more than one row still `[~]` on the branch; stacked on an unshipped parent (ship the bottom
+first; children are reparented after); behind the trunk by anything but queue commits (use
+`--sync`); a branch a rebase (`--update-refs` included) or bisect in any worktree is working on
+(finish or abort it first; `--force` does not skip it); a dirty branch worktree; tracked changes in
+the trunk's checkout (uncommitted queue rows excepted). Untracked strays do not block it.
 
 **Behind by queue commits alone, ship syncs itself.** A branch carries no queue changes, so
 replaying it over an accept, an archive or another task's row can conflict with nothing (its own
@@ -821,6 +849,12 @@ Hand edits are checked, not trusted:
   or one that does not parse, is read under the checkout's.
   Where `5w` is not installed the hook lets the commit through with a warning to follow
   PROTOCOL.md; `5w lint <range>` catches what that let through, later.
+  `hook install` writes only where there is no hook or 5w's own: a hook it cannot read, a FIFO or a
+  directory is refused, and any other hook, text or not, is left as it is. The new hook is written
+  beside the old one and renamed over it, so an install cut short leaves what was there. `doctor`
+  notes a 5w hook that is not executable, which git skips, and one it cannot read; `update-files` and
+  `hook install` mend the former. A hook holding 5w's mark (`# installed by 5w`) is 5w's and is
+  replaced whole, so a check of your own belongs in another file.
 - **A hook's environment.** git runs a hook with `GIT_DIR` set in a linked worktree and
   `GIT_INDEX_FILE` set for every commit — for `git commit -a` or `git commit <path>` a temporary
   index holding what is being committed. `lint --staged` reads that index. Every other git call 5w
@@ -1517,8 +1551,8 @@ directory there read-only too, and that is still the run's refusal, not each bra
 --yes` of branches with no worktree needs only refs, and is not refused. `ship --accepted` asks of each branch in turn,
 before it rebases or lands it: the branches before it have landed whole, worktree and branch gone,
 and the run stops there with that branch untouched. `update-files` needs the hook files in the
-repository it would rewrite (one shared read-only from outside it is left with a note), `hook
-install` the hook, `hook uninstall` the hooks directory; `wt setup` needs `.git/config` — a
+repository it would rewrite, and their folder (one shared read-only from outside it is left with a
+note), `hook install` the same, `hook uninstall` the hooks directory; `wt setup` needs `.git/config` — a
 directory that takes the lock, no lock already there, and no mount point at the file, which git's
 rename cannot replace — and is refused before it installs the hook. A read-only `.git/config`
 alone refuses nothing else, as above. The probes write nothing: they ask the kernel whether the
@@ -1740,7 +1774,8 @@ A project using 5W drifts in three places, and each is covered:
   CI, is one reviewed line.
 - **Files 5W installed.** PROTOCOL.md and the hooks carry the version that wrote them.
   `5w doctor` notes a stale or hand-edited copy and a pin older than the running binary;
-  `5w update-files` rewrites them in the worktree you stand in (hooks in place), and `--pin` raises
+  `5w update-files` rewrites them in the worktree you stand in (a hook where it is, by a new file
+  renamed over it), and `--pin` raises
   `requires` — left uncommitted, to review like any change. It also sets `+refs/5w/*:refs/5w/*` on
   any remote missing it, as `init` does: local like the hooks, needing no commit, and without it
   this clone reads every submitted task as open. Where `.git/config` does not take it (read-only,
@@ -1832,8 +1867,8 @@ git commands) above, for the others the link's `rm` and, where the trunk has the
 checkout` of it from there — never a copy through the link, which would bring what it points at
 into the checkout. The directories on the way are checked once, before the read, so a directory
 swapped for a link during the run is still followed. A FIFO or device in place of
-any of them, the lock, the failure record or the missed-archive marker is refused before it is
-opened (`rm` it), rather than waited on; only a swap in the instant between that check and the
+any of them, the lock, or the failure record is refused before it is
+opened (`rm` it), rather than waited on, and in place of a missed-commit marker it is not opened either (the marker counts as unusable); only a swap in the instant between that check and the
 open can still make 5w wait. None is read past a size no honest one reaches: 32 MB for the queue,
 the archive and a doc a brief cites, 1 MB for `.5w.toml`, the links file and `PROTOCOL.md`, 16 MB
 for a report or the failure record; a larger one is refused. What an error quotes from them is escaped and cut short. The hooks follow the same rule wherever
