@@ -2419,9 +2419,14 @@ fn a_branch_named_like_a_flag_is_a_name_or_a_refusal_never_an_option() {
     r.ok(&r.main, &["add", "one"]);
     r.ok(&r.main, &["wt", "new", "core/y"]);
     r.commit_in(&r.wt("core/y"), "y.txt", "y\n");
-    // Submitted as the planted branch it is refused: the event would name it.
+    // Submitted as a planted branch it is refused: the event would name it. A
+    // dash name is an unknown flag there.
     let e = r.refuses(&r.main, &["submit", "1", "--force"]);
+    assert!(e.contains("unknown flag --force for submit"), "{e}");
+    r.git(&r.main, &["update-ref", "refs/heads/@", "HEAD"]);
+    let e = r.refuses(&r.main, &["submit", "1", "@"]);
     assert!(e.contains("not a valid branch name"), "{e}");
+    assert_eq!(r.git(&r.main, &["for-each-ref", "refs/5w"]), "");
     r.ok(&r.main, &["submit", "1", "core/y"]);
     let tip = r.git(&r.main, &["rev-parse", "core/y"]);
     r.git(&r.main, &["update-ref", "refs/heads/--tip", &tip]);

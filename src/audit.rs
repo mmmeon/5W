@@ -445,18 +445,25 @@ fn outside_why(repo: &Repo, subject: &str, files: &[String]) -> Vec<String> {
 }
 
 /// When `id` was last submitted before `before`: what a close at `before`
-/// answered.
+/// answered. A submit repeated at the same commit corrects who did the work and
+/// not when it was handed back, so the first of them counts — but never one from
+/// before `closed`, the row's close before this one, which answered it.
 fn submitted_by(
     reviews: &HashMap<u64, Vec<crate::review::Event>>,
     id: u64,
     before: i64,
+    closed: Option<i64>,
 ) -> Option<i64> {
-    reviews
-        .get(&id)?
+    let submit = |e: &crate::review::Event| e.kind == crate::review::Kind::Submit;
+    let log = reviews.get(&id)?;
+    let last = log.iter().rposition(|e| submit(e) && e.time <= before)?;
+    log[..=last]
         .iter()
-        .filter(|e| e.kind == crate::review::Kind::Submit && e.time <= before)
+        .rev()
+        .take_while(|e| submit(e) && e.at == log[last].at)
+        .take_while(|e| e.time == log[last].time || closed.is_none_or(|c| e.time > c))
+        .last()
         .map(|e| e.time)
-        .next_back()
 }
 
 fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u64, Task>)> {
@@ -480,6 +487,8 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
     // `refs/5w/review/<id>`, with their own times (`review`). Latency is
     // measured from the last submit before the close that answered it.
     let reviews = crate::review::all_logs(repo);
+    // When each row last closed: where the review before a reopen ended.
+    let mut closed_at: HashMap<u64, i64> = HashMap::new();
     let mut blocked_since: HashMap<u64, i64> = HashMap::new();
     let mut with_needs: HashSet<u64> = HashSet::new();
     let mut fs = [File::default(), File::default()];
@@ -567,7 +576,8 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
                 match (prev, n.state) {
                     (Some(State::Open | State::Review), State::Done) => {
                         if n.via.as_deref() == Some("review")
-                            && let Some(s) = submitted_by(&reviews, id, c.time)
+                            && let Some(s) =
+                                submitted_by(&reviews, id, c.time, closed_at.get(&id).copied())
                         {
                             found.accepts.push((id, c.time - s));
                         }
@@ -578,6 +588,9 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
                 if prev != Some(n.state) {
                     found.touched.insert(id);
                 }
+            }
+            if n.state == State::Done && prev != Some(State::Done) {
+                closed_at.insert(id, c.time);
             }
             if n.needs.is_empty() {
                 with_needs.remove(&id);

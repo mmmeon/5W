@@ -191,6 +191,33 @@ fn audit_across_the_review_ref_cutover_counts_only_the_refs_events() {
     assert!(!out.contains("legacy reason"), "{out}");
 }
 
+/// A correction is not a new hand-back; a submit of the same commit after a
+/// reject, or after the row closed and reopened, is.
+#[test]
+fn a_corrected_submit_leaves_the_review_time_as_it_was() {
+    let r = Repo::new("audit-corrected");
+    let at = |h: u32| format!("2026-01-01T{h:02}:00:00Z");
+    r.ok_at(&at(0), &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    r.commit_in(&r.wt("a/x"), "f", "1\n");
+    let took = |want: &str| {
+        let out = r.ok(&r.main, &["audit"]);
+        assert!(out.contains(want), "want {want:?} in:\n{out}");
+    };
+    r.ok_at(&at(1), &["submit", "1", "a/x"]);
+    r.ok_at(&at(2), &["reject", "1", "no"]);
+    r.ok_at(&at(3), &["submit", "1", "--agent", "a"]);
+    r.ok_at(&at(5), &["submit", "1", "--agent", "b"]);
+    r.ok_at(&at(6), &["submit", "1", "--model", "m"]);
+    r.ok_at(&at(7), &["accept", "1"]);
+    took("review 1 accepted · submit→accept median 4h00m · p90 4h00m · max 4h00m #1");
+    r.ok_at(&at(10), &["open", "1"]);
+    r.ok_at(&at(12), &["submit", "1", "a/x"]);
+    r.ok_at(&at(13), &["accept", "1"]);
+    took("review 2 accepted · submit→accept median 1h00m");
+    took("max 4h00m #1");
+}
+
 #[test]
 fn audit_on_a_repository_with_no_history_is_an_empty_report() {
     let r = Repo::new("audit-empty");

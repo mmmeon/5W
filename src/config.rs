@@ -62,6 +62,26 @@ pub fn is_branch_name(name: &str) -> bool {
             .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
 }
 
+/// Whether `v` may name the agent or the model that did a task's work, or be a
+/// param's value: 1 to 80 letters, digits and `._:/@+-[]`, the first a letter or
+/// digit, all ASCII. No space or control character, so a value never adds a line
+/// to the event it is written in, restyles a terminal or holds a sentence.
+pub fn is_worker_value(v: &str) -> bool {
+    v.len() <= 80
+        && v.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/@+-[]".contains(&b))
+}
+
+/// Whether `k` may name a param of the run: 1 to 32 of `a-z`, `0-9`, `_` and
+/// `-`, starting with a letter.
+pub fn is_param_key(k: &str) -> bool {
+    k.len() <= 32
+        && k.starts_with(|c: char| c.is_ascii_lowercase())
+        && k.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+}
+
 /// Whether `value` may stand for `key` (an array key's entries one by one): every
 /// check `from_toml` makes of a string, so a config that does not parse is read
 /// for its names (`store::said`) by the same rules. The queue and archive are
