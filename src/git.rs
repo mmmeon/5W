@@ -222,12 +222,22 @@ pub fn hardened() -> Option<PathBuf> {
 /// it names that admit nothing, with why.
 struct Listed {
     admitted: Vec<PathBuf>,
-    /// An entry inside another's territory: the git directory it would
-    /// admit, the entry as written, and the outer entry's root.
-    inner: Vec<(PathBuf, PathBuf, PathBuf)>,
+    inner: Vec<Inner>,
     /// An entry both a checkout and a git directory: its real root, the
     /// entry as written.
     ambiguous: Vec<(PathBuf, PathBuf)>,
+}
+
+/// An entry inside another's territory.
+struct Inner {
+    /// The git directory it would admit.
+    g: PathBuf,
+    /// The entry as written.
+    entry: PathBuf,
+    /// The outer entry's root as written: what the owner listed.
+    outer: PathBuf,
+    /// The outer entry's real root, or its written one where nothing is there.
+    outer_root: PathBuf,
 }
 
 /// One line of the allowlist, read.
@@ -264,16 +274,21 @@ struct Entry {
 /// broken, on every run. `doctor` names an entry under the current
 /// repository's configured root instead (`inner_entry_notes`).
 ///
-/// The invariant: whether an entry is inner depends only on the allowlist's
-/// text, the real paths of the entries' roots (the owner's directories), the
-/// environment, and files under a listed `.git` — never on what the caller can
-/// write. Every entry claims its territory whether or not it admits anything
-/// (one the caller made ambiguous, or one that does not exist, still does,
-/// from its written path); an inner entry's real path, which the caller can
-/// change by swapping a directory for a symlink, only ever adds to what makes
-/// it inner, its written path deciding as well; and worktree records are read
-/// only from a `.git` that is a real directory (`<root>/worktrees` only in a
-/// root that holds no `.git`: a bare repository's, all of it the owner's).
+/// Whether an entry is inner depends on the allowlist's text, the real paths
+/// of the entries' roots, the environment, and files under a listed `.git`.
+/// Every entry claims its territory whether or not it admits anything (one
+/// the caller made ambiguous, or one that does not exist, still does, from
+/// its written path). An inner entry is reached through directories the caller
+/// writes, so where its real path leads, and the worktree records there, can
+/// be the caller's choice: swapped for a symlink it can have other entries
+/// refused. It keeps those claims all the same, since a symlink of the
+/// owner's looks alike, and dropping what that one leads to would admit
+/// entries inside it. The other way round, a claim the caller can take away
+/// (a real path moved off, an inner entry's records) can admit an entry that
+/// only it made inner; an entry's written path decides without them. Records
+/// are read only from a `.git` that is a real directory (`<root>/worktrees`
+/// only in a root that holds no `.git`: a bare repository's, all of it the
+/// owner's).
 /// No process runs: all of it is read from the filesystem.
 fn listed(file: &Path) -> Res<Listed> {
     let text = std::fs::read_to_string(file)
@@ -339,11 +354,12 @@ fn listed(file: &Path) -> Res<Listed> {
             .zip(&terr)
             .find(|(o, t)| !same(o, e) && t.iter().any(|t| under(e, t)))
         {
-            Some((o, _)) => out.inner.push((
-                g.clone(),
-                e.entry.clone(),
-                o.root.clone().unwrap_or(o.written.clone()),
-            )),
+            Some((o, _)) => out.inner.push(Inner {
+                g: g.clone(),
+                entry: e.entry.clone(),
+                outer: o.written.clone(),
+                outer_root: o.root.clone().unwrap_or(o.written.clone()),
+            }),
             None => out.admitted.push(g.clone()),
         }
     }
@@ -361,8 +377,15 @@ fn under(e: &Entry, t: &Path) -> bool {
     e.written.starts_with(t) || e.root.as_ref().is_some_and(|r| r.starts_with(t))
 }
 
+/// The default worktree root of a checkout at `root`: `../<repo>-wt`.
+fn default_wt_root(root: &Path) -> Option<PathBuf> {
+    let mut n = root.file_name()?.to_os_string();
+    n.push("-wt");
+    Some(root.parent()?.join(n))
+}
+
 /// An entry's territory (`listed`): where whoever writes the checkout and its
-/// worktrees writes. Read from the owner's paths, the environment and a listed
+/// worktrees writes. Read from the entry's paths, the environment and a listed
 /// `.git` only.
 fn territory(e: &Entry) -> Vec<PathBuf> {
     let base = e.root.clone().unwrap_or(e.written.clone());
@@ -374,11 +397,7 @@ fn territory(e: &Entry) -> Vec<PathBuf> {
         {
             roots.push(lexical(&r.join(v)));
         }
-        if let (Some(parent), Some(name)) = (r.parent(), r.file_name()) {
-            let mut n = name.to_os_string();
-            n.push("-wt");
-            roots.push(parent.join(n));
-        }
+        roots.extend(default_wt_root(r));
     }
     for r in roots {
         if let Ok(real) = std::fs::canonicalize(&r) {
@@ -389,7 +408,7 @@ fn territory(e: &Entry) -> Vec<PathBuf> {
     let dotgit = base.join(".git");
     let records = match dotgit.symlink_metadata() {
         Ok(m) if m.is_dir() => dotgit,
-        Err(_) if is_git_dir(&base) => base.clone(),
+        Err(_) if is_git_dir(&base) => base,
         _ => return t,
     };
     for w in std::fs::read_dir(records.join("worktrees"))
@@ -397,12 +416,10 @@ fn territory(e: &Entry) -> Vec<PathBuf> {
         .flatten()
         .flatten()
     {
-        let Ok(link) = std::fs::read_to_string(w.path().join("gitdir")) else {
-            continue;
-        };
-        let link = lexical(&w.path().join(link.trim_end_matches(['\n', '\r'])));
-        if let Some(top) = link.parent() {
-            t.push(top.to_path_buf());
+        if let Some(top) =
+            linked(&w.path(), "gitdir").and_then(|l| Some(lexical(&l).parent()?.into()))
+        {
+            t.push(top);
         }
     }
     t
@@ -453,11 +470,11 @@ pub fn inner_entry_notes(wt_root: &Path) -> Vec<String> {
     let mut notes: Vec<String> = l
         .inner
         .iter()
-        .filter(|(_, _, outer)| here(outer))
-        .map(|(_, entry, _)| {
+        .filter(|i| here(&i.outer_root))
+        .map(|i| {
             format!(
                 "{} in {} lies inside this checkout, its worktrees or its worktree root, which the caller writes, so it admits nothing; move that repository out of here",
-                shown(entry),
+                shown(&i.entry),
                 shown(&file)
             )
         })
@@ -501,6 +518,13 @@ fn gitfile(p: &Path) -> Res<Option<String>> {
         .map(|p| p.trim_end_matches(['\n', '\r']).to_string()))
 }
 
+/// The path a linked worktree's git directory `gd` keeps in its file `name`
+/// (`gitdir`, `commondir`): absolute, or relative to `gd`.
+fn linked(gd: &Path, name: &str) -> Option<PathBuf> {
+    let s = std::fs::read_to_string(gd.join(name)).ok()?;
+    Some(gd.join(s.trim_end_matches(['\n', '\r'])))
+}
+
 /// Whether `d` looks like a git directory to git: `HEAD`, `objects`, `refs`.
 fn is_git_dir(d: &Path) -> bool {
     d.join("HEAD").is_file() && d.join("objects").is_dir() && d.join("refs").is_dir()
@@ -514,8 +538,7 @@ fn listed_common(gd: &Path, listed: &[PathBuf]) -> Option<PathBuf> {
     if gd.parent()?.file_name()? != "worktrees" || !listed.iter().any(|l| l == common) {
         return None;
     }
-    let named = std::fs::read_to_string(gd.join("commondir")).ok()?;
-    let named = gd.join(named.trim_end_matches(['\n', '\r']));
+    let named = linked(gd, "commondir")?;
     (std::fs::canonicalize(named).ok()?.as_path() == common).then(|| common.to_path_buf())
 }
 
@@ -552,7 +575,7 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
         if let Some(why) = both(g) {
             return why;
         }
-        if let Some((_, entry, outer)) = inner.iter().find(|(ig, _, _)| ig == g) {
+        if let Some(Inner { entry, outer, .. }) = inner.iter().find(|i| i.g == *g) {
             return format!(
                 "{} is in {} but lies inside {}, a listed repository's checkout or worktrees, which the caller writes; it admits nothing: the owner moves it out",
                 shown(entry),
@@ -587,7 +610,13 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
             Ok(m) if m.is_file() => {
                 let named = gitfile(&dotgit)?
                     .map(|p| d.join(p))
-                    .ok_or_else(|| format!("{} is not a gitfile", shown(&dotgit)))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{} is not a gitfile (no `gitdir: ` at its start); 5w does not run here while {} exists: remove it, or in a worktree run `git worktree repair` from its repository's checkout",
+                            shown(&dotgit),
+                            shown(file)
+                        )
+                    })?;
                 let gd = std::fs::canonicalize(&named).ok();
                 let Some((gd, common)) =
                     gd.and_then(|gd| listed_common(&gd, &listed).map(|c| (gd, c)))
@@ -599,10 +628,7 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
                         shown(file)
                     ));
                 };
-                let back = std::fs::read_to_string(gd.join("gitdir"))
-                    .ok()
-                    .map(|s| gd.join(s.trim_end_matches(['\n', '\r'])))
-                    .and_then(|p| std::fs::canonicalize(p).ok());
+                let back = linked(&gd, "gitdir").and_then(|p| std::fs::canonicalize(p).ok());
                 if back.as_ref() != Some(&dotgit) {
                     return Err(format!(
                         "{} does not name {} back; `git worktree repair` if you moved it",
@@ -754,12 +780,11 @@ fn read_trees(c: &Ctx) -> Vec<Tree> {
     };
     for e in rd.flatten() {
         let gd = e.path();
-        let Ok(link) = std::fs::read_to_string(gd.join("gitdir")) else {
-            continue;
-        };
         // Absolute, or relative to the worktree's git directory
         // (`worktree.useRelativePaths`); it names the worktree's `.git`.
-        let link = lexical(&gd.join(link.trim_end_matches(['\n', '\r'])));
+        let Some(link) = linked(&gd, "gitdir").map(|l| lexical(&l)) else {
+            continue;
+        };
         let Some(top) = link.parent().map(Path::to_path_buf) else {
             continue;
         };
