@@ -1778,7 +1778,14 @@ fn with_an_allowlist_worktree_records_that_cannot_be_read_refuse_the_other_entri
     std::fs::remove_file(&gitdir).unwrap();
     // One that would hang the read.
     mkfifo(&gitdir);
-    refusal(&r.cli_within(20, &evil, &["ready"]), &["ready"]);
+    let err = refusal(&r.cli_within(20, &evil, &["ready"]), &["ready"]);
+    assert!(names_unread(&r, &err, &gitdir), "{err}");
+    std::fs::remove_file(&gitdir).unwrap();
+    // One left empty, as by a full disk, and one cut short.
+    for text in ["\n", "/tre"] {
+        std::fs::write(&gitdir, text).unwrap();
+        refused_as_unknown(&r, &evil, &a, &gitdir);
+    }
     std::fs::remove_file(&gitdir).unwrap();
     std::fs::rename(&kept, &gitdir).unwrap();
     // All of them.
@@ -1884,7 +1891,8 @@ fn with_an_allowlist_a_worktree_whose_path_is_not_utf8_is_claimed() {
 }
 
 /// The control: what is not there refuses no other entry — a listed repository
-/// that was removed, a worktree whose directory was, a file among the records.
+/// that was removed, a worktree whose directory was, also with a file where its
+/// parent was, a file among the records.
 /// An entry that is a symlink loop is there, and leads nowhere 5w can tell.
 #[test]
 fn with_an_allowlist_a_listed_repository_that_is_gone_refuses_no_other() {
@@ -1903,6 +1911,8 @@ fn with_an_allowlist_a_listed_repository_that_is_gone_refuses_no_other() {
     allowlist(&r, &entries);
     r.ok(&other, &["ready"]);
     r.ok(&r.main, &["ready"]);
+    std::fs::write(r.root.join("trees"), "").unwrap();
+    r.ok(&other, &["ready"]);
     // Its mount point, with nothing mounted.
     std::fs::create_dir_all(&gone).unwrap();
     r.ok(&other, &["ready"]);
