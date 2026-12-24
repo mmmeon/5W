@@ -1516,9 +1516,10 @@ pub fn worktrees(dir: &Path) -> Res<Vec<Worktree>> {
 }
 
 /// Whether there is a worktree beside the main one: git lists that first, the
-/// bare directory itself where the repository is bare.
+/// bare directory itself where the repository is bare. The record of one whose
+/// directory is gone is none.
 pub fn has_linked_worktree(dir: &Path) -> Res<bool> {
-    Ok(worktrees(dir)?.len() > 1)
+    Ok(worktrees(dir)?.iter().skip(1).any(|w| w.path.exists()))
 }
 
 pub fn worktree_of(dir: &Path, branch: &str) -> Res<Option<PathBuf>> {

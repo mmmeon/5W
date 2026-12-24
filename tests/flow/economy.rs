@@ -431,7 +431,7 @@ fn a_brief_in_a_worktree_of_a_bare_repository_cites_the_docs_the_trunk_commits()
         ".5w.toml",
         &cfg.replace(
             "context = []",
-            "context = [\"alias.md\", \"out.md\", \"docs/\", \"nope.md\"]\ndoc_max_kb = 1",
+            "context = [\"alias.md\", \"out.md\", \"./docs/\", \"nope.md\"]\ndoc_max_kb = 1",
         ),
     );
     r.ok(
@@ -440,7 +440,7 @@ fn a_brief_in_a_worktree_of_a_bare_repository_cites_the_docs_the_trunk_commits()
             "add",
             "fix it",
             "--body",
-            "See README.md #1 and README.md #9.",
+            "See README.md #1, README.md #9 and out.md #1.",
         ],
     );
     let hub = r.root.join("hub.git");
@@ -454,6 +454,12 @@ fn a_brief_in_a_worktree_of_a_bare_repository_cites_the_docs_the_trunk_commits()
             hub.to_str().unwrap(),
         ],
     );
+    // A server briefs nobody: the clones' doctor says it.
+    let server = r.ok(&hub, &["doctor"]);
+    for note in ["delegate.context lists", "KB and every brief", "#1 cites"] {
+        assert!(!server.contains(note), "{server}");
+    }
+
     // No worktree has the trunk.
     let work = r.root.join("work");
     r.git(
@@ -471,7 +477,7 @@ fn a_brief_in_a_worktree_of_a_bare_repository_cites_the_docs_the_trunk_commits()
 
     let brief = r.ok(&work, &["delegate", "1"]);
     assert!(
-        brief.contains("docs: alias.md, docs/README.md\n"),
+        brief.contains("docs: alias.md, ./docs/README.md\n"),
         "{brief}"
     );
     assert!(brief.contains("README.md #1 \"1 here\""), "{brief}");
@@ -487,7 +493,10 @@ fn a_brief_in_a_worktree_of_a_bare_repository_cites_the_docs_the_trunk_commits()
         !doctor.contains("delegate.context lists alias.md"),
         "{doctor}"
     );
-    assert!(!doctor.contains("delegate.context lists docs"), "{doctor}");
+    assert!(
+        !doctor.contains("delegate.context lists ./docs"),
+        "{doctor}"
+    );
     assert!(doctor.contains("alias.md is 2 KB"), "{doctor}");
     assert!(
         doctor.contains("#1 cites README.md #9, which no heading has"),
@@ -504,7 +513,7 @@ fn a_brief_in_a_worktree_of_a_bare_repository_cites_the_docs_the_trunk_commits()
     std::fs::write(trunk.join("nope.md"), "# uncommitted\n").unwrap();
     let again = r.ok(&trunk, &["delegate", "1"]);
     assert!(
-        again.contains("docs: alias.md, docs/README.md\n"),
+        again.contains("docs: alias.md, ./docs/README.md\n"),
         "{again}"
     );
     let added = r.cli(&trunk, &["add", "two", "--body", "See README.md #7."]);
@@ -530,7 +539,7 @@ fn a_brief_in_a_worktree_of_a_bare_repository_cites_the_docs_the_trunk_commits()
         ],
     );
     let brief = r.ok(&work, &["delegate", "1"]);
-    let want = format!("rebase: {branch} lacks alias.md, docs/README.md, README.md");
+    let want = format!("rebase: {branch} lacks alias.md, ./docs/README.md, README.md");
     assert!(brief.contains(&want), "{brief}");
 }
 
