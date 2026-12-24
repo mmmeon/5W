@@ -123,6 +123,7 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   #220 is back in the order at its place, second, at 2db1399.
   After the six, #228 (5027ad3) and #229 (5d3af22) are submitted, tested alone and reviewed. #234 and #222 follow once their suites pass.
   2026-12-24: the first six pass together at the commits submitted (636 tests, lint clean). Next, after them: #234 (3934f5d), #228 (5027ad3), #229 (5d3af22), #222 (14b6fb7); they merge in this order without conflict; their combined run is queued.
+  Landed on local main on the owner's word, 2026-12-24: #217 #220 #219 #231 #224 #230 (f7ba119), not pushed. #231 was rebased by hand over two tests added at one spot, its changed lines identical, and resubmitted at 0dd8a13. Main equals the tested merge apart from TASKS.md. Left: #234, #228, #229, #222; all ten merged pass lint and 645 tests on desktop, and the four still merge clean on main.
 - [ ] #243 In a bare repository with worktrees, a relative core.hooksPath is looked up in the bare directory @upkeep !3 needs:229 from:#229
   From the work on #229, 2026-12-24, by reading only. HookAt::new (src/upkeep.rs) joins a relative core.hooksPath to repo.primary, the bare directory; git resolves it from the worktree for pre-commit (and from the bare directory for pre-receive). So doctor, and probably hook install pre-commit, look in the wrong place there.
   Fix: confirm what git does with plain git first, then resolve per kind.
