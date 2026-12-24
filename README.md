@@ -290,7 +290,9 @@ worktree has uncommitted, the age of its last commit, and whether it is submitte
 sent back. It reads only git and the queue, so it cannot say whether an agent is still at work; the
 age is the hint. `--json` gives a row a line, with `group` and a `git` object (null with no branch):
 `name`, `tip`, `ahead`, `behind`, `merged`, `committed` (epoch seconds), `worktree`, `dirty`,
-`review` and `moved`.
+`review`, `moved` (since the submit) and `since`, by how many commits (null when it was rewritten).
+`dirty` is null with no `worktree`, and with one that git could not read. `--json` and `--ids` list
+the waiting rows too, last, with `group` `blocked`.
 
 **Ship closes what it lands.** A branch whose row is still `[~]` is checked against what was
 submitted, landed, and *then* closed by a commit on top of it: the reviewer is whoever runs ship,
