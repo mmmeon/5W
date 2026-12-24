@@ -414,6 +414,182 @@ fn submitting_a_review_commit_does_not_hide_a_reject() {
     still();
 }
 
+/// #2 with `a/x` rejected, then moved to `a/other`.
+fn rejected_and_moved_two(name: &str, require_task: bool) -> Repo {
+    let r = Repo::new(name);
+    if require_task {
+        let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+        let on = cfg.replace("require_task = false", "require_task = true");
+        assert_ne!(on, cfg);
+        std::fs::write(r.main.join(".5w.toml"), on).unwrap();
+        r.git(&r.main, &["commit", "-qam", "chore: require a task"]);
+    }
+    for t in ["one", "two", "three"] {
+        r.ok(&r.main, &["add", t]);
+    }
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    r.commit_in(&r.wt("a/x"), "f", "1\n");
+    r.ok(&r.main, &["submit", "2", "a/x"]);
+    r.ok(&r.main, &["reject", "2", "no"]);
+    r.ok(&r.main, &["set", "2", "branch", "a/other"]);
+    r
+}
+
+/// #231: a branch landed as it is, with another task's review ref for a parent,
+/// puts that task's events on the trunk. They are read all the same: the reject
+/// still holds `ship`, and the next submit chains onto it.
+#[test]
+fn a_landed_review_ref_hides_no_reject_and_jams_no_submit() {
+    for require_task in [false, true] {
+        let r = rejected_and_moved_two("reviewlanded", require_task);
+        let m = r.git(
+            &r.main,
+            &[
+                "commit-tree",
+                "main^{tree}",
+                "-p",
+                "main",
+                "-p",
+                "refs/5w/review/2",
+                "-m",
+                "feat: three",
+            ],
+        );
+        r.git(&r.main, &["branch", "b/y", &m]);
+        r.ok(&r.main, &["submit", "3", "b/y"]);
+        r.ok(&r.main, &["ship", "--ff", "b/y"]);
+        r.git(
+            &r.main,
+            &["merge-base", "--is-ancestor", "refs/5w/review/2", "main"],
+        );
+        let still = || {
+            let before = r.git(&r.main, &["rev-parse", "main", "a/x"]);
+            let err = r.refuses(&r.main, &["ship", "--sync", "a/x"]);
+            assert!(err.contains("a/x was rejected for #2"), "{err}");
+            assert_eq!(r.git(&r.main, &["rev-parse", "main", "a/x"]), before);
+        };
+        still();
+        assert!(r.ok(&r.main, &["show", "2"]).contains("rework:"));
+        assert!(!r.ok(&r.main, &["doctor"]).contains("refs/5w/review/2"));
+
+        // The rework chains onto the reject, which stays readable below it.
+        let reject = r.git(&r.main, &["rev-parse", "refs/5w/review/2"]);
+        r.ok(&r.main, &["wt", "new", "a/other"]);
+        r.commit_in(&r.wt("a/other"), "g", "1\n");
+        r.ok(&r.main, &["submit", "2", "a/other"]);
+        assert_eq!(r.git(&r.main, &["rev-parse", "refs/5w/review/2^"]), reject);
+        still();
+        r.ok(&r.main, &["ship", "a/other"]);
+        still();
+        let audit = r.ok(&r.main, &["audit"]);
+        assert!(audit.contains("1 rejections on 1 tasks"), "{audit}");
+        r.ok(&r.main, &["doctor"]);
+        r.ok(&r.main, &["ci"]);
+    }
+}
+
+/// The same by a plain `git merge`, with a note on the ref that the trunk does
+/// not hold: the note is no event, and the reject below it is the last one.
+#[test]
+fn a_merged_review_ref_under_a_note_still_reads_as_rejected() {
+    let r = rejected_and_moved_two("reviewmerged", false);
+    let ours = ["merge", "-q", "-s", "ours", "--no-edit", "refs/5w/review/2"];
+    r.git(&r.main, &ours);
+    let note = r.git(
+        &r.main,
+        &[
+            "commit-tree",
+            "refs/5w/review/2^{tree}",
+            "-p",
+            "refs/5w/review/2",
+            "-m",
+            "told them why",
+        ],
+    );
+    r.git(&r.main, &["update-ref", "refs/5w/review/2", &note]);
+    let doctor = r.ok(&r.main, &["doctor"]);
+    assert!(!doctor.contains("holds no review event"), "{doctor}");
+    assert!(r.ok(&r.main, &["show", "2"]).contains("rework:"));
+    r.git(&r.main, &["branch", "a/other", "a/x"]);
+    r.commit_in(&r.wt("a/x"), "f", "2\n");
+    r.git(&r.main, &["branch", "-f", "a/other", "a/x"]);
+    r.ok(&r.main, &["submit", "2", "a/other"]);
+    assert_eq!(r.git(&r.main, &["rev-parse", "refs/5w/review/2^"]), note);
+}
+
+/// A finished round's log on the trunk: a new round opens on it, and both the
+/// reject in it and the commit a close was submitted at are still read.
+#[test]
+fn a_merged_review_log_still_answers_for_its_rounds() {
+    let r = rejected_and_moved_two("logmerged", false);
+    let base = r.git(&r.main, &["rev-parse", "main"]);
+    folded(&r, "2", "a/other", "g");
+    r.git(
+        &r.main,
+        &["merge", "-q", "-s", "ours", "--no-edit", "refs/5w/log/2"],
+    );
+    // The fold is held to what #2 submitted.
+    r.ok(&r.main, &["lint", &format!("{base}..main")]);
+    r.ok(&r.main, &["reopen", "2"]);
+    r.ok(&r.main, &["set", "2", "branch", "a/third"]);
+    r.ok(&r.main, &["wt", "new", "a/third"]);
+    r.commit_in(&r.wt("a/third"), "h", "1\n");
+    r.ok(&r.main, &["submit", "2", "a/third"]);
+    let err = r.refuses(&r.main, &["ship", "--sync", "a/x"]);
+    assert!(err.contains("a/x was rejected for #2"), "{err}");
+}
+
+/// A rewritten submit keeps one parent and a stale `At:`; where that parent is
+/// an event of the task, the rounds below it are still read.
+#[test]
+fn a_one_parent_submit_on_an_event_keeps_the_rounds_below() {
+    let r = rejected_and_moved_two("lonesubmit", false);
+    let gone = "1234567890".repeat(4);
+    let msg = format!("s\n\nReview: submit\nTask: 2\nBranch: a/other\nAt: {gone}");
+    let name = "refs/5w/review/2";
+    let s = r.git(
+        &r.main,
+        &["commit-tree", "main^{tree}", "-p", name, "-m", &msg],
+    );
+    r.git(&r.main, &["update-ref", name, &s]);
+    let err = r.refuses(&r.main, &["ship", "--sync", "a/x"]);
+    assert!(err.contains("a/x was rejected for #2"), "{err}");
+}
+
+/// One task's cut chain does not make a landed work message count for another.
+#[test]
+fn a_cut_chain_adds_no_event_to_another_task() {
+    let r = rejected_and_moved_two("cutother", false);
+    let forged = "work\n\nReview: reject\nTask: 1\nBranch: a/z\nRework: forged";
+    let w = r.git(
+        &r.main,
+        &["commit-tree", "main^{tree}", "-p", "main", "-m", forged],
+    );
+    let gone = "1234567890".repeat(4);
+    let msg = format!("s\n\nReview: submit\nTask: 1\nBranch: a/y\nAt: {gone}");
+    let o = r.git(
+        &r.main,
+        &["commit-tree", "main^{tree}", "-p", &w, "-m", &msg],
+    );
+    r.git(&r.main, &["update-ref", "refs/5w/log/1", &o]);
+    let land = [
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        "main",
+        "-p",
+        &w,
+        "-p",
+        "refs/5w/review/2",
+        "-m",
+        "land",
+    ];
+    let m = r.git(&r.main, &land);
+    r.git(&r.main, &["update-ref", "refs/heads/main", &m]);
+    let audit = r.ok(&r.main, &["audit"]);
+    assert!(audit.contains("1 rejections on 1 tasks"), "{audit}");
+}
+
 /// #210: a rejected branch its task moved off is still a rejected branch, with
 /// `require_task` off too: while the new branch is open, submitted, itself sent
 /// back, and once the task has closed and been archived.
