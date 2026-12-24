@@ -429,7 +429,7 @@ fn drop_record(w: &git::Worktree) -> String {
 /// Whether `w` is only a record: git would prune it, and nothing is at its path but
 /// perhaps a symlink to nothing. Locked, it may be on a disk that is away.
 fn dead(w: &git::Worktree) -> bool {
-    // Git's word too, as a path that is not UTF-8 is not the one read here.
+    // Git's word too: it reads the path from its own record.
     w.held && !w.locked && nothing_at(&w.path)
 }
 

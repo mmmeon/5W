@@ -637,6 +637,19 @@ fn territory(e: &Entry) -> Territory {
 /// path need not be UTF-8, and only from a regular file: a FIFO would hang.
 fn worktree_record(gd: &Path) -> std::io::Result<Option<PathBuf>> {
     use std::os::unix::ffi::OsStrExt;
+    let Some(s) = gitdir_line(gd)? else {
+        return Ok(None);
+    };
+    // Empty or cut short, which git skips: where the worktree is, nothing says.
+    if !s.ends_with(b"/.git") {
+        return Err(std::io::Error::other("names no worktree"));
+    }
+    let link = gd.join(std::ffi::OsStr::from_bytes(&s));
+    Ok(link.parent().map(Path::to_path_buf))
+}
+
+/// The bytes of `gd`'s `gitdir` file, trailing newlines off; `None` when it has none.
+fn gitdir_line(gd: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let p = gd.join("gitdir");
     match absent(std::fs::metadata(&p))? {
         Some(m) if m.is_file() => {}
@@ -649,12 +662,7 @@ fn worktree_record(gd: &Path) -> std::io::Result<Option<PathBuf>> {
     while s.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
         s.pop();
     }
-    // Empty or cut short, which git skips: where the worktree is, nothing says.
-    if !s.ends_with(b"/.git") {
-        return Err(std::io::Error::other("names no worktree"));
-    }
-    let link = gd.join(std::ffi::OsStr::from_bytes(&s));
-    Ok(link.parent().map(Path::to_path_buf))
+    Ok(Some(s))
 }
 
 /// A `git config --get` run in the admitted repository: its value, `None`
@@ -771,8 +779,11 @@ fn gitfile(p: &Path) -> Res<Option<PathBuf>> {
 /// The path a linked worktree's git directory `gd` keeps in its file `name`
 /// (`gitdir`, `commondir`): absolute, or relative to `gd`.
 fn linked(gd: &Path, name: &str) -> Option<PathBuf> {
-    let s = std::fs::read_to_string(gd.join(name)).ok()?;
-    Some(gd.join(s.trim_end_matches(['\n', '\r'])))
+    use std::os::unix::ffi::OsStrExt;
+    let s = std::fs::read(gd.join(name)).ok()?;
+    let end = s.iter().rposition(|b| !matches!(b, b'\n' | b'\r'));
+    let s = &s[..end.map_or(0, |i| i + 1)];
+    Some(gd.join(std::ffi::OsStr::from_bytes(s)))
 }
 
 /// Whether `d` looks like a git directory to git: `HEAD`, `objects`, `refs`.
@@ -1729,33 +1740,87 @@ pub struct Worktree {
     pub locked: bool,
 }
 
+/// The repository's worktrees, the main one first. Paths are the bytes git gives, and
+/// a line in one is part of it, not a field of the record.
 pub fn worktrees(dir: &Path) -> Res<Vec<Worktree>> {
-    let out = git(dir, &["worktree", "list", "--porcelain"])?;
+    let list = ["worktree", "list", "--porcelain", "-z"];
+    let failed = |args: &[&str], err: &str| format!("git {}: {}", args.join(" "), err.trim());
+    let (ok, out, err) = raw_bytes(dir, &list, &[("LC_ALL", "C")], None)?;
+    if ok {
+        return Ok(records(&out, 0));
+    }
+    // Git before 2.36 has no `-z` there. By lines, a path with a newline in it cannot be
+    // told from more fields, so it is refused.
+    if !err.contains("unknown switch") {
+        return Err(failed(&list, &err));
+    }
+    one_line_paths(&PathBuf::from(common_dir(dir)?))?;
+    let (ok, out, err) = raw_bytes(dir, &list[..3], &[], None)?;
+    if !ok {
+        return Err(failed(&list[..3], &err));
+    }
+    Ok(records(&out, b'\n'))
+}
+
+/// Refuse a linked worktree recorded under `common` at a path with a newline in it, and a
+/// record that cannot be read to tell.
+fn one_line_paths(common: &Path) -> Res<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = common.join("worktrees");
+    let unread = |p: &Path, e: std::io::Error| {
+        format!(
+            "cannot read the worktree record {}, and this git cannot list a path with a newline in it — make it readable, or use git 2.36 or later",
+            unreadable(p, &e)
+        )
+    };
+    let Some(rd) = absent(std::fs::read_dir(&dir)).map_err(|e| unread(&dir, e))? else {
+        return Ok(());
+    };
+    for e in rd {
+        let e = e.map_err(|e| unread(&dir, e))?;
+        // A stray file there is no record: git skips it.
+        if e.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let gd = e.path();
+        let at = gitdir_line(&gd).map_err(|e| unread(&gd.join("gitdir"), e))?;
+        let Some(at) = at.filter(|at| at.contains(&b'\n')) else {
+            continue;
+        };
+        let at = at.strip_suffix(b"/.git").unwrap_or(&at);
+        return Err(format!(
+            "the worktree at {} has a newline in its path, which this git cannot list — move it (`git worktree move`), or `git worktree prune` if it is gone, or use git 2.36 or later",
+            crate::util::shell_path(Path::new(std::ffi::OsStr::from_bytes(at)))
+        ));
+    }
+    Ok(())
+}
+
+/// `git worktree list --porcelain`'s text, each line of it ended by `end`.
+fn records(out: &[u8], end: u8) -> Vec<Worktree> {
+    use std::os::unix::ffi::OsStrExt;
     let mut v: Vec<Worktree> = Vec::new();
-    for line in out.lines() {
-        if let Some(p) = line.strip_prefix("worktree ") {
+    for line in out.split(|b| *b == end) {
+        if let Some(p) = line.strip_prefix(b"worktree ") {
             v.push(Worktree {
-                path: PathBuf::from(p),
+                path: PathBuf::from(std::ffi::OsStr::from_bytes(p)),
                 branch: None,
                 held: false,
                 locked: false,
             });
-        } else if let Some(b) = line.strip_prefix("branch refs/heads/")
-            && let Some(w) = v.last_mut()
-        {
-            w.branch = Some(b.to_string());
-        } else if (line == "locked" || line.starts_with("locked "))
-            && let Some(w) = v.last_mut()
-        {
+            continue;
+        }
+        let Some(w) = v.last_mut() else { continue };
+        if let Some(b) = line.strip_prefix(b"branch refs/heads/") {
+            w.branch = Some(String::from_utf8_lossy(b).into_owned());
+        } else if line == b"locked" || line.starts_with(b"locked ") {
             w.held = true;
             w.locked = true;
-        } else if line.starts_with("prunable")
-            && let Some(w) = v.last_mut()
-        {
+        } else if line.starts_with(b"prunable") {
             w.held = true;
         }
     }
-    Ok(v)
+    v
 }
 
 /// Whether there is a worktree beside the main one: git lists that first, the
@@ -2662,45 +2727,45 @@ pub fn create_branch(dir: &Path, branch: &str, from: &str) -> Res<()> {
     git(dir, &["branch", "--end-of-options", branch, from]).map(|_| ())
 }
 
+/// Run `git worktree <args> --end-of-options <path> <then>`, the path as its own bytes:
+/// read lossily, it could name another worktree.
+fn worktree_cmd(dir: &Path, args: &[&str], path: &Path, then: &[&str]) -> Res<()> {
+    let mut all: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_ref()).collect();
+    all.extend(["--end-of-options".as_ref(), path.as_os_str()]);
+    all.extend(then.iter().map(|a| -> &std::ffi::OsStr { a.as_ref() }));
+    let r = locate(dir).and_then(|at| raw_at(&at, &all, &[], None));
+    forget_trees();
+    let (ok, _, err) = r?;
+    if !ok {
+        return Err(format!(
+            "git {} {}: {}",
+            args.join(" "),
+            esc_path(path),
+            err.trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Check `branch` out in a worktree at `path`.
 pub fn worktree_add(dir: &Path, path: &Path, branch: &str) -> Res<()> {
-    let r = git(
-        dir,
-        &[
-            "worktree",
-            "add",
-            "--end-of-options",
-            &path.to_string_lossy(),
-            branch,
-        ],
-    )
-    .map(|_| ());
-    forget_trees();
-    r
+    worktree_cmd(dir, &["worktree", "add"], path, &[branch])
 }
 
 /// Check `commit` out in a worktree at `path`, on no branch.
 pub fn worktree_add_detached(dir: &Path, path: &Path, commit: &str) -> Res<()> {
-    let r = git(
-        dir,
-        &[
-            // Every file, whatever the repository's own checkouts leave out.
-            "-c",
-            "core.sparseCheckout=false",
-            "worktree",
-            "add",
-            "--quiet",
-            // Over the record of one whose directory is gone.
-            "--force",
-            "--detach",
-            "--end-of-options",
-            &path.to_string_lossy(),
-            commit,
-        ],
-    )
-    .map(|_| ());
-    forget_trees();
-    r
+    let args = [
+        // Every file, whatever the repository's own checkouts leave out.
+        "-c",
+        "core.sparseCheckout=false",
+        "worktree",
+        "add",
+        "--quiet",
+        // Over the record of one whose directory is gone.
+        "--force",
+        "--detach",
+    ];
+    worktree_cmd(dir, &args, path, &[commit])
 }
 
 /// Whether every file of `dir`'s index is checked out and compared by status:
@@ -2717,15 +2782,8 @@ pub fn whole_checkout(dir: &Path) -> Res<bool> {
 /// — a file whoever writes the checkout can point at a repository of theirs.
 /// A locked worktree is still refused: that takes `--force` twice.
 pub fn worktree_remove(dir: &Path, path: &Path) -> Res<()> {
-    let p = path.to_string_lossy();
-    let r = git(
-        dir,
-        &["worktree", "remove", "--force", "--end-of-options", &p],
-    )
-    .map(|_| ())
-    .map_err(|e| busy(&p, e));
-    forget_trees();
-    r
+    worktree_cmd(dir, &["worktree", "remove", "--force"], path, &[])
+        .map_err(|e| busy(&esc_path(path), e))
 }
 
 /// A worktree another process has mounted (a running agent's sandbox) cannot be
@@ -3223,11 +3281,9 @@ pub fn esc_bytes(mut b: &[u8]) -> String {
     }
 }
 
-/// Error text from git or the OS made harmless to print: control characters
-/// (newline as `\n`, ESC as `\x1b`), line separators and the Unicode format
-/// characters (U+200B-U+200F, U+202A-U+202E, U+2066-U+2069, U+FEFF) escaped
-/// (`out::unseen`), the rest left readable. A path in it that git quoted is its own; none is built into a
-/// command.
+/// Error text from git or the OS made harmless to print: the characters `out::unseen`
+/// lists escaped (newline as `\n`, ESC as `\x1b`), the rest left readable. A path in it
+/// that git quoted is its own; none is built into a command.
 pub fn esc_text(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
