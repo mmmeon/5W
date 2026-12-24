@@ -339,7 +339,10 @@ worktree has uncommitted, the age of its last commit, and whether it is submitte
 sent back. It reads only git and the queue, so it cannot say whether an agent is still at work; the
 age is the hint. `--json` gives a row a line, with `group` and a `git` object (null with no branch):
 `name`, `tip`, `ahead`, `behind`, `merged`, `committed` (epoch seconds), `worktree`, `dirty`,
-`review`, `moved` (since the submit) and `since`, by how many commits (null when it was rewritten).
+`review`, `moved` (since the submit) and `since`, by how many commits. `moved` and `since` are null
+on a row not submitted; `since` is also null when the branch was rewritten, and both are when
+`submitted:` names no one commit (a prefix several share, or no sha). A sha this clone lacks counts
+as moved.
 `dirty` is null with no `worktree`, and with one that git could not read. `--json` and `--ids` list
 the waiting rows too, last, with `group` `blocked`.
 
@@ -910,6 +913,10 @@ the same command runs under any CI, in a server hook, and by hand:
 5w ci --base <old> --head <new> --branch <name>           # a change request into the trunk
 ```
 
+`ci` prints its usage only when `help`, `-h` or `--help` comes first. One further on that is no
+flag's value is refused, and so is a flag whose value is another flag's name: an unquoted empty
+variable does not turn a check into a pass.
+
 - **A push to the trunk:** every commit in the range is linted as landing on the trunk, and under
   `gate_trunk` each one that adds code is covered by a landing record (*What the gate guarantees*).
   A new tip whose `.5w.toml` the config rejects is refused, naming its line and error (a `requires`
@@ -1196,10 +1203,11 @@ The queue is read by agents, so every read is priced in tokens.
   their `branch:` and `reviewed:`. `5w` edits no archived row — not even where the checkout's
   `TASKS.md` still holds it; a reopen or edit of one says to move its block back by hand.
 - **Titles are short; detail is body.** Text over `title_max` (120) is split at the first sentence
-  into a title and an indented body, by `add` and, for existing rows, by `5w split`. `add` refuses a
+  into a title and an indented body, by `add` and, for existing rows, by `5w split`. Both refuse a
   text whose split would leave a word in the title that reads as a field (`needs:#9;` cut at its
-  `;`). Lists print titles; `show`, `next` and `delegate` print bodies. `5w set <id> body <text|->`
-  rewrites one whole — `-` reads stdin as `add --body` does — in a commit like any other re-field,
+  `;`); `split` lets one through where the row's own field of that kind follows it, and when it
+  refuses a row it splits none. Lists print titles; `show`, `next` and `delegate` print bodies.
+  `5w set <id> body <text|->` rewrites one whole — `-` reads stdin as `add --body` does — in a commit like any other re-field,
   refusing a closed row. `5w set <id> body --append <text|->` adds lines after the body the row has,
   so adding a sentence needs no read of it first: an agent that read a body with `show --json`,
   rebuilt it in the shell and wrote it back once got an empty value from a failed read and wiped the
@@ -1243,8 +1251,8 @@ The queue is read by agents, so every read is priced in tokens.
   start with `--`.
 - **Colour only for a person:** styling is off when stdout is not a terminal, under `NO_COLOR` or
   `TERM=dumb`, and with `--no-color`. That flag is global — any command, any position — except where
-  it is text: a `--body`, `--expected` or `-m` value, any value of a `ci` flag, `reject`'s reason and `report`'s text once
-  they begin, and anything after `--`.
+  it is text: a `--body`, `--expected` or `-m` value, any value of a `ci` flag, `reject`'s reason
+  and `report`'s text once they begin, and anything after `--`.
   A refusal (`5w: <error>`) is red by the same rules, judged on stderr: coloured only when stderr is
   a terminal, byte-identical otherwise.
 - **The brief is the worker's only document.** `delegate` prints the task, the rework note, the
@@ -1255,7 +1263,8 @@ The queue is read by agents, so every read is priced in tokens.
   id is the first token of a heading's text without its marker or trailing dot, so `§17`, `#17` and
   `17.` all match `## 17. Faces`, and `#1183` matches `## #1183 — …`; a dotted id (`17.2`) matches
   its own heading. The brief resolves each section against the doc — the task's worktree copy if
-  there is one, else the checkout's — and prints its heading and lines, `refs: PLAN.md §17 "17.
+  there is one, else the checkout's (in a bare repository, here and wherever briefs and `doctor`
+  read a cited document: as the trunk's tip commits it) — and prints its heading and lines, `refs: PLAN.md §17 "17.
   Faces" (lines 4410–4630)`; the text is there because lines drift. A section runs from its heading
   to the line before the next heading of the same or a higher level, or the file's end, so §17
   holds §17.1 and §17.2 stops at §17.3. Only ATX headings (`## 17. Faces`) outside code fences
@@ -1275,7 +1284,7 @@ The queue is read by agents, so every read is priced in tokens.
   whole directory. The area is the key: a task that needs another section names its file in the body
   (`auth.md §3`), and the `refs:` line cites it inside the directory (`plan/auth.md §3`). `doctor`
   measures what an entry resolves to against `doc_max_kb`. Where to cut the prose is the project's
-  call; `5w` splits nothing. Docs resolve against the primary checkout, so a branch cut before the
+  call; `5w` splits nothing. Docs resolve against the primary checkout (a bare repository: the trunk's tip), so a branch cut before the
   split may lack a cited file: the brief then adds `rebase: <branch> lacks plan/faces.md — git
   rebase main in its worktree first`. A brief cites nothing outside the checkout: a citation in a
   task's text that is absolute, holds `..`, or leads out through a symlink is left out, and so is a
@@ -1408,7 +1417,8 @@ submitted again at the same commit, to correct who did it, from the first of the
 ```
 
 Worktrees go in `worktrees.root` (default `../<repo>-wt`, or `$FIVEW_WT_ROOT`; an empty value of
-either counts as unset); a relative root, from either, is read from the primary checkout whatever
+either counts as unset; `<repo>` is the name of the repository's directory, a bare one's own, so
+`hub/.git-wt` for `hub/.git`); a relative root, from either, is read from the primary checkout whatever
 directory 5w runs in (a subdirectory, another worktree), and its `..` is resolved as written
 (symlinks are kept) so every path 5w prints is clean. `wt new` and `wt add` refuse a root that is
 `/` or leads through a symlink to nothing or one that cannot be followed (a target in a directory 5w
@@ -1574,7 +1584,8 @@ a branch made with no worktree, so a retry said it already existed; a worktree s
 submodules and links, then kept; a branch landed and its worktree left.
 `wt new` makes the worktree root before the branch, and when `git worktree add` fails takes back the
 branch it made, with its git-town keys, so that a retry does not find it: only while the branch is
-where it was made and no worktree has it checked out. Git reports a failing `post-checkout` hook as
+where it was made and no worktree has it checked out (a record whose directory is gone, and that is
+not locked, is none). Git reports a failing `post-checkout` hook as
 its own failure once the worktree is whole; then both stay, and the refusal says so. When `ship`
 cannot delete the branch after landing, it suggests `git update-ref -d refs/heads/<branch> <tip>`
 (quoted for the shell), which deletes nothing if the branch has moved.

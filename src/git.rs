@@ -1719,6 +1719,7 @@ pub struct Worktree {
     pub branch: Option<String>,
     /// Locked, or its directory gone (`prunable`): not ours to remove.
     pub held: bool,
+    pub locked: bool,
 }
 
 pub fn worktrees(dir: &Path) -> Res<Vec<Worktree>> {
@@ -1730,18 +1731,31 @@ pub fn worktrees(dir: &Path) -> Res<Vec<Worktree>> {
                 path: PathBuf::from(p),
                 branch: None,
                 held: false,
+                locked: false,
             });
         } else if let Some(b) = line.strip_prefix("branch refs/heads/")
             && let Some(w) = v.last_mut()
         {
             w.branch = Some(b.to_string());
-        } else if (line == "locked" || line.starts_with("locked ") || line.starts_with("prunable"))
+        } else if (line == "locked" || line.starts_with("locked "))
+            && let Some(w) = v.last_mut()
+        {
+            w.held = true;
+            w.locked = true;
+        } else if line.starts_with("prunable")
             && let Some(w) = v.last_mut()
         {
             w.held = true;
         }
     }
     Ok(v)
+}
+
+/// Whether there is a worktree beside the main one: git lists that first, the
+/// bare directory itself where the repository is bare. The record of one whose
+/// directory is gone is none.
+pub fn has_linked_worktree(dir: &Path) -> Res<bool> {
+    Ok(worktrees(dir)?.iter().skip(1).any(|w| w.path.exists()))
 }
 
 pub fn worktree_of(dir: &Path, branch: &str) -> Res<Option<PathBuf>> {
@@ -3776,6 +3790,20 @@ pub fn object_kinds(dir: &Path, input: &str) -> Res<Out> {
         &[],
         Some(input),
     )
+}
+
+/// What `path` names in the tree of `rev`, a full sha, links followed within
+/// it: its type, id and size. None when there is nothing there, or a link
+/// leads out of the tree.
+pub fn object_in(dir: &Path, rev: &str, path: &str) -> Option<(String, String, u64)> {
+    let query = format!("{rev}:{path}\n");
+    let args = ["cat-file", "--follow-symlinks", "--batch-check"];
+    let out = raw(dir, &args, &[], Some(&query)).ok()?.stdout;
+    // `<oid> <type> <size>`; anything else (`<name> missing`, `symlink <n>`) is none.
+    let mut words = out.lines().next()?.split(' ');
+    let (oid, kind, size) = (words.next()?, words.next()?, words.next()?);
+    (oid.bytes().all(|b| b.is_ascii_hexdigit()) && matches!(kind, "blob" | "tree"))
+        .then(|| Some((kind.to_string(), oid.to_string(), size.parse().ok()?)))?
 }
 
 /// A blob's bytes, by object id.
