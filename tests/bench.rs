@@ -26,9 +26,12 @@ fn bin5w() -> String {
 }
 
 /// Same environment for every run, and fixed dates, so every sha — and so every
-/// byte of output — is the same on every machine.
+/// byte of output — is the same on every machine. HOME and XDG_CONFIG_HOME are
+/// under `root`, so the owner's repository allowlist is not read.
 fn env(c: &mut Command, root: &Path) {
-    c.env("GIT_CONFIG_GLOBAL", "/dev/null")
+    c.env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "t")
         .env("GIT_AUTHOR_EMAIL", "t@example.com")
@@ -94,6 +97,7 @@ struct Queue {
 fn generate(root: &Path, n: usize) -> Queue {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(root.join("home")).unwrap();
     git(root, &repo, &["init", "-q", "-b", "main"]);
     std::fs::write(repo.join("README.md"), "bench\n").unwrap();
     git(root, &repo, &["add", "README.md"]);
