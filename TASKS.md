@@ -200,6 +200,8 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
 - [ ] #228 wt new after a failure keeps its new branch when a stale worktree record names another path @wt !3 needs:187
   From the third review of #187, 2026-12-24; on main before it, reproduced. Make s/a, delete its directory and ref by hand, change the worktree root, run wt new s/a: it fails with "s/a is checked out in <old path>", which is gone, and the new branch stays. Treat the record as dead when that path is missing too (src/wt.rs, near line 338 on wt/task-187-v2). Also there: a dangling symlink at the worktree path over a stale record still reads as present. Needs #187 landed.
   Acceptance: a test that fails without the fix and leaves no branch.
+- [ ] #229 In a linked worktree of a bare repository, briefs drop cited documents and doctor checks the wrong hook @store !3 needs:221
+  From the review of #221, 2026-12-24, by reading. (1) delegate looks for cited documents under repo.primary, now the bare directory, and leaves them out; missing_context_notes says nothing for a bare repository. Read them from the trunk's worktree. (2) doctor checks for a skipped pre-receive hook, not pre-commit, though commits are made there (src/upkeep.rs, repo.bare). (3) README: the default worktree root for hub/.git is hub/.git-wt.
 
 ## Done
 
