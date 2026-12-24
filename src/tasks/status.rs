@@ -17,16 +17,24 @@ enum Group {
     NeedsYou,
     InMotion,
     OnDeck,
+    /// In `--json` and `--ids`; text gives these one line of ids.
+    Blocked,
 }
 
 impl Group {
-    const ALL: [Group; 3] = [Group::NeedsYou, Group::InMotion, Group::OnDeck];
+    const ALL: [Group; 4] = [
+        Group::NeedsYou,
+        Group::InMotion,
+        Group::OnDeck,
+        Group::Blocked,
+    ];
 
     fn title(self) -> &'static str {
         match self {
             Group::NeedsYou => "NEEDS YOU",
             Group::InMotion => "IN MOTION",
             Group::OnDeck => "ON DECK",
+            Group::Blocked => "BLOCKED",
         }
     }
 
@@ -35,6 +43,7 @@ impl Group {
             Group::NeedsYou => "needs_you",
             Group::InMotion => "in_motion",
             Group::OnDeck => "on_deck",
+            Group::Blocked => "blocked",
         }
     }
 }
@@ -47,6 +56,18 @@ enum Review {
     Submitted(Option<u64>),
 }
 
+impl Review {
+    fn fact(&self) -> Option<String> {
+        match self {
+            Review::None => None,
+            Review::Rejected => Some("sent back".into()),
+            Review::Submitted(Some(0)) => Some("submitted".into()),
+            Review::Submitted(Some(n)) => Some(format!("submitted, moved since (+{n} commits)")),
+            Review::Submitted(None) => Some("submitted, moved since".into()),
+        }
+    }
+}
+
 /// A task's branch as git has it.
 struct Branch {
     name: String,
@@ -56,7 +77,8 @@ struct Branch {
     /// Committer time of the tip.
     committed: Option<i64>,
     worktree: Option<PathBuf>,
-    /// Changed and untracked files, escaped; `None` with no worktree to ask.
+    /// Changed and untracked files, escaped; `None` with no worktree to ask, or
+    /// one git could not read.
     dirty: Option<Vec<String>>,
     review: Review,
 }
@@ -75,10 +97,13 @@ impl Branch {
             _ if self.merged(repo) => "merged".to_string(),
             Some(0) => "no commits".to_string(),
             Some(n) => format!("{n} ahead, not merged"),
-            None => format!("no history with {}", repo.trunk),
+            None => format!("not comparable with {}", repo.trunk),
         }];
         if let Some(n) = self.behind.filter(|n| *n > 0) {
             v.push(format!("{n} behind"));
+        }
+        if self.worktree.is_some() && self.dirty.is_none() {
+            v.push("dirty: unknown, git could not read its worktree".into());
         }
         if let Some(files) = self.dirty.as_ref().filter(|f| !f.is_empty()) {
             let more = match files.len() {
@@ -91,29 +116,24 @@ impl Branch {
         if let Some(t) = self.committed {
             v.push(format!("last commit {} ago", age(now - t)));
         }
-        match self.review {
-            Review::None => {}
-            Review::Rejected => v.push("sent back".into()),
-            Review::Submitted(Some(0)) => v.push("submitted".into()),
-            Review::Submitted(Some(n)) => v.push(format!("submitted, moved since (+{n} commits)")),
-            Review::Submitted(None) => v.push("submitted, moved since".into()),
-        }
+        v.extend(self.review.fact());
         v
     }
 
     fn json(&self, repo: &Repo) -> String {
         let num = |n: Option<u64>| n.map_or("null".into(), |n| n.to_string());
-        let (review, moved) = match self.review {
-            Review::None => ("null", None),
-            Review::Rejected => ("\"rejected\"", None),
-            Review::Submitted(n) => ("\"submitted\"", n),
+        let (review, moved, since) = match self.review {
+            Review::None => ("null", "null", None),
+            Review::Rejected => ("\"rejected\"", "null", None),
+            Review::Submitted(Some(0)) => ("\"submitted\"", "false", Some(0)),
+            Review::Submitted(n) => ("\"submitted\"", "true", n),
         };
         let dirty = self.dirty.as_ref().map_or("null".into(), |files| {
             let files: Vec<String> = files.iter().map(|f| js(f)).collect();
             format!("[{}]", files.join(","))
         });
         format!(
-            "{{\"name\":{},\"tip\":{},\"ahead\":{},\"behind\":{},\"merged\":{},\"committed\":{},\"worktree\":{},\"dirty\":{dirty},\"review\":{review},\"moved\":{}}}",
+            "{{\"name\":{},\"tip\":{},\"ahead\":{},\"behind\":{},\"merged\":{},\"committed\":{},\"worktree\":{},\"dirty\":{dirty},\"review\":{review},\"moved\":{moved},\"since\":{}}}",
             js(&self.name),
             js(&self.tip),
             num(self.ahead),
@@ -123,7 +143,7 @@ impl Branch {
             self.worktree
                 .as_ref()
                 .map_or("null".into(), |w| js(&git::esc_path(w))),
-            num(moved),
+            num(since),
         )
     }
 }
@@ -183,7 +203,6 @@ pub(super) fn run(repo: &Repo, args: &[String]) -> Res<()> {
     let q = Q::load(repo)?;
     let wts = git::worktrees(&repo.primary)?;
     let mut rows: Vec<(Group, &Task, Option<Branch>)> = Vec::new();
-    let mut blocked = Vec::new();
     for t in &q.tasks {
         if t.state == State::Done || !q.matches(t, &o) {
             continue;
@@ -192,8 +211,7 @@ pub(super) fn run(repo: &Repo, args: &[String]) -> Res<()> {
         let group = if t.state == State::Review {
             Group::NeedsYou
         } else if !q.unmet(t).is_empty() && branch.is_none() {
-            blocked.push(t.id);
-            continue;
+            Group::Blocked
         } else if !q.delegable(t) {
             Group::NeedsYou
         } else if branch.is_some() {
@@ -208,6 +226,17 @@ pub(super) fn run(repo: &Repo, args: &[String]) -> Res<()> {
         // What is submitted holds a branch up, so it comes before a question.
         (at, t.state != State::Review, t.level.unwrap_or(9), t.id)
     });
+    // Counted before --limit cuts the rows.
+    let counts = Group::ALL.map(|g| rows.iter().filter(|r| r.0 == g).count());
+    let mut blocked = Vec::new();
+    if !o.ids && !o.json {
+        rows.retain(|r| {
+            r.0 != Group::Blocked || {
+                blocked.push(r.1.id);
+                false
+            }
+        });
+    }
     let total = rows.len();
     rows.truncate(o.limit.unwrap_or(total));
     if o.ids {
@@ -229,12 +258,12 @@ pub(super) fn run(repo: &Repo, args: &[String]) -> Res<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    for g in Group::ALL {
+    for (g, n) in Group::ALL.into_iter().zip(counts) {
         let of: Vec<_> = rows.iter().filter(|r| r.0 == g).collect();
         if of.is_empty() {
             continue;
         }
-        println!("{} {}", q.sty.bold(g.title()), of.len());
+        println!("{} {n}", q.sty.bold(g.title()));
         for (_, t, b) in of {
             let u = q.unmet(t);
             let note = match u.is_empty() {
@@ -251,7 +280,14 @@ pub(super) fn run(repo: &Repo, args: &[String]) -> Res<()> {
                     };
                     println!("    {name}{}", b.facts(repo, now).join(" · "));
                 }
-                None if t.branch.is_some() => println!("    branch is gone"),
+                None if t.branch.is_some() => {
+                    let review = match (t.state, &t.rework) {
+                        (State::Review, _) => " · submitted",
+                        (_, Some(_)) => " · sent back",
+                        _ => "",
+                    };
+                    println!("    no such branch here{review}");
+                }
                 None => {}
             }
         }
@@ -259,7 +295,7 @@ pub(super) fn run(repo: &Repo, args: &[String]) -> Res<()> {
     if rows.len() < total {
         println!("… {} more (--limit)", total - rows.len());
     }
-    if total == 0 {
+    if total == 0 && blocked.is_empty() {
         println!("(nothing open)");
     }
     if !blocked.is_empty() {
