@@ -1561,7 +1561,8 @@ a branch made with no worktree, so a retry said it already existed; a worktree s
 submodules and links, then kept; a branch landed and its worktree left.
 `wt new` makes the worktree root before the branch, and when `git worktree add` fails takes back the
 branch it made, with its git-town keys, so that a retry does not find it: only while the branch is
-where it was made and no worktree has it checked out. Git reports a failing `post-checkout` hook as
+where it was made and no worktree has it checked out (a record whose directory is gone, and that is
+not locked, is none). Git reports a failing `post-checkout` hook as
 its own failure once the worktree is whole; then both stay, and the refusal says so. When `ship`
 cannot delete the branch after landing, it suggests `git update-ref -d refs/heads/<branch> <tip>`
 (quoted for the shell), which deletes nothing if the branch has moved.

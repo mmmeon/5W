@@ -323,23 +323,22 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
         // branch some worktree is on, or may be, is never deleted.
         let real = root.canonicalize().map(|r| r.join(slug(&branch)));
         let here = |at: &Path| at == dir || real.as_ref().is_ok_and(|r| at == r);
-        match git::worktree_of(&repo.primary, &branch) {
-            Ok(None) => {}
-            // A record alone, left by a worktree of the name deleted by hand:
-            // git refused over it, and names what clears it.
-            Ok(Some(at)) if here(&at) && dir.symlink_metadata().is_err() => {}
-            Ok(Some(at)) => {
-                let more = match here(&at) {
-                    true => format!(
-                        "; {branch} and its worktree {} are there all the same: `{}` links it",
-                        dir.display(),
-                        rerun(repo, "link", std::slice::from_ref(&branch))
-                    ),
-                    false => format!("; {branch} is checked out in {}", at.display()),
-                };
-                return Err(format!("{e}{more}"));
-            }
-            Err(_) => return Err(format!("{e}; the branch {branch} it made is kept")),
+        let Ok(records) = git::worktrees(&repo.primary) else {
+            return Err(format!("{e}; the branch {branch} it made is kept"));
+        };
+        let named = |w: &&git::Worktree| w.branch.as_deref() == Some(branch.as_str());
+        // A dead record, left by a worktree of the name deleted by hand, keeps
+        // nothing.
+        if let Some(w) = records.iter().filter(named).find(|w| !dead(w)) {
+            let more = match here(&w.path) && dir.is_dir() {
+                true => format!(
+                    "; {branch} and its worktree {} are there all the same: `{}` links it",
+                    dir.display(),
+                    rerun(repo, "link", std::slice::from_ref(&branch))
+                ),
+                false => format!("; {branch} is checked out in {}", w.path.display()),
+            };
+            return Err(format!("{e}{more}"));
         }
         // Only the branch made above, and only while it is still where it was
         // made. The command names that commit too: a branch moved since is
@@ -353,7 +352,18 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
             ));
         }
         restore_lineage(repo, &branch, &before);
-        return Err(e);
+        // Git names what clears a record at the new path, not one elsewhere.
+        let clear = records
+            .iter()
+            .filter(named)
+            .find(|w| !here(&w.path) && w.path.symlink_metadata().is_err())
+            .map(|w| {
+                format!(
+                    "; nothing is there: `git worktree remove {}` drops the record",
+                    crate::util::shell_word(&w.path.to_string_lossy())
+                )
+            });
+        return Err(e + &clear.unwrap_or_default());
     }
     link(repo, &dir)?;
     if seen.iter().any(|s| s == "--install") {
@@ -371,6 +381,16 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
         dir.display()
     );
     Ok(())
+}
+
+/// Whether `w` is only a record: git would prune it, and nothing is at its path but
+/// perhaps a symlink to nothing. Locked, it may be on a disk that is away.
+fn dead(w: &git::Worktree) -> bool {
+    // Not `exists()`: a path 5w may not search is not one with nothing at it. Git's
+    // word too, as a path that is not UTF-8 is not the one read here.
+    w.held
+        && !w.locked
+        && matches!(fs::metadata(&w.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// What adding a worktree writes: git's directory for it under `.git/worktrees`, and
