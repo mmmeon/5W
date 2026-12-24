@@ -3519,10 +3519,7 @@ pub fn embedded_way_out(dir: &Path, repo: &Nested) -> &'static str {
     use std::os::unix::ffi::OsStrExt;
     let top = dir.join(std::ffi::OsStr::from_bytes(&repo.path));
     let real = |p: &Path| std::fs::canonicalize(p).ok();
-    let named = gitfile(&top.join(".git"))
-        .ok()
-        .flatten()
-        .and_then(|p| real(&top.join(p)));
+    let named = gitfile_leads(&top);
     let own = worktree_git_dir(dir).ok().and_then(|g| real(&g));
     match (named, own) {
         (Some(n), Some(own)) if n.starts_with(&own) => {
@@ -3619,9 +3616,7 @@ pub fn embedded_repos(dir: &Path, skip: impl Fn(&[u8]) -> bool) -> Res<Vec<Neste
             };
             let git = holds_something(&d.join(".git"));
             if git || (is_git_dir(&d) && !tracked(&at, &d.join("HEAD"))?) {
-                if let Ok(Some(to)) = gitfile(&d.join(".git")) {
-                    named.extend(std::fs::canonicalize(d.join(to)));
-                }
+                named.extend(gitfile_leads(&d));
                 found.push(Nested {
                     path,
                     beside_tracked: git && tracked(&at, &d)?,
@@ -3644,6 +3639,14 @@ pub fn embedded_repos(dir: &Path, skip: impl Fn(&[u8]) -> bool) -> Res<Vec<Neste
     });
     found.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
+}
+
+/// Where the gitfile of the directory `d` leads, resolved; `None` when it has none, or
+/// none that is a plain file: opening a FIFO there would hang.
+fn gitfile_leads(d: &Path) -> Option<PathBuf> {
+    let p = d.join(".git");
+    let to = is_regular(&p).then(|| gitfile(&p).ok().flatten())??;
+    std::fs::canonicalize(d.join(to)).ok()
 }
 
 /// Whether `p` is there and is not an empty file or directory.

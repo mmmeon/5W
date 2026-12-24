@@ -3454,6 +3454,13 @@ fn plain_wt_rm_and_ship_refuse_a_nested_repository_status_does_not_list() {
     refused("embedded repository ign/broken/ (move it out");
     std::fs::remove_dir_all(wt.join("ign/broken")).unwrap();
 
+    // Whatever its `.git` is: a FIFO is not opened.
+    std::fs::create_dir_all(wt.join("ign/fifo")).unwrap();
+    let mut c = Command::new("mkfifo");
+    assert!(c.arg(wt.join("ign/fifo/.git")).status().unwrap().success());
+    refused("embedded repository ign/fifo/ (move it out");
+    std::fs::remove_dir_all(wt.join("ign/fifo")).unwrap();
+
     // A bare one, unless its files are the project's own.
     r.git(&wt, &["init", "-q", "--bare", "ign/bare"]);
     refused("embedded repository ign/bare/ (move it out");
