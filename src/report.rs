@@ -179,10 +179,6 @@ pub fn run(args: &[String]) -> Res<()> {
     let sub = args.first().map(|s| s.as_str());
     if let Some(cmd @ ("list" | "ls" | "show" | "rm" | "send")) = sub {
         let rest = &args[1..];
-        if rest.iter().any(|a| a == "-h" || a == "--help") {
-            println!("{USAGE}");
-            return Ok(());
-        }
         // `send` takes `--gh` or `--print` after the number; nothing else takes a flag.
         let takes: &[&str] = if cmd == "send" {
             &["--gh", "--print"]
@@ -197,7 +193,7 @@ pub fn run(args: &[String]) -> Res<()> {
         }
     }
     match sub {
-        None | Some("-h" | "--help" | "help") => {
+        None => {
             println!("{USAGE}");
             Ok(())
         }
