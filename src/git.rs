@@ -1772,13 +1772,79 @@ pub fn worktree_of(dir: &Path, branch: &str) -> Res<Option<PathBuf>> {
         .map(|w| w.path))
 }
 
+/// Names Claude Code's Bash sandbox protects in the directory a session started in,
+/// seen left behind or named in its docs (sandbox-reference.md, errors.md).
+const SANDBOXED: [&str; 23] = [
+    ".bash_profile",
+    ".bashrc",
+    ".claude/agents",
+    ".claude/commands",
+    ".claude/hooks",
+    ".claude/launch.json",
+    ".claude/loop.md",
+    ".claude/output-styles",
+    ".claude/routines",
+    ".claude/scheduled_tasks.json",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/skills",
+    ".claude/workflows",
+    ".gitconfig",
+    ".gitmodules",
+    ".idea",
+    ".mcp.json",
+    ".profile",
+    ".ripgreprc",
+    ".vscode",
+    ".zprofile",
+    ".zshrc",
+];
+
+/// Whether `path` is a placeholder a sandbox left: at a name it protects, an empty
+/// plain file of mode 0444, made there to mount over. It holds nothing, so what asks
+/// what a worktree would lose passes over it. Never deleted on its own: one a live
+/// sandbox uses is part of its write protection.
+pub fn placeholder(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    SANDBOXED.iter().any(|n| path.ends_with(n))
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_file() && m.len() == 0 && m.permissions().mode() & 0o7777 == 0o444)
+}
+
+/// How many placeholders are untracked or ignored in the worktree at `dir`, not those
+/// in its submodules.
+pub fn placeholders(dir: &Path) -> usize {
+    use std::os::unix::ffi::OsStrExt;
+    let args = [
+        "status",
+        "--porcelain",
+        "-z",
+        "--ignored",
+        "--untracked-files=all",
+        no_sub_status(dir),
+    ];
+    let Ok((true, out, _)) = raw_bytes(dir, &args, &[], None) else {
+        return 0;
+    };
+    out.split(|b| *b == 0)
+        .filter_map(|e| e.strip_prefix(b"!! ").or_else(|| e.strip_prefix(b"?? ")))
+        .filter(|f| placeholder(&dir.join(std::ffi::OsStr::from_bytes(f))))
+        .count()
+}
+
+/// `2 sandbox placeholders`, or nothing for none.
+pub fn say_placeholders(n: usize) -> Option<String> {
+    let s = if n == 1 { "" } else { "s" };
+    (n > 0).then(|| format!("{n} sandbox placeholder{s}"))
+}
+
 /// Any change at all, untracked files included, except an untracked path that is a
-/// device, FIFO or socket: git can never record one. A sandbox mounts `/dev/null`
-/// over stub paths (`.mcp.json`, `.bashrc`, …) for the life of a command; the
-/// directory lists each as a file, so git reports it untracked. A submodule
-/// counts by the commit it has checked out, not by what is uncommitted in it:
-/// looking inside one has git run itself there, in whatever repository that
-/// `.git` names (`submodules` looks inside them safely).
+/// sandbox's `placeholder`, or a device, FIFO or socket: git can never record one
+/// of those. A sandbox mounts `/dev/null` over stub paths (`.mcp.json`, `.bashrc`,
+/// …) for the life of a command; the directory lists each as a file, so git reports
+/// it untracked. A submodule counts by the commit it has checked out, not by what
+/// is uncommitted in it: looking inside one has git run itself there, in whatever
+/// repository that `.git` names (`submodules` looks inside them safely).
 pub fn dirty(dir: &Path) -> Res<bool> {
     let args = [
         "status",
@@ -1832,7 +1898,8 @@ fn changes<'a>(out: &'a [u8], dir: &'a Path) -> impl Iterator<Item = &'a [u8]> {
             if code.starts_with(b"R") || code.starts_with(b"C") {
                 entries.next(); // the path it was renamed or copied from
             }
-            if !(code == b"?? " && unrecordable(&dir.join(std::ffi::OsStr::from_bytes(path)))) {
+            let at = dir.join(std::ffi::OsStr::from_bytes(path));
+            if !(code == b"?? " && (unrecordable(&at) || placeholder(&at))) {
                 return Some(path);
             }
         }
@@ -3013,7 +3080,7 @@ fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
 }
 
 /// Whether a submodule has uncommitted or untracked files of its own, other
-/// than an untracked device, FIFO or socket (`dirty`).
+/// than an untracked placeholder, device, FIFO or socket (`dirty`).
 pub fn sub_dirty(sub: &Sub) -> Res<bool> {
     sub_status(sub, true)
 }
@@ -3549,15 +3616,20 @@ pub fn rebase_onto(dir: &Path, onto: &str, upstream: &str) -> Res<Out> {
     raw(
         dir,
         &["rebase", "--onto", onto, "--end-of-options", upstream],
-        &[],
+        &[("LC_ALL", "C")],
         None,
     )
 }
 
-/// Replay the checked-out branch onto `onto`.
+/// Replay the checked-out branch onto `onto`; as `rebase_onto`, in git's own English.
 pub fn rebase(dir: &Path, onto: &str) -> Res<Out> {
     subs_kept(&locate(dir)?, &[onto, "HEAD"])?;
-    raw(dir, &["rebase", "--end-of-options", onto], &[], None)
+    raw(
+        dir,
+        &["rebase", "--end-of-options", onto],
+        &[("LC_ALL", "C")],
+        None,
+    )
 }
 
 /// Abandon a rebase in progress, leaving the branch where it started.
