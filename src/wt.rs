@@ -7,6 +7,7 @@ use crate::bail;
 use crate::git;
 use crate::store::Repo;
 use crate::util::Res;
+use crate::within::{Above, Dir};
 use crate::writable::{self, Part};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -182,7 +183,7 @@ fn linkable(repo: &Repo, dest: &Path, cmd: &str) -> Res<PathBuf> {
         let under = fs::canonicalize(&root).is_ok_and(|r| real.starts_with(&r) && real != r);
         if !under {
             bail!(
-                "{shown} is not under the worktree root {}; {fix}",
+                "{shown} is not under the worktree root {}; move it there with `git worktree move`, or name another (`{w} ls`)",
                 git::esc_path(&root)
             );
         }
@@ -236,6 +237,36 @@ fn shippable_name(repo: &Repo, branch: &str) -> Res<()> {
     Ok(())
 }
 
+/// The command that deletes `branch` while it is still at `tip`, to paste.
+pub fn delete_ref_command(branch: &str, tip: &str) -> String {
+    let args = [format!("refs/heads/{branch}"), tip.to_string()];
+    writable::command_line("git update-ref -d", &args)
+}
+
+/// `branch`'s git-town keys, `(key, value)`: left by an earlier branch of the
+/// name, when there is none now. A key with no value is git's `true`.
+fn lineage_of(repo: &Repo, branch: &str) -> Vec<(String, String)> {
+    let section = format!("git-town-branch.{branch}.");
+    git::config_matching_local(&repo.primary, r"^git-town-branch\.")
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| {
+            l.strip_prefix(&section)
+                .is_some_and(|k| !k.split(' ').next().unwrap_or("").contains('.'))
+        })
+        .map(|l| l.split_once(' ').unwrap_or((l, "true")))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Put `branch`'s git-town keys back as `lineage_of` found them. Best-effort.
+fn restore_lineage(repo: &Repo, branch: &str, was: &[(String, String)]) {
+    git::config_remove_section(&repo.primary, &format!("git-town-branch.{branch}"));
+    for (k, v) in was {
+        let _ = git::config_add(&repo.primary, k, v);
+    }
+}
+
 fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     let (branch, seen, from) = flags(repo, "new", rest, &["--from", "--install"])?;
     let branch = branch.ok_or("usage: 5w wt new <branch> [--from <parent>] [--install]")?;
@@ -269,7 +300,11 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     // `git town append`: that moves the current worktree onto the child.
     // The lineage is best-effort: where `.git/config` is read-only the branch and
     // worktree are still made, and a note names the command that records it.
+    // The root first: if it cannot be made, no branch is left behind.
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     git::create_branch(&repo.primary, &branch, &parent)?;
+    let tip = git::rev(&repo.primary, &format!("refs/heads/{branch}"));
+    let before = lineage_of(repo, &branch);
     let lineage = git::config_set(
         &repo.primary,
         &format!("git-town-branch.{branch}.parent"),
@@ -282,8 +317,44 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
             "feature",
         )
     });
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    git::worktree_add(&repo.primary, &dir, &branch)?;
+    if let Err(e) = git::worktree_add(&repo.primary, &dir, &branch) {
+        // Git answers with the post-checkout hook's failure once the worktree
+        // is whole, and another process can have checked the branch out: a
+        // branch some worktree is on, or may be, is never deleted.
+        let real = root.canonicalize().map(|r| r.join(slug(&branch)));
+        let here = |at: &Path| at == dir || real.as_ref().is_ok_and(|r| at == r);
+        match git::worktree_of(&repo.primary, &branch) {
+            Ok(None) => {}
+            // A record alone, left by a worktree of the name deleted by hand:
+            // git refused over it, and names what clears it.
+            Ok(Some(at)) if here(&at) && dir.symlink_metadata().is_err() => {}
+            Ok(Some(at)) => {
+                let more = match here(&at) {
+                    true => format!(
+                        "; {branch} and its worktree {} are there all the same: `{}` links it",
+                        dir.display(),
+                        rerun(repo, "link", std::slice::from_ref(&branch))
+                    ),
+                    false => format!("; {branch} is checked out in {}", at.display()),
+                };
+                return Err(format!("{e}{more}"));
+            }
+            Err(_) => return Err(format!("{e}; the branch {branch} it made is kept")),
+        }
+        // Only the branch made above, and only while it is still where it was
+        // made. The command names that commit too: a branch moved since is
+        // not the one to delete.
+        if let Some(tip) = tip
+            && let Err(d) = git::delete_branch_at(&repo.primary, &branch, &tip)
+        {
+            return Err(format!(
+                "{e}; and the branch {branch} it made was not deleted ({d}): `{}`",
+                delete_ref_command(&branch, &tip)
+            ));
+        }
+        restore_lineage(repo, &branch, &before);
+        return Err(e);
+    }
     link(repo, &dir)?;
     if seen.iter().any(|s| s == "--install") {
         install_or_note(repo, &dir)?;
@@ -579,14 +650,14 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
     );
     let busy = busy_branches(repo)?;
     // Hardened, a root 5w refuses locates no worktree as 5w's: each is kept, and
-    // branches with none still go.
-    let root = match repo.wt_root_to_read() {
-        Ok(root) => Some(fs::canonicalize(&root).unwrap_or(root)),
-        Err(e) => {
-            println!("wt prune: {e} — no worktree is removed until it is fixed");
-            None
-        }
+    // branches with none still go. Said on stderr, failing the run if a worktree was
+    // kept for it, so a scheduled `prune --yes` notices.
+    let (root, refused) = match repo.wt_root_to_read() {
+        Ok(root) => (Some(fs::canonicalize(&root).unwrap_or(root)), None),
+        Err(e) => (None, Some(e)),
     };
+    let key = repo.wt_root_named().1.unwrap_or("the default");
+    const ROOT_REFUSED: &str = "the worktree root is refused";
     let wts = git::worktrees(p)?;
     let primary = fs::canonicalize(p).unwrap_or(p.clone());
     let cwd = fs::canonicalize(&repo.cwd).unwrap_or(repo.cwd.clone());
@@ -640,28 +711,28 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         if dir == primary {
             continue;
         }
-        let why = if root.is_none() {
-            "the worktree root is refused (above)".to_string()
-        } else if !root.as_ref().is_some_and(|r| dir.starts_with(r)) {
-            "worktree outside worktrees.root".to_string()
-        } else if w.held {
-            "worktree is locked or missing — `git worktree list`".to_string()
-        } else if cwd.starts_with(&dir) {
-            "you are in its worktree — run from elsewhere".to_string()
-        } else {
+        let why = match &root {
+            None => ROOT_REFUSED.to_string(),
+            Some(r) if !dir.starts_with(r) => {
+                format!("worktree outside the worktree root ({key})")
+            }
+            _ if w.held => "worktree is locked or missing — `git worktree list`".to_string(),
+            _ if cwd.starts_with(&dir) => {
+                "you are in its worktree — run from elsewhere".to_string()
+            }
             // What stops this worktree's removal alone (a mount inside it, a
             // directory that cannot be written) keeps this branch, not the run.
             // Asked only where `.git/worktrees` takes a write: a read-only
             // mount over it makes each worktree's own directory read-only too,
             // and that is the whole run's refusal (below), not every branch's.
-            worktree_blocker(repo, &w.path)
+            _ => worktree_blocker(repo, &w.path)
                 .or_else(|| {
                     worktrees_writable
                         .then(|| writable::removal_blocker(&w.path))
                         .flatten()
                         .map(|why| why.clause())
                 })
-                .unwrap_or_default()
+                .unwrap_or_default(),
         };
         if why.is_empty() {
             go.push((b.clone(), tip, Some(w.path.clone())));
@@ -686,6 +757,18 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         kept.push((b, format!("parent of {c}")));
     }
     kept.sort();
+    let held = kept.iter().filter(|k| k.1 == ROOT_REFUSED).count();
+    let finish = || match &refused {
+        Some(e) if held > 0 => Err(format!(
+            "wt prune kept {held} worktree{}: {e}",
+            if held == 1 { "" } else { "s" }
+        )),
+        Some(e) => {
+            eprintln!("wt prune: {e}");
+            Ok(())
+        }
+        None => Ok(()),
+    };
     // Children before their parents, so a stopped run never leaves a branch whose
     // recorded parent is gone.
     let mut ordered = Vec::with_capacity(go.len());
@@ -708,14 +791,14 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
     }
     if go.is_empty() {
         println!("wt prune: nothing to remove");
-        return Ok(());
+        return finish();
     }
     if !yes {
         println!(
             "wt prune: {} to remove — `5w wt prune --yes` removes them",
             go.len()
         );
-        return Ok(());
+        return finish();
     }
     // Only a branch with a worktree needs more than its refs; asked of each before
     // the first goes. What is its own was asked above: here, `.git/worktrees`.
@@ -751,7 +834,7 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         println!("removed {b} {}", at(w));
     }
     println!("wt prune: removed {} branch(es)", go.len());
-    Ok(())
+    finish()
 }
 
 /// Why a worktree may not be removed: changes git lists, or ignored files ship would
@@ -841,7 +924,7 @@ fn expand(root: &Path, pattern: &str) -> Vec<PathBuf> {
                 && !fs::canonicalize(root.join(rel)).is_ok_and(|r| r.starts_with(real_root))
             {
                 eprintln!(
-                    "wt: not linking through {}: it leads out of the checkout",
+                    "wt: not looking into {}: it leads out of the checkout",
                     git::esc_path(rel)
                 );
                 continue;
@@ -930,45 +1013,16 @@ fn checked_patterns(repo: &Repo) -> Res<Vec<String>> {
     Ok(pats)
 }
 
-/// Make the directories above `rel` inside `dest`, a component at a time and
-/// never through a symlink: `Some(component)` when one is a symlink or not a
-/// directory, and nothing below it is written. Each is judged by `lstat` and
-/// made by `mkdir`, which follow no symlink in that component; one swapped in
-/// between the two, or between this and the link, is still followed (#184).
-fn parents_in(dest: &Path, rel: &Path) -> Res<Option<PathBuf>> {
-    use std::io::ErrorKind;
-    let mut at = PathBuf::new();
-    for c in rel.parent().into_iter().flat_map(Path::components) {
-        at.push(c);
-        let p = dest.join(&at);
-        let dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
-        match p.symlink_metadata() {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => return Ok(Some(at)),
-            Err(e) if e.kind() == ErrorKind::NotFound => match fs::create_dir(&p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists && dir(&p) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(Some(at)),
-                Err(e) => bail!("{}: {}", git::esc_path(&p), git::esc_text(&e.to_string())),
-            },
-            Err(e) => bail!("{}: {}", git::esc_path(&p), git::esc_text(&e.to_string())),
-        }
-    }
-    Ok(None)
-}
-
-/// Whether a directory above `rel` inside `dest` is a symlink: what is under it
-/// is somewhere else.
-fn through_link(dest: &Path, rel: &Path) -> bool {
-    rel.parent()
-        .into_iter()
-        .flat_map(Path::ancestors)
-        .filter(|a| !a.as_os_str().is_empty())
-        .any(|a| {
-            dest.join(a)
-                .symlink_metadata()
-                .is_ok_and(|m| m.file_type().is_symlink())
-        })
+/// The worktree directory `dest`, a real path, held open: what is made or
+/// removed in it stays in it, though its path be swapped for a symlink after.
+fn open_worktree(dest: &Path) -> Res<Dir> {
+    Dir::open(dest).map_err(|e| {
+        format!(
+            "{}: {}; 5w goes there through no symlink — run again once it is a real directory",
+            git::esc_path(dest),
+            git::esc_text(&e.to_string())
+        )
+    })
 }
 
 /// The patterns a link list holds: its lines, trimmed, but blank ones and `#` comments.
@@ -985,6 +1039,7 @@ fn pattern_lines(s: &str) -> Vec<String> {
 /// in the worktree, and anything already at a link's path is left alone.
 pub fn link(repo: &Repo, dest: &Path) -> Res<usize> {
     let dest = linkable(repo, dest, "link")?;
+    let top = open_worktree(&dest)?;
     let pats = checked_patterns(repo)?;
     crate::lint::say_note();
     let (mut n, mut present) = (0, 0);
@@ -996,15 +1051,24 @@ pub fn link(repo: &Repo, dest: &Path) -> Res<usize> {
         }
         for rel in found {
             let src = repo.primary.join(&rel);
-            let target = dest.join(&rel);
-            match parents_in(&dest, &rel)? {
-                None => {}
+            let failed = |e: std::io::Error| {
+                format!(
+                    "link {}: {}",
+                    git::esc_path(&dest.join(&rel)),
+                    git::esc_text(&e.to_string())
+                )
+            };
+            let Some(name) = rel.file_name() else {
+                continue;
+            };
+            let dir = match top.above(&rel, true).map_err(failed)? {
+                Above::Open(dir) => dir,
                 // An earlier pattern linked the directory itself: already present.
-                Some(at) if fs::read_link(dest.join(&at)).ok() == Some(repo.primary.join(&at)) => {
+                Above::Blocked(at) if link_at(&top, &at) == Some(repo.primary.join(&at)) => {
                     present += 1;
                     continue;
                 }
-                Some(at) => {
+                Above::Blocked(at) => {
                     eprintln!(
                         "wt: not linking {}: {} in the worktree is a symlink or a file, which 5w does not write through",
                         git::esc_path(&rel),
@@ -1012,25 +1076,20 @@ pub fn link(repo: &Repo, dest: &Path) -> Res<usize> {
                     );
                     continue;
                 }
-            }
+                Above::Missing => {
+                    return Err(failed(std::io::ErrorKind::NotFound.into()));
+                }
+            };
             // A symlink already there (never followed: `symlink` makes the
             // name itself), or a real file the glob happened to match
             // (tracked content): leave either alone.
-            if target.symlink_metadata().is_ok() {
-                present += 1;
-                continue;
-            }
-            match std::os::unix::fs::symlink(&src, &target) {
+            match dir.symlink(&src, name) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     present += 1;
                     continue;
                 }
-                Err(e) => bail!(
-                    "link {}: {}",
-                    git::esc_path(&target),
-                    git::esc_text(&e.to_string())
-                ),
+                Err(e) => return Err(failed(e)),
             }
             n += 1;
             if let Some(r) = rel.to_str()
@@ -1068,17 +1127,43 @@ pub fn link(repo: &Repo, dest: &Path) -> Res<usize> {
     Ok(n)
 }
 
+/// Where the symlink at `rel` in `top` points, no symlink followed on the way.
+fn link_at(top: &Dir, rel: &Path) -> Option<PathBuf> {
+    match top.above(rel, false).ok()? {
+        Above::Open(dir) => dir.read_link(rel.file_name()?).ok(),
+        _ => None,
+    }
+}
+
 /// Remove only the links that point into the primary — never anything real.
 fn unlink(repo: &Repo, dest: &Path) -> Res<usize> {
+    // Held by its real path, and only if git records a worktree there.
+    let real = fs::canonicalize(dest)
+        .map_err(|e| format!("{}: {}", git::esc_path(dest), git::esc_text(&e.to_string())))?;
+    if real != dest
+        && !git::worktrees(&repo.primary)?
+            .iter()
+            .any(|t| t.path == real)
+    {
+        bail!(
+            "{} leads to {}, which is no worktree of this repository; nothing removed — take that symlink away, then run again",
+            git::esc_path(dest),
+            git::esc_path(&real)
+        );
+    }
+    let top = open_worktree(&real)?;
     crate::lint::say_note();
     let mut n = 0;
     for pat in patterns(repo) {
         for rel in expand(&repo.primary, &pat) {
-            let target = dest.join(&rel);
-            if !through_link(dest, &rel)
-                && fs::read_link(&target).ok().as_deref() == Some(repo.primary.join(&rel).as_path())
-            {
-                fs::remove_file(&target).map_err(|e| e.to_string())?;
+            let Some(name) = rel.file_name() else {
+                continue;
+            };
+            let Ok(Above::Open(dir)) = top.above(&rel, false) else {
+                continue;
+            };
+            if dir.read_link(name).ok() == Some(repo.primary.join(&rel)) {
+                dir.unlink(name).map_err(|e| e.to_string())?;
                 n += 1;
             }
         }
@@ -1115,7 +1200,10 @@ pub fn moved_note(repo: &Repo) -> Option<String> {
     let mut fixes = Vec::new();
     for (set, key, git_key, fix) in [
         (
-            repo.cfg.wt_root.is_some(),
+            repo.cfg
+                .wt_root
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty()),
             "worktrees.root",
             "5w.worktreeRoot",
             "git config 5w.worktreeRoot <dir>",
@@ -1207,11 +1295,14 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<Option<String>> {
     if let Some(refused) = install_refused(repo, dest) {
         return Ok(Some(refused));
     }
+    // Checked here too, not by the caller alone: `wt new --install` has run git
+    // and made links since the worktree was made.
+    let dest = linkable(repo, dest, "install")?;
     let mut dirs = Vec::new();
     match &marker {
-        None => dirs.push(dest.to_path_buf()),
+        None => dirs.push(dest),
         Some(marker) => {
-            let mut stack = vec![(dest.to_path_buf(), 0)];
+            let mut stack = vec![(dest, 0)];
             while let Some((d, depth)) = stack.pop() {
                 if d.join(marker).is_file() {
                     dirs.push(d.clone());
@@ -1240,12 +1331,12 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<Option<String>> {
     crate::lint::say_note();
     for d in dirs {
         println!("wt: {cmd}  (in {})", d.display());
-        let st = Command::new("sh")
-            .arg("-c")
-            .arg(&cmd)
-            .current_dir(&d)
-            .status()
-            .map_err(|e| e.to_string())?;
+        // By handle: the command runs where the path led when it was opened,
+        // which was through no symlink.
+        let mut sh = Command::new("sh");
+        sh.arg("-c").arg(&cmd);
+        open_worktree(&d)?.start_in(&mut sh);
+        let st = sh.status().map_err(|e| e.to_string())?;
         if !st.success() {
             bail!("install failed in {}", d.display());
         }

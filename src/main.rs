@@ -14,6 +14,7 @@ mod tasks;
 mod tokens;
 mod upkeep;
 mod util;
+mod within;
 mod writable;
 mod wt;
 
@@ -213,7 +214,7 @@ fn dispatch(args: Vec<String>) -> Res<()> {
             "5w: {} on {} is broken ({e}); read as its last config that parses — {}",
             store::CONFIG_FILE,
             repo.trunk,
-            store::repair_fix()
+            store::repair_fix(repo.broken_name)
         );
     }
     res
@@ -272,6 +273,8 @@ fn init(repo: &Repo) -> Res<()> {
     for f in [&cfg, &tf, &proto] {
         util::refuse_link(f)?;
     }
+    // Refused before the files are there: a rerun would not commit them.
+    git::refuse_planted()?;
     if !cfg.exists() {
         util::write_file(
             &cfg,

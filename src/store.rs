@@ -41,6 +41,9 @@ pub struct Repo {
     /// Opened for `ci` over a trunk config that does not parse: its error. The
     /// config is then the default, and `ci` judges only a push that repairs it.
     pub broken: Option<String>,
+    /// `broken` is a name the config gives that 5w refuses (`config::refused_name`),
+    /// which no newer 5w would take: the fix is the edit, not an upgrade.
+    pub broken_name: bool,
     /// Opened for `ci` over a broken trunk config: the trunk it was read on (the
     /// pinned or guessed one, which may not be the trunk it names) and that trunk's
     /// tip commit, where its names were read (`broken_names`).
@@ -231,9 +234,15 @@ enum Broken {
     Repair,
 }
 
-/// The fix a broken trunk config names in a checkout: its keys may be a newer 5w's.
-pub fn repair_fix() -> &'static str {
-    "upgrade 5w, or ship the repair"
+/// The fix a broken trunk config names in a checkout: a name 5w refuses
+/// (`broken_name`) is fixed only by editing it; any other break may be a newer
+/// 5w's keys.
+pub fn repair_fix(broken_name: bool) -> &'static str {
+    if broken_name {
+        "edit the refused name quoted in this line in .5w.toml and ship that repair; upgrading 5w does not help"
+    } else {
+        "upgrade 5w, or ship the repair"
+    }
 }
 
 /// A checkout's config over a trunk commit whose `.5w.toml` does not parse: the
@@ -321,6 +330,16 @@ fn resolve(p: &Path) -> Option<PathBuf> {
             _ => return Some(p.to_path_buf()),
         }
     }
+}
+
+/// Whether what stops `resolve` on `p` is a symlink to nothing, rather than one
+/// whose target cannot be reached (a loop, a directory not searchable).
+fn dangling(p: &Path) -> bool {
+    p.ancestors()
+        .find(|a| a.symlink_metadata().is_ok())
+        .is_some_and(|a| {
+            fs::canonicalize(a).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
 }
 
 impl Repo {
@@ -413,6 +432,7 @@ impl Repo {
             guess = t;
         }
         let mut broken = None;
+        let mut broken_name = false;
         let mut broken_at = None;
         let in_checkout = checkout.get() && !from_primary;
         let cfg = match src {
@@ -424,12 +444,14 @@ impl Repo {
                 Err(e) if mode == Broken::Repair => match repair_config(&primary, &guess, bare) {
                     Some(c) => {
                         broken = Some(e);
+                        broken_name = crate::config::refused_name(&s);
                         c
                     }
                     None => return Err(e),
                 },
                 Err(e) if mode == Broken::Judge => {
                     broken = Some(e);
+                    broken_name = crate::config::refused_name(&s);
                     let tip = [
                         format!("refs/heads/{guess}"),
                         format!("refs/remotes/origin/{guess}"),
@@ -479,6 +501,7 @@ impl Repo {
             bare,
             pin,
             broken,
+            broken_name,
             broken_at,
             committed_trunk,
         })
@@ -498,7 +521,10 @@ impl Repo {
         if show(&trunk).is_none_or(|text| Config::from_toml(&text).is_ok()) {
             return None;
         }
-        let fix = format!("{CONFIG_FILE} on {t} is broken ({e}) — {}", repair_fix());
+        let fix = format!(
+            "{CONFIG_FILE} on {t} is broken ({e}) — {}",
+            repair_fix(self.broken_name)
+        );
         // A conflicting merge lands nothing: a repair must merge cleanly, so one
         // that conflicts (typically forked before the break) is rebased first.
         let Ok(merged) = git::merge_tree(p, &trunk, tip) else {
@@ -727,7 +753,8 @@ impl Repo {
     /// Hardened (`git::hardened`), the checkout's `worktrees.root` is not read — a branch
     /// landed with `ship --force` could move it.
     pub fn wt_root_named(&self) -> (PathBuf, Option<&'static str>) {
-        // An empty or blank value counts as unset: joined on, it would put worktrees in the primary.
+        // An empty or blank value, from any of the three, counts as unset: joined on, it
+        // would put worktrees in the primary.
         let set = |r: &str| !r.trim().is_empty();
         let (root, from) = match std::env::var_os("FIVEW_WT_ROOT") {
             Some(r) if set(&r.to_string_lossy()) => (self.primary.join(r), Some("FIVEW_WT_ROOT")),
@@ -736,7 +763,7 @@ impl Repo {
                     Some(r) => (self.primary.join(r), Some("5w.worktreeRoot")),
                     None => (self.default_wt_root(), None),
                 },
-                None => match &self.cfg.wt_root {
+                None => match self.cfg.wt_root.as_deref().filter(|r| set(r)) {
                     Some(r) => (self.primary.join(r), Some("worktrees.root")),
                     None => (self.default_wt_root(), None),
                 },
@@ -746,8 +773,8 @@ impl Repo {
     }
 
     /// The root `wt new` and `wt add` create worktrees under, refused in one line naming
-    /// the fix when it is `/`, or leads through a symlink to nothing (neither can hold a
-    /// worktree). Hardened, also unless it is a directory directly inside the repository's
+    /// the fix when it is `/`, or leads through a symlink to nothing or one that cannot be
+    /// followed (none can hold a worktree). Hardened, also unless it is a directory directly inside the repository's
     /// parent directory — `..` taken by name, then symlinks resolved — and not the
     /// repository itself. The refusal echoes the root, which comes from git config, the
     /// environment, or (not hardened) the checkout's own config.
@@ -756,7 +783,8 @@ impl Repo {
         let hardened = git::hardened().is_some();
         let parent = self.primary.parent().unwrap_or(&self.primary);
         let why = match resolve(&root) {
-            None => "leads through a symlink to nothing",
+            None if dangling(&root) => "leads through a symlink to nothing",
+            None => "leads through a symlink that cannot be followed",
             Some(real) if real.parent().is_none() => "is the filesystem root",
             Some(real) if hardened && real == self.primary => "is the repository itself",
             Some(real) if hardened && real.parent() != Some(parent) => {
@@ -1374,11 +1402,35 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
     };
     let to = git::blob(&repo.primary, &blob)?;
     let at = normalize(&Path::new(name).parent().unwrap_or(Path::new("")).join(&to));
-    let (git_c, name_p) = in_checkout(checkout, name);
+    let (git_c, _) = in_checkout(checkout, name);
     let name_w = shell_word(name);
     let trunk = &repo.trunk;
-    if at.extension().is_none_or(|e| e != "md") {
-        // Copying a source file over the queue would not restore it; the queue
+    let named = tracked_target(repo, checkout, old, &at);
+    // A queue by its content too: `README.md` is one the trunk tracks as well.
+    let is_queue = |blob: &str| {
+        git::blob(&repo.primary, blob).is_ok_and(|t| {
+            !queue::parse(&t).is_empty()
+                || t.lines()
+                    .any(|l| l == repo.cfg.open_section || l == repo.cfg.done_section)
+        })
+    };
+    let queue = named
+        .as_ref()
+        .filter(|(p, blob)| Path::new(p).extension().is_some_and(|e| e == "md") && is_queue(blob));
+    // With no checkout of the trunk, the commands would act on another branch.
+    let place = match checkout {
+        Some(_) => String::new(),
+        None => format!(" at the top of a checkout of {trunk}"),
+    };
+    let Some((from, blob)) = queue else {
+        let shown = crate::util::shown(&at.to_string_lossy(), 120);
+        let what = match named {
+            Some(_) => "not a queue file".to_string(),
+            None => format!("which is no file {trunk} tracks"),
+        };
+        // Copying a source file over the queue would not restore it, and copying
+        // one the trunk does not track would commit whatever the link's author
+        // named (a file outside, `.git/config`, an ignored one); the queue
         // file as it was before the commit that set this link does, and only it.
         // First parent: a merge that took the link from a side branch is where
         // the trunk's own queue ends, not the side commit, whose parent predates
@@ -1390,27 +1442,50 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
             && entry(repo, &before, name).is_some_and(|(m, _)| m != "120000" && m != "040000");
         if !restorable {
             bail!(
-                "{name} is a symlink on {trunk} to {}, not a queue file, and no commit before it holds the file; replace the link with the queue file by hand and commit",
-                crate::util::shown(&at.to_string_lossy(), 120)
+                "{name} is a symlink on {trunk} to {shown}, {what}, and the commit before the one that set it does not hold the file; replace the link with the queue file by hand and commit"
             )
         }
         bail!(
-            "{name} is a symlink on {trunk} to {}, not a queue file; restore the file from before {by}, which set the link (`{git_c} checkout {before} -- {name_w}`), and commit",
-            crate::util::shown(&at.to_string_lossy(), 120)
+            "{name} is a symlink on {trunk} to {shown}, {what}; restore the file from before {by}, which set the link (`{git_c} checkout {before} -- {name_w}`{place}), and commit — rows added since are not in it"
         )
-    }
-    // A copy, not `git mv`: the commit then touches the queue file alone, as lint
-    // asks of a queue edit; the file the link named can go in a commit of its own.
-    // The link's text is the committer's: quoted so a control character in it
-    // prints escaped (`$'…'`), never raw.
-    let at_p = shell_word(&match checkout {
-        Some(w) => w.join(&at).to_string_lossy().into_owned(),
-        None => at.to_string_lossy().into_owned(),
-    });
-    let fix = format!("{git_c} rm -q {name_w} && cp {at_p} {name_p} && {git_c} add {name_w}");
+    };
+    // The blob the trunk tracks, not a copy of the working file, which can be
+    // changed into a link to anywhere before the fix is run. Not `git mv`: the
+    // commit then touches the queue file alone, as lint asks of a queue edit; the
+    // file the link named can go in a commit of its own.
+    let fix = format!(
+        "{git_c} update-index --cacheinfo 100644,{blob},{name_w} && {git_c} checkout -- {name_w}"
+    );
     bail!(
-        "{name} is a symlink on {trunk}; replace it with the file (`{fix}`) and commit — 5w edits the queue file itself"
+        "{name} is a symlink on {trunk} to {}; replace it with the file as {trunk} has it (`{fix}`{place}) and commit — 5w edits the queue file itself",
+        crate::util::shown(from, 120)
     )
+}
+
+/// The regular file the trunk tracks (`old`) that `at`, a tracked link's target
+/// from the top of the checkout, leads to, and its blob: as named, else where
+/// the checkout's own links take it. None for anything else, so a file outside
+/// the checkout, in `.git` or untracked is never offered as the queue.
+fn tracked_target(
+    repo: &Repo,
+    checkout: Option<&Path>,
+    old: &str,
+    at: &Path,
+) -> Option<(String, String)> {
+    let tracked = |rel: &Path| {
+        let rel = rel.to_str().filter(|r| !r.is_empty())?;
+        let (mode, blob) = entry(repo, old, rel)?;
+        mode.starts_with("100").then(|| (rel.to_string(), blob))
+    };
+    let top = checkout.unwrap_or(&repo.primary);
+    let path = normalize(&top.join(at));
+    if let Some(t) = path.strip_prefix(top).ok().and_then(tracked) {
+        return Some(t);
+    }
+    // Another branch's links say nothing of where the trunk's lead.
+    checkout?;
+    let real = fs::canonicalize(top).ok()?;
+    tracked(resolve(&path)?.strip_prefix(real).ok()?)
 }
 
 /// Refuse a queue write where the trunk checkout holds `name` as a symlink the
