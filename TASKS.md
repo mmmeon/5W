@@ -101,6 +101,8 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
 - [ ] #259 Should wt rm --force also refuse to delete an ignored repository nested in a worktree >owner from:#199 @wt
   as #189 decided for a submodule's in-tree history?
   Recommendation: No: --force stays an explicit discard; plain wt rm, prune and ship now refuse and name the repository
+- [ ] #262 a report saved as the second turns over sorts before the one saved before it !4 @upkeep
+  Seen as a failing test in #239's suite, 2026-12-24: a_report_carries_the_last_failure_and_sends_nothing_by_itself, where report 2 showed report 1. create() in src/report.rs names the file <secs>-<nanos>.md from two readings of the clock: the seconds from now(), before it reads the last failure and runs git --version, the nanoseconds after. When the second turns over between them the name holds the old second with the new, small nanoseconds, so the report sorts before one saved earlier in that second, and report show, rm and send act on the wrong one. Fix: one reading for both. Acceptance: a unit test of the name for a time just before and just after the turn, and the number create() prints is the last.
 
 ## Done
 
