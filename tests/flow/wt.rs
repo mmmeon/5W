@@ -2510,6 +2510,7 @@ fn a_worktree_path_with_a_newline_plants_no_record() {
     assert!(err.contains("has a newline in its path"), "{err}");
     std::fs::remove_dir_all(r.root.join("w\n\nworktree ")).unwrap();
     r.git(&r.main, &["worktree", "prune"]);
+    std::fs::write(r.main.join(".git/worktrees/stray"), "").unwrap();
     none(&old());
 }
 
