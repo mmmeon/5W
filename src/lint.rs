@@ -1799,7 +1799,7 @@ fn judge_row(
 
 // --- the hook ----------------------------------------------------------------------------
 
-use crate::upkeep::{HOOK_MARK, HookAt, hook_script};
+use crate::upkeep::{HookAt, hook_script};
 
 /// A server installing its hook over a broken trunk config: say what it will take.
 fn broken_note(repo: &Repo, trunk: &str) {
@@ -1859,8 +1859,8 @@ pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
     // In a checkout, a link at the hook or on the way to it is refused before
     // it is read, so nothing is read, written or removed through it.
     hook.judge()?;
-    let text = hook.read();
-    let ours = text.as_deref().map(|s| s.contains(HOOK_MARK));
+    let text = hook.read()?;
+    let ours = text.as_deref().map(HookAt::ours);
     let rerun = |sub: &str| {
         crate::writable::command_line(
             &repo.cfg.cmd_tasks,
@@ -1886,7 +1886,7 @@ pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
             // stays, and judges nothing until one is.
             let pin = pending_pin(repo, kind).map(|_| Part::Config);
             match ours {
-                Some(true) if text.as_deref() == Some(script.as_str()) => {
+                Some(true) if text.as_deref() == Some(script.as_bytes()) => {
                     if let Some(config) = pin {
                         require(repo, &[config], &rerun("install"))?;
                     }
@@ -1902,7 +1902,7 @@ pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
                 ),
                 None => {}
             }
-            let mut parts = vec![Part::Path(path.clone())];
+            let mut parts = hook.write_parts();
             parts.extend(pin);
             require(repo, &parts, &rerun("install"))?;
             let trunk = pin_trunk(repo, kind, &rerun("install"))?;

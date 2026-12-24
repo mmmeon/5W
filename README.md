@@ -823,6 +823,12 @@ Hand edits are checked, not trusted:
   or one that does not parse, is read under the checkout's.
   Where `5w` is not installed the hook lets the commit through with a warning to follow
   PROTOCOL.md; `5w lint <range>` catches what that let through, later.
+  `hook install` writes only where there is no hook or 5w's own: a hook it cannot read, a FIFO or a
+  directory is refused, and any other hook, text or not, is left as it is. The new hook is written
+  beside the old one and renamed over it, so an install cut short leaves what was there. `doctor`
+  notes a 5w hook that is not executable, which git skips, and one it cannot read; `update-files` and
+  `hook install` mend the former. A hook holding 5w's mark (`# installed by 5w`) is 5w's and is
+  replaced whole, so a check of your own belongs in another file.
 - **A hook's environment.** git runs a hook with `GIT_DIR` set in a linked worktree and
   `GIT_INDEX_FILE` set for every commit — for `git commit -a` or `git commit <path>` a temporary
   index holding what is being committed. `lint --staged` reads that index. Every other git call 5w
@@ -1515,8 +1521,8 @@ directory there read-only too, and that is still the run's refusal, not each bra
 --yes` of branches with no worktree needs only refs, and is not refused. `ship --accepted` asks of each branch in turn,
 before it rebases or lands it: the branches before it have landed whole, worktree and branch gone,
 and the run stops there with that branch untouched. `update-files` needs the hook files in the
-repository it would rewrite (one shared read-only from outside it is left with a note), `hook
-install` the hook, `hook uninstall` the hooks directory; `wt setup` needs `.git/config` — a
+repository it would rewrite, and their folder (one shared read-only from outside it is left with a
+note), `hook install` the same, `hook uninstall` the hooks directory; `wt setup` needs `.git/config` — a
 directory that takes the lock, no lock already there, and no mount point at the file, which git's
 rename cannot replace — and is refused before it installs the hook. A read-only `.git/config`
 alone refuses nothing else, as above. The probes write nothing: they ask the kernel whether the
@@ -1738,7 +1744,8 @@ A project using 5W drifts in three places, and each is covered:
   CI, is one reviewed line.
 - **Files 5W installed.** PROTOCOL.md and the hooks carry the version that wrote them.
   `5w doctor` notes a stale or hand-edited copy and a pin older than the running binary;
-  `5w update-files` rewrites them in the worktree you stand in (hooks in place), and `--pin` raises
+  `5w update-files` rewrites them in the worktree you stand in (a hook where it is, by a new file
+  renamed over it), and `--pin` raises
   `requires` — left uncommitted, to review like any change. It also sets `+refs/5w/*:refs/5w/*` on
   any remote missing it, as `init` does: local like the hooks, needing no commit, and without it
   this clone reads every submitted task as open. Where `.git/config` does not take it (read-only,

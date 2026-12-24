@@ -753,7 +753,9 @@ fn hooks(repo: &Repo, top: &Path) -> Res<bool> {
                 && real(&at.path) == real(&path)
                 && at
                     .read()
-                    .is_some_and(|t| t.contains(crate::upkeep::HOOK_MARK))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| crate::upkeep::HookAt::ours(&t))
             {
                 lint = true;
                 continue;
