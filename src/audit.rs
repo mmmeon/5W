@@ -524,6 +524,10 @@ fn rounds(
             let close = closes.next();
             // In the order they were written: one dated late, by a clock running
             // ahead, takes no later one with it past the close.
+            // The other way it does: one dated before the close, by a clock
+            // running behind, takes those written ahead of it to this side.
+            // Accepted: a round may count for the wrong close, and nothing but
+            // this report reads it.
             let n = match close {
                 None => events.len(),
                 Some(c) => events
