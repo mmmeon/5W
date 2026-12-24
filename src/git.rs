@@ -3617,7 +3617,9 @@ pub fn embedded_repos(dir: &Path, skip: impl Fn(&[u8]) -> bool) -> Res<Vec<Neste
             spec.push(p.strip_prefix(root).unwrap_or(p));
             args.push(spec);
         }
-        let (ok, out, err) = raw_at(&at, &args, &[], None)?;
+        // Set in the caller's environment, it would make the magic part of the name.
+        let env = [("GIT_LITERAL_PATHSPECS", "0")];
+        let (ok, out, err) = raw_at(&at, &args, &env, None)?;
         if !ok {
             return Err(format!("git ls-files: {}", esc_text(err.trim())));
         }
@@ -3665,9 +3667,10 @@ pub fn embedded_repos(dir: &Path, skip: impl Fn(&[u8]) -> bool) -> Res<Vec<Neste
                 .map(|e| e.path()),
         );
     }
+    // Only a bare one: a `.git` can name its own directory, or another's that names it.
     found.retain(|f| {
         let at = std::fs::canonicalize(dir.join(std::ffi::OsStr::from_bytes(&f.path)));
-        !at.is_ok_and(|at| named.contains(&at))
+        !matches!(f.kind, Kind::Bare) || !at.is_ok_and(|at| named.contains(&at))
     });
     found.sort_by(|a, b| a.path.cmp(&b.path));
     named.extend(subs.iter().filter_map(|s| s.git_dir.clone()));
@@ -3679,17 +3682,20 @@ pub fn embedded_repos(dir: &Path, skip: impl Fn(&[u8]) -> bool) -> Res<Vec<Neste
 const BARE: [&str; 4] = ["HEAD", "packed-refs", "config", "objects"];
 
 /// Whether `d` is a git directory, or was one before it lost a part: `objects` as git lays
-/// it out, and a file beside it that git writes there.
+/// it out, and a file beside it that git writes there. By `config` alone only with a
+/// directory in `objects` that is git's own: other stores have the rest.
 fn bare(d: &Path) -> bool {
+    let has = |n: &str| is_regular(&d.join(n));
+    let sure = has("HEAD") || has("packed-refs");
+    let objects = d.join("objects");
     let laid_out = |n: &std::ffi::OsStr| {
         let n = n.as_encoded_bytes();
-        n == b"pack" || n == b"info" || (n.len() == 2 && n.iter().all(u8::is_ascii_hexdigit))
+        let loose = n.len() == 2 && n.iter().all(u8::is_ascii_hexdigit);
+        n == b"pack" || n == b"info" || (sure && loose)
     };
-    BARE[..3].iter().any(|n| is_regular(&d.join(n)))
-        && d.join("objects")
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_dir())
-        && std::fs::read_dir(d.join("objects"))
+    (sure || has("config"))
+        && objects.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && std::fs::read_dir(&objects)
             .is_ok_and(|rd| rd.flatten().any(|e| laid_out(&e.file_name())))
 }
 
