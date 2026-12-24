@@ -1855,9 +1855,9 @@ repository should not call out on its own. Asking is explicit:
   - `SHA256SUMS` is exactly what `ci/release.sh` writes — every line
     `<64 hex>  5w-<version>-<arch>-unknown-linux-musl` (or `-apple-darwin`, for a macOS binary),
     newline-terminated, one version (the one asked for), no name twice — or the whole file is
-    refused. On macOS the `-apple-darwin` binary is the one installed, where a release has one. The same key signs the maintainer's
-    commits, so a signature alone does not make a text a release: a signed commit carrying a sums
-    line in its message is refused here.
+    refused. On macOS the `-apple-darwin` binary is the one installed, where a release has one. The
+    same key signs the maintainer's commits, so a signature alone does not make a text a release: a
+    signed commit carrying a sums line in its message is refused here.
   - the binary's SHA-256 matches its line.
 
   Only then is the running binary replaced: written beside it, synced, and renamed over it, so an
