@@ -1604,6 +1604,67 @@ fn a_squashed_ship_closes_the_row_in_its_landing_and_costs_the_trunk_one_commit(
     );
 }
 
+/// A landing that closes its row writes the queue, which git will not do over a
+/// checkout that missed an edit: its advice, to commit that file, would undo the
+/// edit (#238).
+#[test]
+fn ship_over_a_checkout_left_behind_names_the_fix_and_not_a_commit_of_the_old_queue() {
+    for archive in [false, true] {
+        let r = Repo::new("ship-behind");
+        r.commit_in(&r.main, "g", "a\n");
+        r.ok(&r.main, &["add", "zero"]);
+        r.ok(&r.main, &["done", "1", "--self"]);
+        r.ok(&r.main, &["archive"]);
+        r.ok(&r.main, &["add", "one"]);
+        r.ok(&r.main, &["add", "closed"]);
+        r.ok(&r.main, &["done", "3", "--self"]);
+        r.ok(&r.main, &["wt", "new", "feat/x"]);
+        let wt = r.wt("feat/x");
+        r.commit_in(&wt, "f", "a\n");
+        r.ok(&wt, &["submit", "2", "feat/x"]);
+        {
+            let _done = ReadOnly::new(r.main.join("DONE.md"));
+            let _ro = sandboxed(&r);
+            match archive {
+                true => r.lands_behind(&r.main, &["archive"]),
+                false => r.lands_behind(&r.main, &["add", "peer"]),
+            };
+        }
+        let files = match archive {
+            true => "TASKS.md and DONE.md are behind main in ",
+            false => "TASKS.md is behind main in ",
+        };
+        let head = r.git(&r.main, &["rev-parse", "main"]);
+        let err = r.refuses(&r.main, &["ship", "--squash", "feat/x"]);
+        assert!(
+            err.contains(files) && err.contains("; do not commit it there"),
+            "{err}"
+        );
+        assert!(!err.contains("commit your changes"), "{err}");
+        assert!(!err.contains("commit or stash"), "{err}");
+        // Beside a change that is to be committed, the queue still is not.
+        std::fs::write(r.main.join("g"), "b\n").unwrap();
+        let both = r.refuses(&r.main, &["ship", "--squash", "feat/x"]);
+        assert!(
+            both.contains("commit or stash") && both.contains("but not the queue's: "),
+            "{both}"
+        );
+        r.git(&r.main, &["checkout", "-q", "--", "g"]);
+        assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
+
+        follow_fix(&r, &err);
+        assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+        let out = r.ok(&r.main, &["ship", "--squash", "feat/x"]);
+        assert!(out.contains("closed in the landing"), "{out}");
+        assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+        let main = |f: &str| r.git(&r.main, &["show", &format!("main:{f}")]);
+        match archive {
+            true => assert!(main("DONE.md").contains("#3 closed")),
+            false => assert!(main("TASKS.md").contains("#4 peer")),
+        }
+    }
+}
+
 /// #138: squash is the default, so the one-commit shape is what typing nothing
 /// gets — for a one-commit branch too, whose landing is rebuilt with the close
 /// in it. `--ff` keeps the branch's own commits, and the close after them.

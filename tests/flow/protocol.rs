@@ -2109,14 +2109,6 @@ fn catching_the_checkout_up_leaves_a_row_edited_there_by_hand() {
     );
 }
 
-/// The trunk checkout read-only as a sandbox mounts it, `.git` left writable.
-fn sandboxed(r: &Repo) -> [ReadOnly; 2] {
-    [
-        ReadOnly::new(r.main.join("TASKS.md")),
-        ReadOnly::new(r.main.clone()),
-    ]
-}
-
 /// The one fix `text` names between backticks.
 fn fix_in(text: &str) -> String {
     let at = text.find("`git -C ").unwrap_or_else(|| panic!("{text}"));
@@ -2194,6 +2186,254 @@ fn a_write_that_can_reach_a_checkout_left_behind_catches_it_up() {
     let out = r.ok(&r.main, &["set", "2", "level", "2"]);
     assert!(out.contains("checkout caught up: #2"), "{out}");
     assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+}
+
+/// `git <args>` in the trunk checkout, hooks and all: whether it passed, and stderr.
+fn commits(r: &Repo, args: &[&str]) -> (bool, String) {
+    let mut c = Command::new("git");
+    c.args(args).current_dir(&r.main);
+    env(&mut c, &r.root);
+    let o = c.output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    (o.status.success(), err)
+}
+
+/// A checkout with the hook that missed `set 1 branch s/new`, and tracks `f`.
+fn missed_a_branch(name: &str) -> Repo {
+    let r = Repo::new(name);
+    r.commit_in(&r.main, "f", "a\n");
+    r.ok(&r.main, &["add", "first", "branch:s/old"]);
+    r.ok(&r.main, &["hook", "install"]);
+    {
+        let _ro = sandboxed(&r);
+        r.lands_behind(&r.main, &["set", "1", "branch", "s/new"]);
+    }
+    assert!(r.tasks().contains("s/old"), "{}", r.tasks());
+    r
+}
+
+#[test]
+fn the_hook_refuses_the_old_queue_a_checkout_left_behind_would_commit() {
+    for staged in [false, true] {
+        let r = missed_a_branch("behind-commit");
+        let head = r.git(&r.main, &["rev-parse", "main"]);
+        if staged {
+            r.git(&r.main, &["add", "TASKS.md"]);
+        }
+        let how = if staged { "-qm" } else { "-qam" };
+        let (ok, err) = commits(&r, &["commit", how, "chore(tasks): set #1 title"]);
+        assert!(!ok, "{how}: {err}");
+        assert!(
+            err.contains("TASKS.md is an older copy of main's,")
+                && err.contains("it undoes main's #1 — `git -C "),
+            "{how}: {err}"
+        );
+        assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
+
+        // The command it names, run once, covers the files and what is staged.
+        follow_fix(&r, &err);
+        assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "", "{how}");
+        std::fs::write(r.main.join("f"), "b\n").unwrap();
+        let (ok, err) = commits(&r, &["commit", "-qam", "edit f"]);
+        assert!(ok, "{how}: {err}");
+        let queue = r.git(&r.main, &["show", "main:TASKS.md"]);
+        assert!(
+            queue.contains("s/new") && !queue.contains("s/old"),
+            "{queue}"
+        );
+        assert_eq!(r.git(&r.main, &["show", "main:f"]), "b");
+        // Caught up, the hook removed the markers.
+        assert!(!r.main.join(".git/5w-behind-main").exists());
+        assert!(!r.main.join(".git/5w-missed-main").exists());
+    }
+}
+
+#[test]
+fn an_old_queue_left_staged_is_refused_after_the_files_have_caught_up() {
+    let r = missed_a_branch("behind-staged");
+    r.git(&r.main, &["add", "TASKS.md"]);
+    // The files alone put right: the marker that tells of them goes, not what
+    // it says of the index.
+    follow_fix(&r, "`git show main:TASKS.md > TASKS.md`");
+    for _ in 0..2 {
+        let (ok, err) = commits(&r, &["commit", "-qm", "wip"]);
+        assert!(
+            !ok && err.contains("TASKS.md is an older copy of main's,")
+                && err.contains("apply --cached"),
+            "{err}"
+        );
+    }
+    let (_, err) = commits(&r, &["commit", "-qm", "wip"]);
+    follow_fix(&r, &err);
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    std::fs::write(r.main.join("f"), "b\n").unwrap();
+    let (ok, err) = commits(&r, &["commit", "-qam", "edit f"]);
+    assert!(ok, "{err}");
+    assert!(r.git(&r.main, &["show", "main:TASKS.md"]).contains("s/new"));
+}
+
+#[test]
+fn the_hook_refuses_an_old_queue_edited_by_hand_and_the_edit_survives_the_fix() {
+    for staged in [false, true] {
+        let r = missed_a_branch("behind-commit-edited");
+        let t = r.tasks().replace("## Done", "- [ ] #9 by hand\n\n## Done");
+        std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+        if staged {
+            r.git(&r.main, &["add", "TASKS.md"]);
+        }
+        let how = if staged { "-qm" } else { "-qam" };
+        let (ok, err) = commits(&r, &["commit", how, "add #9"]);
+        assert!(
+            !ok && err.contains("TASKS.md is an older copy of main's, edited by hand,")
+                && err.contains("it undoes main's #1 — ")
+                && err.contains("any 5w edit made where that checkout can be written"),
+            "{how}: {err}"
+        );
+
+        // What was staged is dropped first: a write leaves an edited index alone.
+        assert_eq!(err.contains(" reset -q -- TASKS.md`"), staged, "{err}");
+        if staged {
+            follow_fix(&r, &err);
+        }
+        let out = r.ok(&r.main, &["set", "1", "level", "3"]);
+        assert!(out.contains("checkout caught up: #1"), "{out}");
+        let (ok, err) = commits(&r, &["commit", "-qam", "add #9"]);
+        assert!(ok, "{how}: {err}");
+        let queue = r.git(&r.main, &["show", "main:TASKS.md"]);
+        assert!(
+            queue.contains("s/new") && queue.contains("#9 by hand"),
+            "{queue}"
+        );
+    }
+}
+
+#[test]
+fn an_edit_staged_on_an_old_queue_is_refused_after_a_write_caught_the_files_up() {
+    let r = missed_a_branch("behind-staged-write");
+    let t = r.tasks().replace("## Done", "- [ ] #9 by hand\n\n## Done");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    // The write leaves an index with an edit of its own as it is, but for its row.
+    let out = r.ok(&r.main, &["add", "second"]);
+    assert!(out.contains("checkout caught up: #1"), "{out}");
+    let staged = r.git(&r.main, &["show", ":TASKS.md"]);
+    assert!(
+        staged.contains("s/old") && staged.contains("#9 by hand"),
+        "{staged}"
+    );
+
+    let (ok, err) = commits(&r, &["commit", "-qm", "wip"]);
+    assert!(
+        !ok && err.contains("TASKS.md is an older copy of main's, edited by hand,")
+            && err.contains("it undoes main's #1 — `git -C "),
+        "{err}"
+    );
+    follow_fix(&r, &err);
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), " M TASKS.md");
+    let t = r.tasks();
+    assert!(t.contains("s/new") && t.contains("#9 by hand"), "{t}");
+}
+
+#[test]
+fn the_hook_refuses_the_old_archive_a_checkout_left_behind_would_commit() {
+    let r = Repo::new("behind-commit-archive");
+    r.commit_in(&r.main, "f", "a\n");
+    r.ok(&r.main, &["add", "zero"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["archive"]);
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["done", "2", "--self"]);
+    r.ok(&r.main, &["hook", "install"]);
+    {
+        let _done = ReadOnly::new(r.main.join("DONE.md"));
+        let _ro = sandboxed(&r);
+        r.lands_behind(&r.main, &["archive"]);
+    }
+    // Both files: main's archive would lose #2, which goes back in the queue.
+    let (ok, err) = commits(&r, &["commit", "-qam", "wip"]);
+    assert!(
+        !ok && err.contains("TASKS.md and DONE.md are older copies of main's,")
+            && err.contains("it undoes main's #2 — "),
+        "{err}"
+    );
+    // The archive alone.
+    let (ok, err) = commits(&r, &["commit", "-qm", "wip", "--", "DONE.md"]);
+    assert!(
+        !ok && err.contains("staged: DONE.md is an older copy of main's,"),
+        "{err}"
+    );
+
+    let fix = err[err.find("staged: DONE.md").unwrap()..].to_string();
+    follow_fix(&r, &fix);
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+    std::fs::write(r.main.join("f"), "b\n").unwrap();
+    let (ok, err) = commits(&r, &["commit", "-qam", "edit f"]);
+    assert!(ok, "{err}");
+    let done = r.git(&r.main, &["show", "main:DONE.md"]);
+    assert!(
+        done.contains("#1 zero") && done.contains("#2 first"),
+        "{done}"
+    );
+}
+
+#[test]
+fn a_checkout_left_behind_commits_what_does_not_undo_the_queue() {
+    let r = missed_a_branch("behind-commit-else");
+    let marker = r.main.join(".git/5w-behind-main");
+    std::fs::write(r.main.join("f"), "b\n").unwrap();
+    for args in [
+        &["commit", "-qm", "edit f", "--", "f"][..],
+        &["commit", "-q", "--amend", "-m", "edit f again"],
+    ] {
+        let (ok, err) = commits(&r, args);
+        assert!(ok, "{args:?}: {err}");
+    }
+    assert!(marker.exists() && r.tasks().contains("s/old"));
+
+    // Off the trunk, in a rebase say, the old queue is refused as any queue
+    // edit there is, and not as an undoing of the trunk.
+    r.git(&r.main, &["checkout", "-q", "--detach"]);
+    let (ok, err) = commits(&r, &["commit", "-qam", "wip"]);
+    assert!(
+        !ok && err.contains("queue edits go on main") && !err.contains("older copy"),
+        "{err}"
+    );
+    r.git(&r.main, &["checkout", "-q", "-b", "s/side"]);
+    let (ok, err) = commits(&r, &["commit", "-qam", "wip"]);
+    assert!(
+        !ok && err.contains("queue edits go on main") && !err.contains("older copy"),
+        "{err}"
+    );
+    std::fs::write(r.main.join("f"), "c\n").unwrap();
+    let (ok, err) = commits(&r, &["commit", "-qm", "edit f", "--", "f"]);
+    assert!(ok, "{err}");
+}
+
+#[test]
+fn a_hand_edit_over_a_marker_left_over_commits() {
+    // The row the missed commits changed, edited anew; then put back as it was
+    // before them, while another row they changed reads as main has it.
+    let edits = [
+        (["set", "1", "level", "3"], "!3", "!1"),
+        (["add", "second", "--body", "b"], "s/new", "s/old"),
+    ];
+    for (missed, from, to) in edits {
+        let r = missed_a_branch("behind-left-over");
+        let fix = {
+            let _ro = sandboxed(&r);
+            r.lands_behind(&r.main, &missed)
+        };
+        follow_fix(&r, &fix);
+        assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+        assert!(r.main.join(".git/5w-behind-main").exists());
+
+        let t = r.tasks();
+        assert!(t.contains(from), "{t}");
+        std::fs::write(r.main.join("TASKS.md"), t.replace(from, to)).unwrap();
+        let (ok, err) = commits(&r, &["commit", "-qam", "chore(tasks): set #1 title"]);
+        assert!(ok, "{to}: {err}");
+        assert!(r.git(&r.main, &["show", "main:TASKS.md"]).contains(to));
+    }
 }
 
 #[test]

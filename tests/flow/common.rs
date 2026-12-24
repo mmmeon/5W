@@ -1442,6 +1442,14 @@ impl Drop for ReadOnly {
     }
 }
 
+/// The trunk checkout read-only as a sandbox mounts it, `.git` left writable.
+pub fn sandboxed(r: &Repo) -> [ReadOnly; 2] {
+    [
+        ReadOnly::new(r.main.join("TASKS.md")),
+        ReadOnly::new(r.main.clone()),
+    ]
+}
+
 /// A repository at `dir` whose `core.fsmonitor` touches the returned marker:
 /// any git command that reads its index runs it. Checked here to run, so a
 /// test that finds no marker proves something.
