@@ -162,7 +162,8 @@ impl Repo {
 
     /// `5w args`, whatever it exits with: its stdout, then its stderr, neither
     /// holding what a terminal acts on rather than shows — a control character
-    /// but a line break or a tab, a line separator, a bidirectional control.
+    /// but a line break or a tab, a line separator, a bidirectional control, a
+    /// tag character.
     pub fn harmless(&self, cwd: &Path, args: &[&str]) -> String {
         let o = self.cli(cwd, args);
         let out = format!(
@@ -173,7 +174,8 @@ impl Repo {
         assert_ne!(o.status.code(), Some(101), "5w {args:?} panicked: {out:?}");
         let raw = |c: &char| {
             c.is_control() && !matches!(c, '\n' | '\t')
-                || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                || matches!(c, '\u{61c}' | '\u{2028}'..='\u{202e}')
+                || matches!(c, '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}')
         };
         assert_eq!(out.chars().find(raw), None, "5w {args:?}: {out:?}");
         out

@@ -488,7 +488,11 @@ pub fn js(s: &str) -> String {
             '\r' => out += "\\r",
             '\t' => out += "\\t",
             // What the printer would escape its own way, which is not JSON, too.
-            c if crate::out::hidden(c) => out += &format!("\\u{:04x}", c as u32),
+            c if crate::out::hidden(c) => {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    out += &format!("\\u{unit:04x}");
+                }
+            }
             c => out.push(c),
         }
     }
@@ -734,7 +738,11 @@ fn ready(repo: &Repo, args: &[String]) -> Res<()> {
         for t in ready.iter().take(limit) {
             if last != Some(t.level) {
                 let label = t.level.map(|l| format!("!{l}")).unwrap_or("!-".into());
-                print!("\n{}  {}\n", q.sty.bold(&label), repo.cfg.tier(t.level));
+                print!(
+                    "\n{}  {}\n",
+                    q.sty.bold(&label),
+                    crate::out::line(&repo.cfg.tier(t.level))
+                );
                 last = Some(t.level);
             }
             q.row(t, &note(t), &o);
@@ -985,10 +993,9 @@ pub fn suggested_branch(t: &Task) -> String {
 fn branch(repo: &Repo, id: &str) -> Res<()> {
     let q = Q::load(repo)?;
     let t = q.get(parse_id(id)?)?;
-    println!(
-        "{}",
-        t.branch.clone().unwrap_or_else(|| suggested_branch(t))
-    );
+    let b = t.branch.clone().unwrap_or_else(|| suggested_branch(t));
+    let what = format!("#{}'s branch name", t.id);
+    println!("{}", crate::out::exact(&what, Some(&b), &shell_word(&b))?);
     Ok(())
 }
 
@@ -1322,7 +1329,11 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         let _ = writeln!(out, "  {l}");
     }
     if let Some(r) = &t.rework {
-        let _ = writeln!(out, "REWORK (last attempt sent back): {r}");
+        let _ = writeln!(
+            out,
+            "REWORK (last attempt sent back): {}",
+            crate::out::line(r)
+        );
     }
     if let Some(n) = lane.and_then(|l| l.note.as_ref()) {
         let _ = writeln!(out, "lane: {n}");
@@ -1391,14 +1402,40 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
          a refusal that itself looks wrong: 5w report \"<what happened>\".\n"
             .replace("{fallback}", fallback)
     });
-    out += &footer
-        .replace("{setup}", &setup)
-        .replace("{tasks}", &cfg.cmd_tasks)
-        .replace("{ship}", &cfg.cmd_ship)
-        .replace("{wt}", &cfg.cmd_wt)
-        .replace("{id}", &t.id.to_string())
-        .replace("{branch}", &branch_w);
+    out += &filled(
+        &footer,
+        &[
+            ("{setup}", &setup),
+            ("{tasks}", &cfg.cmd_tasks),
+            ("{ship}", &cfg.cmd_ship),
+            ("{wt}", &cfg.cmd_wt),
+            ("{id}", &t.id.to_string()),
+            ("{branch}", &branch_w),
+        ],
+    );
     out
+}
+
+/// `template` with each placeholder replaced, in one pass: what is put in is not
+/// looked at again, so a branch named `x{branch}` stays inside its quotes.
+fn filled(template: &str, with: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        match with.iter().find(|(key, _)| rest.starts_with(key)) {
+            Some((key, value)) => {
+                out.push_str(value);
+                rest = &rest[key.len()..];
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out + rest
 }
 
 /// What each open delegable task's brief costs a reader: `(id, bytes, estimated

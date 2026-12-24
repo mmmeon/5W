@@ -30,17 +30,26 @@ macro_rules! eprintln {
 /// Whether a terminal acts on `c` instead of showing it: a control character
 /// (C0, DEL, and C1, where U+009B alone starts an escape sequence), a line or
 /// paragraph separator, or a bidirectional control, which reorders the text
-/// around it. The zero-width characters are not among them: ordinary text
-/// joins emoji and Persian letters with them.
+/// around it; or a tag character, which shows nothing and spells ASCII that an
+/// agent reads (three flag emoji are spelled with them, and print escaped). The
+/// zero-width characters and the marks U+200E and U+200F are not among them:
+/// ordinary text joins emoji and Persian letters with them.
 pub fn hidden(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        || matches!(c,
+            '\u{61c}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{e0000}'..='\u{e007f}')
 }
 
-/// `hidden`, or a zero-width character: what a name is shown without
-/// (`git::esc_text`), since two names that look the same are not.
+/// `hidden`, or a character of no width (the soft hyphen included): what a name
+/// is shown without (`git::esc_text`), since two names that look the same are
+/// not.
 pub fn unseen(c: char) -> bool {
-    hidden(c) || matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}')
+    hidden(c)
+        || matches!(c,
+            '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
 }
 
 /// `c` written out: `\n`, `\x1b`, `\u{202e}`.
@@ -74,6 +83,15 @@ pub fn text(s: &str) -> Cow<'_, str> {
     escape(s, true)
 }
 
+/// `s` when it prints as it is, so that a script can take it (`$(5w wt path x)`):
+/// escaped, or read lossily, it would name something else and the command would
+/// still succeed. Else a refusal; `word` is the value quoted (`util::shell_word`).
+pub fn exact<'a>(what: &str, s: Option<&'a str>, word: &str) -> crate::util::Res<&'a str> {
+    s.filter(|s| line(s) == *s).ok_or_else(|| {
+        format!("{what} cannot be printed as it is for a script to take; quoted, it is {word}")
+    })
+}
+
 fn escape(s: &str, breaks: bool) -> Cow<'_, str> {
     if !s.chars().any(|c| c != '\t' && hidden(c)) {
         return Cow::Borrowed(s);
@@ -98,7 +116,7 @@ fn escape(s: &str, breaks: bool) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{line, text};
+    use super::{line, text, unseen};
 
     #[test]
     fn a_line_stays_one_and_text_keeps_its_breaks() {
@@ -114,6 +132,20 @@ mod tests {
             "می\u{200c}خواهم",
         ] {
             assert_eq!(line(plain), plain);
+        }
+    }
+
+    #[test]
+    fn text_nobody_sees_is_escaped_and_marks_ordinary_text_uses_are_not() {
+        assert_eq!(
+            line("a\u{61c}b\u{e0001}\u{e0041}\u{e007f}"),
+            "a\\u{61c}b\\u{e0001}\\u{e0041}\\u{e007f}"
+        );
+        for c in [
+            '\u{ad}', '\u{200b}', '\u{200e}', '\u{200f}', '\u{2060}', '\u{2064}', '\u{feff}',
+        ] {
+            assert_eq!(line(&c.to_string()), c.to_string());
+            assert!(unseen(c) && crate::git::esc_text(&c.to_string()).starts_with('\\'));
         }
     }
 

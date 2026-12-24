@@ -2055,8 +2055,8 @@ fn safe_directory_from_the_environment_still_opens_a_repository_owned_by_another
     ]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let fix = format!(
-        "git config --global --add safe.directory {}",
-        r.main.display()
+        "git config --global --add safe.directory '{}'",
+        r.main.display().to_string().replace('\'', r"'\''")
     );
     let e = refusal(&run(&[]), &["doctor"]);
     assert!(e.contains("dubious ownership") && e.contains(&fix), "{e}");
