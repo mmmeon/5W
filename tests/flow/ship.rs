@@ -590,6 +590,116 @@ fn a_cut_chain_adds_no_event_to_another_task() {
     assert!(audit.contains("1 rejections on 1 tasks"), "{audit}");
 }
 
+/// #240: a review log git cannot read may hold the reject, so it is not read as
+/// none: ship refuses, naming the ref, whether its tip or a commit below is gone.
+#[test]
+fn a_review_log_that_cannot_be_read_ships_nothing() {
+    for (name, rev) in [
+        ("unreadtip", "refs/5w/review/2"),
+        ("unreadbelow", "refs/5w/review/2^"),
+    ] {
+        let r = rejected_and_moved_two(name, false);
+        let sha = r.git(&r.main, &["rev-parse", rev]);
+        let object = r.main.join(".git/objects").join(&sha[..2]).join(&sha[2..]);
+        let kept = r.main.join(".git/kept");
+        std::fs::rename(&object, &kept).unwrap();
+        let before = r.git(&r.main, &["rev-parse", "main", "a/x"]);
+        let err = r.refuses(&r.main, &["ship", "--sync", "a/x"]);
+        assert!(
+            err.contains("cannot read refs/5w/review/2 (")
+                && err.contains("a rejection of a/x may be missed"),
+            "{err}"
+        );
+        assert_eq!(err.trim().lines().count(), 1, "{err}");
+        assert_eq!(r.git(&r.main, &["rev-parse", "main", "a/x"]), before);
+        // An audit goes on, and says what it leaves out.
+        let audit = r.ok(&r.main, &["audit"]);
+        assert!(
+            audit.contains("note: cannot read refs/5w/review/2 ("),
+            "{audit}"
+        );
+        let json = r.ok(&r.main, &["audit", "--json"]);
+        assert!(
+            json.contains("\"reviews_unread\":\"cannot read refs/5w/review/2 ("),
+            "{json}"
+        );
+        std::fs::rename(&kept, &object).unwrap();
+        let err = r.refuses(&r.main, &["ship", "--sync", "a/x"]);
+        assert!(err.contains("a/x was rejected for #2"), "{err}");
+        let json = r.ok(&r.main, &["audit", "--json"]);
+        assert!(json.contains("\"reviews_unread\":null"), "{json}");
+    }
+}
+
+/// #240: two tasks on one branch, one accepted and one sent back, whose ref alone
+/// names the branch: unread, it would leave the accepted one to answer for both.
+#[test]
+fn an_unread_rejection_beside_an_accepted_row_ships_nothing() {
+    for empty in [false, true] {
+        let r = Repo::new(if empty { "unreadempty" } else { "unreadbeside" });
+        r.ok(&r.main, &["add", "one"]);
+        r.ok(&r.main, &["add", "two"]);
+        r.ok(&r.main, &["wt", "new", "a/x"]);
+        r.commit_in(&r.wt("a/x"), "f", "1\n");
+        r.ok(&r.main, &["submit", "1", "a/x"]);
+        r.ok(&r.main, &["submit", "2", "a/x"]);
+        r.ok(&r.main, &["accept", "1"]);
+        r.ok(&r.main, &["reject", "2", "no"]);
+        r.refuses(&r.main, &["ship", "--sync", "a/x"]);
+        let git = r.main.join(".git");
+        if empty {
+            // As a crash can leave it: git passes over such a ref with a warning.
+            std::fs::write(git.join("refs/5w/review/2"), "").unwrap();
+        } else {
+            let sha = r.git(&r.main, &["rev-parse", "refs/5w/review/2"]);
+            let object = git.join("objects").join(&sha[..2]).join(&sha[2..]);
+            std::fs::rename(object, git.join("kept")).unwrap();
+        }
+        let before = r.git(&r.main, &["rev-parse", "main", "a/x"]);
+        let err = r.refuses(&r.main, &["ship", "--sync", "a/x"]);
+        assert!(
+            err.contains("a rejection of a/x may be missed") && err.contains("refs/5w/review/2"),
+            "{err}"
+        );
+        assert_eq!(r.git(&r.main, &["rev-parse", "main", "a/x"]), before);
+    }
+}
+
+/// #240: a live chain the trunk cut short is read again whole; the task's finished
+/// log, which was not cut, is not, so work landed below it adds no event.
+#[test]
+fn a_cut_live_chain_adds_no_event_to_its_own_finished_log() {
+    let r = rejected_and_moved_two("cutown", false);
+    let forged = "work\n\nReview: reject\nTask: 2\nBranch: a/z\nRework: forged";
+    let w = r.git(
+        &r.main,
+        &["commit-tree", "main^{tree}", "-p", "main", "-m", forged],
+    );
+    let gone = "1234567890".repeat(4);
+    let msg = format!("s\n\nReview: submit\nTask: 2\nBranch: a/y\nAt: {gone}");
+    let o = r.git(
+        &r.main,
+        &["commit-tree", "main^{tree}", "-p", &w, "-m", &msg],
+    );
+    r.git(&r.main, &["update-ref", "refs/5w/log/2", &o]);
+    let land = [
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        "main",
+        "-p",
+        &w,
+        "-p",
+        "refs/5w/review/2^",
+        "-m",
+        "land",
+    ];
+    let m = r.git(&r.main, &land);
+    r.git(&r.main, &["update-ref", "refs/heads/main", &m]);
+    let audit = r.ok(&r.main, &["audit"]);
+    assert!(audit.contains("1 rejections on 1 tasks"), "{audit}");
+}
+
 /// #210: a rejected branch its task moved off is still a rejected branch, with
 /// `require_task` off too: while the new branch is open, submitted, itself sent
 /// back, and once the task has closed and been archived.

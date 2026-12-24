@@ -27,7 +27,7 @@ use crate::queue::{self, State};
 use crate::store::Repo;
 use crate::util::{Res, shell_word, short};
 use crate::wt;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const USAGE: &str = "\
 usage: 5w ship [<branch> | --accepted] [--sync] [--ff] [-m <message>] [--discard-ignored] [--force]
@@ -365,6 +365,15 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         .into_iter()
         .chain(queue::parse(&archived))
         .collect();
+    // A log that cannot be read may hold a rejection, of a task that names the branch
+    // nowhere else: `overlay` would leave that task out, so this is asked first.
+    let logs = match force {
+        true => Default::default(),
+        false => crate::review::all_logs(repo).map_err(|e| {
+            let branch = git::esc_text(&branch);
+            format!("{e}, so a rejection of {branch} may be missed — repair that ref (fetching over it drops a rejection not pushed yet), then ship again (--force ships {branch} unreviewed)")
+        })?,
+    };
     // What is submitted, and on which branch, is the review refs' to say: the
     // trunk's row stays `[ ]` until this ship closes it (`review`).
     crate::review::overlay(repo, &mut all);
@@ -376,7 +385,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         .collect();
     let mut notices = Vec::new();
     if rows.is_empty() {
-        if !force && let Some((id, now)) = rejected_and_moved(repo, &all, &branch) {
+        if !force && let Some((id, now)) = rejected_and_moved(&logs, &all, &branch) {
             bail!(
                 "{branch} was rejected for #{id}, which now names {now} — ship that one (--force ships {branch} unreviewed)"
             );
@@ -1050,8 +1059,11 @@ struct Verify {
 /// branch it names now: no row names `branch` any more, but its last review
 /// said no. Read from every round, since the reject stops being the task's last
 /// event once the new branch is submitted, and leaves the live ref at the close.
-fn rejected_and_moved(repo: &Repo, all: &[queue::Task], branch: &str) -> Option<(u64, String)> {
-    let logs = crate::review::all_logs(repo);
+fn rejected_and_moved(
+    logs: &HashMap<u64, Vec<crate::review::Event>>,
+    all: &[queue::Task],
+    branch: &str,
+) -> Option<(u64, String)> {
     all.iter().find_map(|t| {
         let now = t.branch.as_deref().filter(|b| *b != branch)?;
         let last = logs

@@ -3739,6 +3739,20 @@ pub fn review_log(dir: &Path, name: &str, not: &[&str]) -> Res<String> {
     git(dir, &args)
 }
 
+/// The name of each review ref, live and finished, a line each: read from the refs
+/// alone, so a missing commit does not stop it.
+pub fn review_names(dir: &Path) -> Res<String> {
+    git(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/5w/log/",
+            "refs/5w/review/",
+        ],
+    )
+}
+
 /// The commit each review ref, live and finished, points at: a line each,
 /// `refname sha`, then for a tag the commit it names.
 pub fn review_tips(dir: &Path) -> Res<String> {

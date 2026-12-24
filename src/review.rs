@@ -625,37 +625,75 @@ pub fn unfetched_remotes(repo: &Repo) -> Vec<String> {
 /// Every task's review events, finished rounds included, by id and oldest
 /// first: one walk of both namespaces, for `audit` and `ship`. Each ref's chain
 /// is read as `log` reads it, so a message on the submitted work is no event,
-/// and those of a task the trunk cut short come from a second walk without it.
-pub fn all_logs(repo: &Repo) -> HashMap<u64, Vec<Event>> {
+/// and one the trunk cut short comes from a second walk without it. An error
+/// names the ref git could not read: short of it, a rejection may be missing.
+pub fn all_logs(repo: &Repo) -> Res<HashMap<u64, Vec<Event>>> {
     let p = &repo.primary;
     let trunk = format!("refs/heads/{}", repo.trunk);
     // A clone may hold the trunk only as `origin/<trunk>`.
     let not = git::rev(p, &trunk).map(|_| trunk.as_str());
-    let Ok(tips) = git::review_tips(p) else {
-        return HashMap::new();
+    let tips = git::review_tips(p).map_err(|e| unread(repo, not, &e))?;
+    let read = |not| match git::review_events(p, not) {
+        Ok(text) => Ok(logs_of(&text, &tips)),
+        Err(e) => Err(unread(repo, not, &e)),
     };
-    let read = |not| git::review_events(p, not).map(|text| logs_of(&text, &tips));
-    let Ok((mut out, cut)) = read(not) else {
-        return HashMap::new();
-    };
-    if !cut.is_empty()
-        && not.is_some()
-        && let Ok((mut whole, _)) = read(None)
-    {
+    let mut logs = read(not)?;
+    if not.is_some() && logs.iter().any(|l| l.cut) {
         // Only theirs: below another's opener lies work, whose messages a history
         // rewrite can make read as events.
-        for id in cut {
-            out.extend(whole.remove_entry(&id));
+        for (l, whole) in logs.iter_mut().zip(read(None)?) {
+            if l.cut {
+                *l = whole;
+            }
         }
     }
-    out
+    let mut out: HashMap<u64, Vec<Event>> = HashMap::new();
+    for l in logs {
+        out.entry(l.id).or_default().extend(l.events);
+    }
+    Ok(out)
 }
 
-/// The events of each ref in `git::review_tips`' text, from the commits in
-/// `git::review_events`', and the tasks whose chain ran on to a commit not there.
-fn logs_of(text: &str, tips: &str) -> (HashMap<u64, Vec<Event>>, HashSet<u64>) {
-    let mut out: HashMap<u64, Vec<Event>> = HashMap::new();
-    let mut cut = HashSet::new();
+/// Why the review refs could not be read, naming the first that fails alone: git
+/// names a missing commit below a tip by its hash only.
+fn unread(repo: &Repo, not: Option<&str>, err: &str) -> String {
+    let p = &repo.primary;
+    let not: Vec<&str> = not.into_iter().collect();
+    let names = git::review_names(p).unwrap_or_default();
+    let bad = names
+        .lines()
+        .find_map(|n| git::review_log(p, n, &not).err().map(|e| (n, e)));
+    let (name, err) = match &bad {
+        Some((n, e)) => (*n, e.as_str()),
+        None => ("the review refs", err),
+    };
+    // Git's own words, without the command that `git` puts before them.
+    let said = |l| {
+        ["error: ", "fatal: "]
+            .iter()
+            .find_map(|w| str::find(l, w).map(|i| &l[i..]))
+    };
+    let why = err.lines().find_map(said).or(err.lines().next());
+    let why = why.unwrap_or("").trim();
+    format!(
+        "cannot read {} ({})",
+        git::esc_text(name),
+        git::esc_text(why)
+    )
+}
+
+/// One review ref's events, oldest first, and whether its chain ran on to a commit
+/// that was not read.
+struct RefLog {
+    id: u64,
+    events: Vec<Event>,
+    cut: bool,
+}
+
+/// Each ref in `git::review_tips`' text, in its order, read from the commits in
+/// `git::review_events`'.
+fn logs_of(text: &str, tips: &str) -> Vec<RefLog> {
+    let mut out = Vec::new();
     let commits: HashMap<&str, Logged> = text
         .split('\x01')
         .filter_map(logged)
@@ -687,13 +725,11 @@ fn logs_of(text: &str, tips: &str) -> (HashMap<u64, Vec<Event>>, HashSet<u64>) {
             }),
             id,
         );
-        if next.is_some_and(|n| !seen.contains(&(id, n))) {
-            cut.insert(id);
-        }
+        let cut = next.is_some_and(|n| !seen.contains(&(id, n)));
         events.reverse();
-        out.entry(id).or_default().extend(events);
+        out.push(RefLog { id, events, cut });
     }
-    (out, cut)
+    out
 }
 
 /// A closed row whose review never ended: `doctor`'s line, and what a failed

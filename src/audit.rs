@@ -367,6 +367,8 @@ struct Found {
     outside: Vec<Outside>,
     /// The replay disagreed with the trunk's files.
     diverged: bool,
+    /// Why the review logs were not read: no submit or rejection is counted.
+    unread: Option<String>,
 }
 
 enum Since {
@@ -644,7 +646,10 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
     // Submits and rejections are not queue commits: they are events on
     // `refs/5w/review/<id>`, with their own times (`review`). Latency is
     // measured from the last submit before the close that answered it.
-    let reviews = crate::review::all_logs(repo);
+    let reviews = crate::review::all_logs(repo).unwrap_or_else(|e| {
+        found.unread = Some(e);
+        HashMap::new()
+    });
     // When each row closed: where the review before a reopen ended.
     let mut closes: HashMap<u64, Vec<Close>> = HashMap::new();
     let mut blocked_since: HashMap<u64, i64> = HashMap::new();
@@ -1125,13 +1130,14 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
         let mut o = String::new();
         let _ = write!(
             o,
-            "{{\"trunk\":{},\"since\":{},\"commits\":{},\"first\":{},\"last\":{},\"replay_diverged\":{}",
+            "{{\"trunk\":{},\"since\":{},\"commits\":{},\"first\":{},\"last\":{},\"replay_diverged\":{},\"reviews_unread\":{}",
             js(&repo.trunk),
             since_arg.as_deref().map(js).unwrap_or("null".into()),
             found.commits,
             found.first.map(|t| js(&date(t))).unwrap_or("null".into()),
             found.last.map(|t| js(&date(t))).unwrap_or("null".into()),
-            found.diverged
+            found.diverged,
+            found.unread.as_deref().map(js).unwrap_or("null".into())
         );
         let _ = write!(
             o,
@@ -1359,6 +1365,13 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
             out,
             "  note: replaying the queue's history did not end at {}'s files (a merge or a rewrite?); figures may be off",
             repo.trunk
+        );
+    }
+
+    if let Some(e) = &found.unread {
+        let _ = writeln!(
+            out,
+            "  note: {e}; no submit or rejection is counted, so review times and rework are missing"
         );
     }
 
