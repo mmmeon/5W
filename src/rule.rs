@@ -502,7 +502,7 @@ fn evidence(repo: &Repo, g: &Grant, id: u64) -> Res<(String, String)> {
     let new: Vec<&str> = new.lines().collect();
     if let Some((by, at)) = g.others_work(id, &new)? {
         bail!(
-            "{b} holds {} of #{by}; land #{by} first, then rebase {b} onto {} and submit it again",
+            "{b} holds {} of #{by}; land #{by} first, then rebase {b} onto {} and submit it again — or the owner accepts it",
             short(&at),
             repo.trunk
         );

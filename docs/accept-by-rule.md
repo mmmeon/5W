@@ -58,7 +58,8 @@ over the real ones.
 - **The check is only as good as the tests, and the branch can change the tests.** That is what the
   review is for. `owner_paths` keeps named files for the owner.
 - **A rejection is of a commit, not of what it holds.** The same change copied or rebased into
-  another task's branch is a new commit. The review of that branch, whose diff shows it, is what
+  another task's branch is a new commit, and a parent's commit made before its first submit is on no
+  record. The review of that branch, whose diff shows it, is what
   stops it.
 - **A submit made before the grant has no session on record.** Submitting again at the same commit
   records one, and whoever does that stands as the author.
