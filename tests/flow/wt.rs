@@ -66,24 +66,23 @@ fn wt_new_and_ship_carry_on_when_git_config_cannot_be_written() {
     assert!(!r.main.join(".git/hooks/pre-commit").exists());
 }
 
-/// A plain file at `.git/config.lock` is a lock another git holds, or left behind
-/// (or, seen from outside a sandbox that protects the path, its placeholder): git
-/// will not take the lock, so the config cannot be written either, and the line
-/// says what holds it rather than that the git directory is read-only.
+/// A plain file at `.git/config.lock` is a lock another git holds, or left behind: git
+/// will not take the lock, so the config cannot be written either, and the line says
+/// what holds it rather than that the git directory is read-only.
 #[test]
 fn a_stale_config_lock_is_named_as_a_lock_and_refuses_wt_setup_before_its_hook() {
     let r = Repo::new("stalelock");
     let lock = r.main.join(".git/config.lock");
     std::fs::write(&lock, "").unwrap();
     let held = format!(
-        "{} exists — another git process, or a sandbox's placeholder, holds the config lock",
+        "{} exists — another git process holds the config lock",
         lock.display()
     );
     let err = r.refuses(&r.main, &["wt", "setup"]);
     assert!(
         err.contains(&held)
             && err.contains("run `5w wt setup` once it is gone, or `rm ")
-            && err.contains("` if it is stale"),
+            && err.contains("` if it is stale (no git process running)"),
         "{err}"
     );
     assert!(!r.main.join(".git/hooks/pre-commit").exists());
@@ -94,9 +93,70 @@ fn a_stale_config_lock_is_named_as_a_lock_and_refuses_wt_setup_before_its_hook()
         )),
         "{out}"
     );
+    let err = r.refuses(&r.main, &["wt", "reparent", "s/a", "main"]);
+    assert!(err.contains(&held) && err.contains("`rm "), "{err}");
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(out.contains(&held) && out.contains("`rm "), "{out}");
     std::fs::remove_file(&lock).unwrap();
     r.ok(&r.main, &["wt", "reparent", "s/a", "main"]);
     r.ok(&r.main, &["wt", "setup"]);
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(!out.contains("config.lock"), "{out}");
+}
+
+/// An empty `.git/config.lock` with no write bit is no lock of git's, which its owner can
+/// write: it is what a sandbox made on the disk to mount over, there while its session
+/// runs. Waiting for a git process does not help, and removing it is never the advice.
+#[test]
+fn a_sandboxs_config_lock_placeholder_is_not_called_a_lock_to_wait_for_or_remove() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("placeholder");
+    let lock = r.main.join(".git/config.lock");
+    let mode = |m| std::fs::set_permissions(&lock, PermissionsExt::from_mode(m)).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    mode(0o444);
+    let named = format!(
+        "{} is a sandbox's placeholder, not git's lock",
+        lock.display()
+    );
+    let right = |out: &str, cmd: &str| {
+        assert!(
+            out.contains(&named)
+                && out.contains(&format!(
+                    "run `{cmd}` once no sandboxed session runs in this repository"
+                ))
+                && !out.contains("another git process")
+                && !out.contains("`rm "),
+            "{out}"
+        );
+    };
+    let out = r.ok(&r.main, &["wt", "new", "s/a"]);
+    assert!(out.contains("s/a's parent not recorded: "), "{out}");
+    right(&out, "5w wt reparent s/a main");
+    right(
+        &r.refuses(&r.main, &["wt", "reparent", "s/a", "main"]),
+        "5w wt reparent s/a main",
+    );
+    right(&r.refuses(&r.main, &["wt", "setup"]), "5w wt setup");
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(
+        out.contains(&named)
+            && out.contains("once no sandboxed session runs in this repository")
+            && !out.contains("another git process")
+            && !out.contains("`rm "),
+        "{out}"
+    );
+    assert!(lock.exists());
+
+    // Read-only, but with something in it: git's own, or nobody knows whose.
+    mode(0o644);
+    std::fs::write(&lock, "[core]\n").unwrap();
+    mode(0o444);
+    let err = r.refuses(&r.main, &["wt", "setup"]);
+    assert!(err.contains("another git process holds"), "{err}");
+
+    std::fs::remove_file(&lock).unwrap();
+    r.ok(&r.main, &["wt", "reparent", "s/a", "main"]);
 }
 
 /// A sandbox may mount `.git/worktrees` read-only: git keeps there the directory of
