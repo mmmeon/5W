@@ -993,11 +993,29 @@ pub fn path_with_5w() -> String {
     )
 }
 
+/// Write `text` to `path` as a script to run at once. A child process writes it:
+/// a handle this process held open for writing is inherited by whatever another
+/// test's thread forks at that moment, and until that child has run its own
+/// program the kernel refuses to run the script (ETXTBSY, "Text file busy").
+pub fn write_script(path: &Path, text: &str) {
+    let mut c = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut c.stdin.take().unwrap(), text.as_bytes()).unwrap();
+    assert!(
+        c.wait().unwrap().success(),
+        "{} not written",
+        path.display()
+    );
+}
+
 /// A PATH under which every git 5w starts is recorded, its arguments a line
 /// each in the returned log, before the real git runs: 5w clears `GIT_TRACE`
 /// for its git, so a test that reads what reached git reads this instead.
 pub fn recording_git(root: &Path) -> (String, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|d| d.join("git"))
         .find(|p| p.is_file())
@@ -1006,16 +1024,14 @@ pub fn recording_git(root: &Path) -> (String, PathBuf) {
     std::fs::create_dir_all(&dir).unwrap();
     let log = root.join("git-calls");
     let script = dir.join("git");
-    std::fs::write(
+    write_script(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf 'git %s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
             log.display(),
             real.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     (format!("{}:{}", dir.display(), path_with_5w()), log)
 }
 
