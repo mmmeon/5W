@@ -1632,3 +1632,91 @@ fn wt_prune_removes_a_worktree_holding_clean_submodules_and_keeps_one_that_would
     assert!(!clean.exists());
     assert!(r.wt("t/unpushed").join("sub/f").exists());
 }
+
+/// A bare server with no pin: the install probes the config before writing the hook, so
+/// a config that cannot be written leaves nothing; once it can, the hook is executable
+/// and the trunk pinned. A hook of ours that lost its execute bit is made executable
+/// again, current or not, even when the pin is then refused.
+#[test]
+fn a_server_hook_install_never_leaves_a_hook_git_would_ignore() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("hook-mode");
+    let server = r.root.join("server.git");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            r.main.to_str().unwrap(),
+            server.to_str().unwrap(),
+        ],
+    );
+    let hook = server.join("hooks/pre-receive");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+    std::fs::create_dir(server.join("config.lock")).unwrap();
+    let err = r.refuses(&server, &["hook", "install", "pre-receive"]);
+    assert!(
+        err.contains("config") && err.contains("5w hook install pre-receive"),
+        "{err}"
+    );
+    assert!(!hook.exists(), "{err}");
+
+    std::fs::remove_dir(server.join("config.lock")).unwrap();
+    let out = r.ok(&server, &["hook", "install", "pre-receive"]);
+    assert!(out.contains("hook: installed"), "{out}");
+    assert_eq!(mode(&hook), 0o755);
+    assert_eq!(r.git(&server, &["config", "5w.trunk"]), "main");
+
+    // Installed with the right text but not executable (an earlier failed run, a copy):
+    // the install says so and repairs it.
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = r.ok(&server, &["hook", "install", "pre-receive"]);
+    assert!(
+        out.contains("already installed") && out.contains("not executable"),
+        "{out}"
+    );
+    assert_eq!(mode(&hook), 0o755);
+    let out = r.ok(&server, &["hook", "install", "pre-receive"]);
+    assert!(!out.contains("not executable"), "{out}");
+    // Git asks for the user running it: a bit for others does not count. What
+    // read the mode gives stays what it was.
+    for (was, now) in [
+        (0o654, 0o755),
+        (0o600, 0o700),
+        (0o444, 0o555),
+        (0o700, 0o700),
+    ] {
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(was)).unwrap();
+        r.ok(&server, &["hook", "install", "pre-receive"]);
+        assert_eq!(mode(&hook), now, "{was:o}");
+    }
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Unpinned again and the config unwritable: the repair still happens, for a hook
+    // from another version too.
+    let current = std::fs::read_to_string(&hook).unwrap();
+    r.git(&server, &["config", "--unset", "5w.trunk"]);
+    std::fs::create_dir(server.join("config.lock")).unwrap();
+    for text in [current.clone(), format!("{current}# older\n")] {
+        std::fs::write(&hook, &text).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = r.fails(&server, &["hook", "install", "pre-receive"]);
+        assert!(err.contains("run `5w hook install pre-receive`"), "{err}");
+        assert_eq!(mode(&hook), 0o755);
+        assert_eq!(std::fs::read_to_string(&hook).unwrap(), text);
+    }
+    std::fs::remove_dir(server.join("config.lock")).unwrap();
+
+    // A config file git will not rewrite, which no probe foresees: no hook.
+    std::fs::remove_file(&hook).unwrap();
+    let ro = ReadOnly::new(server.join("config"));
+    let o = r.cli(&server, &["hook", "install", "pre-receive"]);
+    if !o.status.success() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("run `5w hook install pre-receive`"), "{err}");
+        assert!(!hook.exists(), "{err}");
+    }
+    drop(ro);
+}
