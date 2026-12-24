@@ -317,7 +317,8 @@ age is the hint. `--json` gives a row a line, with `group` and a `git` object (n
 `name`, `tip`, `ahead`, `behind`, `merged`, `committed` (epoch seconds), `worktree`, `dirty`,
 `review`, `moved` (since the submit) and `since`, by how many commits. `moved` and `since` are null
 on a row not submitted; `since` is also null when the branch was rewritten, and both are when
-`submitted:` names no one commit (a prefix several share, or no sha).
+`submitted:` names no one commit (a prefix several share, or no sha). A sha this clone lacks counts
+as moved.
 `dirty` is null with no `worktree`, and with one that git could not read. `--json` and `--ids` list
 the waiting rows too, last, with `group` `blocked`.
 
@@ -859,7 +860,8 @@ the same command runs under any CI, in a server hook, and by hand:
 ```
 
 `ci` prints its usage only when `help`, `-h` or `--help` comes first. One further on that is no
-flag's value is refused, so that an unquoted empty variable cannot turn a check into a pass.
+flag's value is refused, and so is a flag whose value is another flag's name: an unquoted empty
+variable does not turn a check into a pass.
 
 - **A push to the trunk:** every commit in the range is linted as landing on the trunk, and under
   `gate_trunk` each one that adds code is covered by a landing record (*What the gate guarantees*).
