@@ -371,7 +371,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         true => Default::default(),
         false => crate::review::all_logs(repo).map_err(|e| {
             let branch = git::esc_text(&branch);
-            format!("{e}, so a rejection of {branch} may be missed — restore that ref (`git fetch --refetch <remote>` where a remote has it), then ship again (--force ships {branch} unreviewed)")
+            format!("{e}, so a rejection of {branch} may be missed — repair that ref (fetching over it drops a rejection not pushed yet), then ship again (--force ships {branch} unreviewed)")
         })?,
     };
     // What is submitted, and on which branch, is the review refs' to say: the
