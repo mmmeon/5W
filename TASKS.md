@@ -234,6 +234,11 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   Fix: start 5w in a process group of its own (CommandExt::process_group(0)) and kill the group, in one helper the three share; a test that a hanging grandchild is gone after the time-out.
   Until then: do not run these tests on the laptop.
   Raised by the pud session, relayed by the overseer.
+- [ ] #234 A help word in the middle of 5w ci's flags still prints the usage and passes @ci !2 needs:223 from:#223
+  From the review of eda6961 (#223), reproduced there. src/ci.rs:55: with `5w ci --head $H --base $B --branch $BR` unquoted, $B empty and a branch named help or --help, --base takes --branch as its value and the branch name is read as a help request: exit 0, nothing checked. The templates here quote their variables, so they are not affected.
+  Fix: drop that block; own_help already answers ci --help, -h and help when they come first. A later one is then refused naming `5w ci --help`. The last assertion of the test (`ci --base … --help`) changes with it.
+  Nits from the same review: `5w audit --json --help` outside a repository fails again (src/main.rs:112); README.md:1102 and the take_no_color comment are not rewrapped.
+  #208 (6e6be3a), nits: src/tasks/status.rs:123 reports moved:true for an ambiguous submitted: prefix, where README says rewritten; README does not say that moved and since are null on a row not submitted.
 
 ## Done
 
