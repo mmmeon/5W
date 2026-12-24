@@ -52,10 +52,6 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if matches!(a, "-h" | "--help" | "help") {
-            println!("{USAGE}");
-            return Ok(());
-        }
         // Empty is a variable CI left unset; nothing at all is a value that got lost.
         if VALUED.contains(&a) && i + 1 == args.len() {
             bail!("{a} needs a value ({} ci --help)", repo.cfg.cmd_tasks);
