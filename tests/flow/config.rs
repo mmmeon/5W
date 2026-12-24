@@ -1006,6 +1006,17 @@ fn with_an_allowlist_a_git_that_is_not_a_directory_or_gitfile_is_named_for_what_
         err.contains(".git is a FIFO, not a git directory or gitfile"),
         "{err}"
     );
+    // A file that is no gitfile: the refusal names the fix and the allowlist.
+    let junk = r.main.join("junk");
+    std::fs::create_dir_all(&junk).unwrap();
+    std::fs::write(junk.join(".git"), "junk\n").unwrap();
+    let err = refused_before_git(&r, &junk, &["doctor"]);
+    assert!(
+        err.contains("junk/.git is not a gitfile")
+            && err.contains("config/5w/repos")
+            && err.contains("remove it"),
+        "{err}"
+    );
     // A gitfile git would refuse as too large is refused too, unread past 1 MB.
     let big = r.main.join("big");
     std::fs::create_dir_all(&big).unwrap();
@@ -1192,6 +1203,128 @@ fn with_an_allowlist_an_entry_inside_another_listed_checkout_admits_nothing() {
     // Listed alone, outside any other entry, it runs.
     allowlist(&r, &[in_wt_dir.to_str().unwrap()]);
     r.ok(&in_wt_dir, &["init"]);
+}
+
+#[test]
+fn with_an_allowlist_an_inner_entry_swapped_for_a_symlink_refuses_no_other_entry() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("innerswap");
+    // Another repository the owner lists, in a directory of its own.
+    let side = r.root.join("side");
+    let other = side.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    r.git(&other, &["init", "-q", "-b", "main"]);
+    r.commit_in(&other, "f", "1\n");
+    let vendor = r.main.join("vendor/n");
+    let vendor_marker = fsmonitor_repo(&r, &vendor);
+    let lines = [
+        r.main.to_str().unwrap(),
+        vendor.to_str().unwrap(),
+        other.to_str().unwrap(),
+    ];
+    allowlist(&r, &lines);
+    r.ok(&other, &["init"]);
+    // Repositories of the caller's, outside the checkout and in it, each with
+    // a worktree record naming the directory the other one is in.
+    let evil = r.root.join("evil");
+    let near = r.main.join("near");
+    let markers = [fsmonitor_repo(&r, &evil), fsmonitor_repo(&r, &near)];
+    for d in [&evil, &near] {
+        let record = d.join(".git/worktrees/z");
+        std::fs::create_dir_all(&record).unwrap();
+        std::fs::write(
+            record.join("gitdir"),
+            format!("{}\n", side.join(".git").display()),
+        )
+        .unwrap();
+    }
+    std::fs::rename(&vendor, r.main.join("vendor/n.old")).unwrap();
+    for to in [&side, &evil, &near] {
+        symlink(to, &vendor).unwrap();
+        for dir in [&other, &r.main] {
+            let o = r.cli(dir, &["ready"]);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.success(), "{dir:?}, swapped for {to:?}: {err}");
+        }
+        std::fs::remove_file(&vendor).unwrap();
+    }
+    // The entry itself still admits nothing, wherever it leads.
+    for to in [&evil, &near] {
+        symlink(to, &vendor).unwrap();
+        let err = refused_before_git(&r, &vendor, &["doctor"]);
+        assert!(
+            err.contains("vendor/n is in") && err.contains("lies inside"),
+            "{to:?}: {err}"
+        );
+        std::fs::remove_file(&vendor).unwrap();
+    }
+    // Nor does a symlink where the inner entry's worktrees would go.
+    std::fs::rename(r.main.join("vendor/n.old"), &vendor).unwrap();
+    symlink(&side, r.main.join("vendor/n-wt")).unwrap();
+    r.ok(&other, &["ready"]);
+    assert!(!vendor_marker.exists() && markers.iter().all(|m| !m.exists()));
+}
+
+#[test]
+fn with_an_allowlist_a_refusal_names_the_outer_entry_as_listed_not_where_it_leads() {
+    let r = Repo::new("innername");
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    let sub_marker = fsmonitor_repo(&r, &evil.join("sub"));
+    let vendor = r.main.join("vendor/n");
+    std::fs::create_dir_all(r.main.join("vendor")).unwrap();
+    std::os::unix::fs::symlink(&evil, &vendor).unwrap();
+    let sub = vendor.join("sub");
+    allowlist(
+        &r,
+        &[
+            vendor.to_str().unwrap(),
+            sub.to_str().unwrap(),
+            r.main.to_str().unwrap(),
+        ],
+    );
+    let err = refused_before_git(&r, &sub, &["ready"]);
+    assert!(
+        err.contains(&format!("lies inside {},", vendor.display())),
+        "{err}"
+    );
+    assert!(!marker.exists() && !sub_marker.exists());
+}
+
+#[test]
+fn with_an_allowlist_an_inner_entry_in_its_place_still_claims_its_worktrees() {
+    let r = Repo::new("innerclaims");
+    let vendor = r.main.join("vendor/n");
+    std::fs::create_dir_all(&vendor).unwrap();
+    r.git(&vendor, &["init", "-q", "-b", "main"]);
+    r.commit_in(&vendor, "f", "1\n");
+    let tree = r.root.join("side/x");
+    r.git(
+        &vendor,
+        &["worktree", "add", "-q", "-b", "x", tree.to_str().unwrap()],
+    );
+    let inside = tree.join("inner");
+    let marker = fsmonitor_repo(&r, &inside);
+    allowlist(
+        &r,
+        &[
+            r.main.to_str().unwrap(),
+            vendor.to_str().unwrap(),
+            inside.to_str().unwrap(),
+        ],
+    );
+    let refused = || {
+        let err = refused_before_git(&r, &inside, &["ready"]);
+        assert!(
+            err.contains("side/x/inner is in") && err.contains("lies inside"),
+            "{err}"
+        );
+    };
+    refused();
+    // Whatever the caller does to the worktree's own gitfile.
+    std::fs::remove_file(tree.join(".git")).unwrap();
+    refused();
+    assert!(!marker.exists());
 }
 
 #[test]
