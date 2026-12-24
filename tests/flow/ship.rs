@@ -2205,6 +2205,10 @@ fn ship_names_the_prune_for_a_rebase_in_a_worktree_that_is_gone() {
         let out = r.refuses(&r.main, &["ship", "s/p"]);
         assert!(out.contains("s/p is mid-rebase in "), "{out}");
         assert!(!out.contains("abort it there"), "{out}");
+        assert!(
+            out.contains("if it was moved, git worktree repair"),
+            "{out}"
+        );
         assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
         let mut want = vec![];
         if locked {

@@ -439,7 +439,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
                 false => String::new(),
             };
             bail!(
-                "{branch} is mid-{op} in {at}, which is gone; {unlock}`git worktree prune` to drop that {op}, then ship again"
+                "{branch} is mid-{op} in {at}, which is gone (if it was moved, git worktree repair <its new path> keeps the {op}); {unlock}`git worktree prune` to drop that {op}, then ship again"
             );
         }
         let how = match *op {
