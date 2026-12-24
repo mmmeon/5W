@@ -51,7 +51,8 @@ path through a symlink planted inside a worktree or directly in the worktree roo
 checks its work tree again just before it starts; git is handed a path, not an open directory, so a
 swap in the instant between that check and git's own start is not caught. A submodule 5w inspects
 is read through the git directory git keeps for it under its worktree's (`modules/<name>`), never
-the one its `.git` names. Git itself still opens a submodule through its `.git` when a merge meets
+the one its `.git` names. The kept directory is only as safe as the worktree's git directory around it,
+which the caller must not be able to write (below). Git itself still opens a submodule through its `.git` when a merge meets
 one, so: `merge-tree` runs without a work tree (git then uses `modules/<name>`); `ship --sync`
 refuses to rebase while a checked-out submodule's `.git` is anything but a gitfile naming that
 directory (move the submodule's directory out of the worktree whole and leave an empty one, as the refusal says: git run inside such a `.git` obeys the config in it); and no git call fetches missing objects on
@@ -118,6 +119,21 @@ the outer repository flags it ("lies inside this repository's worktree root"), b
 is the default, 5w admits it (only a repository inside one of the worktrees there is refused). A
 worktree you add by hand elsewhere (`git worktree add ~/src/x`) is territory itself, but the
 directory it is in is not: do not keep a listed repository inside a directory the caller writes.
+
+**Each worktree's own git directory, `.git/worktrees/<n>`, is trusted like `.git/config` and
+`.git/hooks`, so the sandbox must keep it read-only for the caller, the worktrees a session made
+itself included.** Git reads config from inside it (`modules/<name>/config` for a submodule, and
+`config.worktree` once `extensions.worktreeConfig` is on), and that config can name commands
+(`core.fsmonitor`, filter drivers): a session that can write the git directory of a worktree it
+created can run code through a 5w outside the sandbox, at `5w submit` for one. 5w does not defend
+against that; its checks on a submodule's git directory and on a forged index are a second line, not
+a substitute. It is why an agent does not commit from inside the sandbox, which needs that directory
+writable: the owner commits, or `5w commit` does ([Committing from a
+sandbox](#committing-from-a-sandbox)). `5w doctor`, run hardened inside the sandbox (where
+`.git/config` is on a read-only bind mount), notes `.git/worktrees` when it can write it (a session
+could add a worktree of its own there), else each worktree's git directory, or the `modules` in it,
+that it can write. Outside one everything is writable and that says nothing about the sandbox, so
+doctor says nothing: run it inside, as the agent would.
 
 Refused as well, while the file exists: a checkout whose git directory is kept elsewhere — `.git`
 a symlink, or a gitfile as `git init --separate-git-dir` leaves (move the git directory into the

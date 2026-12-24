@@ -196,6 +196,51 @@ pub fn confined(common: &Path) -> bool {
     on_read_only_bind(&common.join("config"), true)
 }
 
+/// Doctor's notes, hardened and confined: `.git/worktrees` when this process
+/// can write it, else each worktree's own git directory there that it can.
+/// They are trusted: git reads config kept in them (`modules/<name>/config`),
+/// so whoever writes one has a 5w run outside the sandbox run their commands.
+/// Not confined, everything is writable and the probe says nothing about any
+/// sandbox, so nothing is noted.
+pub fn open_worktree_notes(common: &Path) -> Vec<String> {
+    writable_worktree_dirs(common, git::hardened().is_some() && confined(common))
+        .iter()
+        .map(|d| {
+            format!(
+                "{} can be written in this sandbox, so what runs here can plant git config that a 5w outside it obeys; have the sandbox keep all of .git/worktrees read-only and commit with `5w commit`",
+                git::esc_path(d)
+            )
+        })
+        .collect()
+}
+
+/// `<common>/worktrees` when this process can write it, as a worktree added
+/// there is then the caller's whole; else the directories in it, and the
+/// `modules` in each, that it can write, sorted. None unless `ask`. A sandbox
+/// that mounts something deeper writable is not seen.
+fn writable_worktree_dirs(common: &Path, ask: bool) -> Vec<PathBuf> {
+    let all = common.join("worktrees");
+    if !ask {
+        return vec![];
+    }
+    if can_write(&all) {
+        return vec![all];
+    }
+    let mut dirs: Vec<PathBuf> = fs::read_dir(all)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            [e.path(), e.path().join("modules")]
+                .into_iter()
+                .find(|d| can_write(d))
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
 /// `path` opened with no symlink followed is on a read-only bind mount (and,
 /// with `file`, a regular file): `confined`.
 fn on_read_only_bind(path: &Path, file: bool) -> bool {
@@ -546,6 +591,39 @@ mod tests {
         assert!(!confined(&git));
         assert!(!on_read_only_bind(&git, false));
         assert!(!on_read_only_bind(&git.join("config.lock"), false));
+    }
+
+    /// Asked, `.git/worktrees` is named when it takes a write, else each
+    /// directory in it that does; not asked, none. A mode stands in for the
+    /// read-only mount, which a test cannot make.
+    #[test]
+    fn a_writable_worktree_git_dir_is_named_only_when_asked() {
+        let root = Scratch::new("open-wt");
+        let all = root.0.join("worktrees");
+        let (open, shut, deep) = (all.join("a-open"), all.join("b-shut"), all.join("c-deep"));
+        for d in [&open, &shut, &deep.join("modules")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(all.join("file"), "").unwrap();
+        assert_eq!(
+            writable_worktree_dirs(&root.0, true),
+            std::slice::from_ref(&all)
+        );
+        let _ro = (
+            Mode::new(&shut, 0o555),
+            Mode::new(&deep, 0o555),
+            Mode::new(&all, 0o555),
+        );
+        if can_write(&shut) {
+            println!("skipped: a mode does not stop this user (root)");
+            return;
+        }
+        assert_eq!(
+            writable_worktree_dirs(&root.0, true),
+            [open, deep.join("modules")]
+        );
+        assert!(writable_worktree_dirs(&root.0, false).is_empty());
+        assert!(writable_worktree_dirs(&root.0.join("none"), true).is_empty());
     }
 
     /// The mount lines `read_only_bind` reads, and those it must not take for

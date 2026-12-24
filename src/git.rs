@@ -2581,7 +2581,8 @@ fn kept_git_dir(git_dir: &Path, names: &[(Vec<u8>, Vec<u8>)], path: &[u8]) -> Op
 /// directory git keeps for it. A merge meeting the submodule looks inside it
 /// through that `.git`, which whoever writes the checkout can point at a
 /// repository of theirs (whose config git then reads); one that names the kept
-/// directory leads where only git writes.
+/// directory leads where only git writes, while the caller cannot write the
+/// worktree's own git directory (README, the allowlist).
 fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
     use std::os::unix::ffi::OsStrExt;
     let Some(top) = &at.work_tree else {
