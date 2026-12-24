@@ -730,6 +730,61 @@ fn a_stack_recorded_on_the_trunk_is_flagged_by_doctor_and_wt_ls() {
     assert!(!r.ok(&r.main, &["wt", "ls"]).contains("note:"));
 }
 
+/// #192: a ref name git takes, a worktree's path and a recorded parent, which
+/// is any text a git config value holds, in `wt ls` and doctor's note.
+#[test]
+fn wt_ls_and_doctor_print_names_escaped_on_one_line() {
+    let r = Repo::new("escaped-refs");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let a = r.wt("s/a");
+    r.commit_in(&a, "a", "a\n");
+    r.commit_in(&a, "b", "b\n");
+    let name = "s/c\u{9b}2K\u{202e}d";
+    r.git(&r.main, &["branch", name, "s/a"]);
+    r.git(&r.main, &["branch", "-f", "s/keep", "s/a~1"]);
+    let key = format!("git-town-branch.{name}.parent");
+    r.git(&r.main, &["config", &key, "main"]);
+    r.git(
+        &r.main,
+        &["config", "git-town-branch.s/keep.parent", "main"],
+    );
+    let word = r"s-c\xc2\x9b2K\xe2\x80\xaed'";
+    let out = r.harmless(&r.main, &["wt", "add", name]);
+    assert!(
+        out.contains("\nwt: cd $'") && out.contains(&format!("/{word}\n")),
+        "{out}"
+    );
+    let note = concat!(
+        r"s/c\x9b2K\u{202e}d holds s/keep's unshipped commits but records main as its parent — ",
+        r"`git config $'git-town-branch.s/c\xc2\x9b2K\xe2\x80\xaed.parent' s/keep`"
+    );
+    for args in [&["doctor"][..], &["wt", "ls"]] {
+        let out = r.harmless(&r.main, args);
+        assert!(out.lines().any(|l| l.ends_with(note)), "{args:?}: {out}");
+    }
+    // A path in a directory git never named, and a parent of two lines.
+    let odd = r.root.join("wt/odd\x1b[2K\x1b[1Ax");
+    r.git(&r.main, &["branch", "s/odd", "main"]);
+    r.git(
+        &r.main,
+        &["worktree", "add", "-q", odd.to_str().unwrap(), "s/odd"],
+    );
+    r.git(&r.main, &["config", &key, "main\n\x1b[2K\x1b[1Ax"]);
+    let out = r.harmless(&r.main, &["wt", "ls"]);
+    let row = |at: &str, end: &str| out.lines().any(|l| l.starts_with(at) && l.ends_with(end));
+    assert!(
+        row(r"s/c\x9b2K\u{202e}d ", r" parent: main\n\x1b[2K\x1b[1Ax"),
+        "{out}"
+    );
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("s/odd ") && l.contains(r"/odd\x1b[2K\x1b[1Ax ")),
+        "{out}"
+    );
+    let out = r.harmless(&r.main, &["wt", "path", "s/odd"]);
+    assert!(out.ends_with("/odd\\x1b[2K\\x1b[1Ax\n"), "{out}");
+}
+
 #[test]
 fn a_stack_note_never_names_a_backup_or_a_child() {
     let r = Repo::new("misstackfp");
@@ -821,6 +876,25 @@ fn lint_over_a_range_flags_a_committed_local_symlink() {
         err.contains("cache/a") && err.contains("git rm --cached"),
         "{err}"
     );
+}
+
+/// #192: a file name with a newline and an ESC sequence, in lint's list and in
+/// a refusal of one line.
+#[test]
+fn lint_and_submit_print_a_file_name_escaped_on_one_line() {
+    let name = "odd\n\x1b[2K\x1b[1Ax";
+    let shown = "local symlinks committed: odd\\n\\x1b[2K\\x1b[1Ax — ";
+    let (r, wt) = branch_with_symlink("lintescaped", name, |main| {
+        main.join("README").display().to_string()
+    });
+    let out = r.harmless(&wt, &["lint", "main..core/thing"]);
+    assert_eq!(
+        out.lines().filter(|l| l.contains(shown)).count(),
+        1,
+        "{out}"
+    );
+    let err = r.refuses(&wt, &["submit", "1"]);
+    assert!(err.contains(shown) && !err.contains('\x1b'), "{err:?}");
 }
 
 #[test]

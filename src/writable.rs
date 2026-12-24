@@ -51,7 +51,7 @@ impl Why {
             Why::Mounted(m) => format!(
                 "{} is a mount point, and removing the worktree would delete through it: unmount it (`{}`)",
                 m.display(),
-                command_line("umount", &[m.display().to_string()])
+                format!("umount {}", crate::util::shell_path(m))
             ),
             // The caller names it: escaped, and one shell word in the command.
             Why::Inside(d) => {
@@ -80,7 +80,7 @@ impl Why {
             }
             Why::Locked(p) => format!(
                 "{clause}; run `{rerun}` once it is gone, or `{}` if it is stale (no git process and no sandboxed command running)",
-                command_line("rm", &[p.display().to_string()])
+                format!("rm {}", crate::util::shell_path(p))
             ),
             Why::Mounted(_) => format!("{clause}, or run `{rerun}` where it is not mounted"),
         }

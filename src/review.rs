@@ -588,7 +588,8 @@ fn reason(e: &Event) -> String {
 pub fn push_hint(repo: &Repo, id: u64) -> Option<String> {
     let remote = git::push_remote(&repo.primary, &repo.trunk)?;
     Some(format!(
-        "  push the review so it is not this clone's alone: git push {remote} {}",
+        "  push the review so it is not this clone's alone: git push {} {}",
+        crate::util::shell_word(&remote),
         ref_name(id)
     ))
 }

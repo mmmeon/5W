@@ -79,7 +79,7 @@ pub fn before_repo(args: &[String]) -> Option<Res<()>> {
             "-m" | "--message" => i += 1,
             "--" => break,
             "-h" | "--help" => {
-                println!("{USAGE}");
+                print!("{USAGE}\n");
                 return Some(Ok(()));
             }
             _ => {}
@@ -99,7 +99,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
                 i += 1;
             }
             "-h" | "--help" => {
-                println!("{USAGE}");
+                print!("{USAGE}\n");
                 return Ok(());
             }
             "--all" => all = true,
@@ -336,7 +336,13 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     git::move_branch(&top, &shut, &branch, &commit, &tip, "5w commit").map_err(undo)?;
     let b = git::esc_text(&branch);
     let next = task_for(repo, &branch)
-        .map(|id| format!(" — next: {} submit {id} {b}", repo.cfg.cmd_tasks))
+        .map(|id| {
+            format!(
+                " — next: {} submit {id} {}",
+                repo.cfg.cmd_tasks,
+                crate::util::shell_word(&branch)
+            )
+        })
         .unwrap_or_default();
     println!(
         "commit: {b} {} {}{next}",
@@ -410,7 +416,7 @@ fn worktree(repo: &Repo, branch: Option<String>) -> Res<(String, PathBuf)> {
                 "no worktree holds {} (`{} add {}` makes one; a branch mid-rebase has none)",
                 git::esc_text(&b),
                 repo.cfg.cmd_wt,
-                git::esc_text(&b)
+                crate::util::shell_word(&b)
             ),
         },
         None => {

@@ -20,7 +20,7 @@ use crate::bail;
 use crate::config::{Config, Val};
 use crate::git;
 use crate::queue::{self, Doc};
-use crate::util::{Res, shell_word};
+use crate::util::{Res, shell_path, shell_word};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
@@ -670,7 +670,10 @@ impl Repo {
         let t = &self.trunk;
         (!self.local_trunk()
             && git::rev(&self.primary, &format!("refs/remotes/origin/{t}")).is_some())
-        .then(|| format!("no local branch {t} — `git branch {t} origin/{t}`"))
+        .then(|| {
+            let (to, from) = (shell_word(t), shell_word(&format!("origin/{t}")));
+            format!("no local branch {t} — `git branch {to} {from}`")
+        })
     }
 
     pub fn load(&self) -> Res<String> {
@@ -889,7 +892,7 @@ fn lock(repo: &Repo) -> Res<Lock> {
         bail!(
             "{} is not a regular file — remove it (`rm {}`)",
             path.display(),
-            path.display()
+            shell_path(&path)
         );
     }
     f.lock()
@@ -1043,8 +1046,8 @@ fn entry(repo: &Repo, rev: &str, name: &str) -> Option<(String, String)> {
 fn in_checkout(checkout: Option<&Path>, name: &str) -> (String, String) {
     match checkout {
         Some(w) => (
-            format!("git -C {}", shell_word(&w.to_string_lossy())),
-            shell_word(&w.join(name).to_string_lossy()),
+            format!("git -C {}", shell_path(w)),
+            shell_path(&w.join(name)),
         ),
         None => ("git".into(), shell_word(name)),
     }
@@ -1512,7 +1515,7 @@ impl Stand {
             .collect();
         let fits = |r: usize| files.iter().all(|&(i, n)| blob(r, i) == blob(n, i));
         let names = [&repo.cfg.file, &repo.cfg.archive];
-        let g = format!("git -C {}", shell_word(&self.checkout.to_string_lossy()));
+        let g = format!("git -C {}", shell_path(&self.checkout));
         let flag = match self.side {
             Side::Files => "",
             Side::Index => " --cached",
@@ -1580,7 +1583,7 @@ impl Stand {
             out.push(format!(
                 "settle {} by hand, `git -C {} diff {} -- {} {}` shows both",
                 rows(&self.conflicts),
-                shell_word(&self.checkout.to_string_lossy()),
+                shell_path(&self.checkout),
                 shell_word(&repo.trunk),
                 shell_word(&repo.cfg.file),
                 shell_word(&repo.cfg.archive)
@@ -2202,8 +2205,8 @@ fn plan(
             bail!(
                 "untracked {} has content of its own; `git add -f {} && git add -p {}`, or move it aside, then retry",
                 repo.cfg.archive,
-                repo.cfg.archive,
-                repo.cfg.file
+                shell_word(&repo.cfg.archive),
+                shell_word(&repo.cfg.file)
             );
         }
         Some((fs_.queue.text(), sa))

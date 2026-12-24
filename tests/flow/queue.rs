@@ -832,6 +832,86 @@ fn review_json_is_one_object_per_submitted_task() {
     assert!(!out.contains('→'), "{out}");
 }
 
+/// #192: a title and a body may hold anything. What a terminal would act
+/// on is printed escaped, a body keeps its lines and tabs, text that is only
+/// not ASCII stays as it is, and JSON holds the exact value.
+#[test]
+fn task_text_is_printed_with_its_control_characters_escaped() {
+    let r = Repo::new("escaped-text");
+    let title = "tidy\x1b[2K\x1b[1A\u{9b}2K\u{7f}\u{202e}up é \u{1f469}\u{200d}\u{1f4bb} a\\b";
+    let shown = "tidy\\x1b[2K\\x1b[1A\\x9b2K\\x7f\\u{202e}up é \u{1f469}\u{200d}\u{1f4bb} a\\b";
+    r.ok(&r.main, &["add", title, "--body", "one tab\ntwo\x1b[2J"]);
+    // `add` folds a tab; a file written by hand keeps one.
+    hand_edit(&r, "  one tab\n", "  one\ttab\n");
+    r.git(&r.main, &["commit", "-qm", "chore(tasks): body"]);
+    for args in [
+        &["ls"][..],
+        &["all"],
+        &["ready"],
+        &["next"],
+        &["status"],
+        &["show", "1"],
+        &["delegate", "1"],
+    ] {
+        let out = r.harmless(&r.main, args);
+        assert_eq!(
+            out.lines().filter(|l| l.contains(shown)).count(),
+            1,
+            "{args:?}: {out}"
+        );
+    }
+    for args in [["show", "1"], ["delegate", "1"]] {
+        let out = r.harmless(&r.main, &args);
+        assert!(
+            out.contains("\n  one\ttab\n  two\\x1b[2J\n"),
+            "{args:?}: {out}"
+        );
+    }
+    let json = "\"title\":\"tidy\\u001b[2K\\u001b[1A\\u009b2K\\u007f\\u202eup é \u{1f469}\u{200d}\u{1f4bb} a\\\\b\"";
+    for args in [
+        &["ls", "--json"][..],
+        &["show", "1", "--json"],
+        &["status", "--json"],
+    ] {
+        let out = r.harmless(&r.main, args);
+        assert!(out.contains(json), "{args:?}: {out}");
+        assert_eq!(out.lines().count(), 1, "{args:?}: {out}");
+    }
+}
+
+/// #192: git refuses C0 controls and DEL in a ref name and takes C1 ones,
+/// bidirectional controls and whatever a shell reads. The name is printed
+/// escaped, and in a command to paste it is one exact word.
+#[test]
+fn review_prints_a_branch_name_escaped_and_quotes_it_in_a_command() {
+    for (n, name, shown, word) in [
+        (
+            1,
+            "a/x\u{9b}2K\u{202e}y",
+            "a/x\\x9b2K\\u{202e}y",
+            r"$'a/x\xc2\x9b2K\xe2\x80\xaey'",
+        ),
+        (
+            2,
+            "a/x$(touch${IFS}PWNED)",
+            "a/x$(touch${IFS}PWNED)",
+            "'a/x$(touch${IFS}PWNED)'",
+        ),
+    ] {
+        let (r, _) = work_to_submit(&format!("escaped-branch-{n}"));
+        r.git(&r.main, &["branch", name, "a/x"]);
+        let out = r.harmless(&r.main, &["submit", "1", name]);
+        assert!(out.contains(&format!("submitted — {shown} at ")), "{out}");
+        let out = r.harmless(&r.main, &["review"]);
+        assert!(out.contains(&format!("[{shown}]")), "{out}");
+        let range = word.replacen("a/x", "main...a/x", 1);
+        assert!(out.contains(&format!(" · git diff {range}")), "{out}");
+        assert!(out.contains(&format!("\n→ 5w ship {word}\n")), "{out}");
+        let brief = r.harmless(&r.main, &["show", "1"]);
+        assert!(brief.contains(&format!("branch {shown}")), "{brief}");
+    }
+}
+
 /// A repository with task 1 worked on `a/x`, ready to submit: its worktree.
 fn work_to_submit(name: &str) -> (Repo, PathBuf) {
     let r = Repo::new(name);

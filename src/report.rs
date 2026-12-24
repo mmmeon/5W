@@ -194,7 +194,7 @@ pub fn run(args: &[String]) -> Res<()> {
     }
     match sub {
         None => {
-            println!("{USAGE}");
+            print!("{USAGE}\n");
             Ok(())
         }
         Some("list" | "ls") => {

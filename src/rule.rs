@@ -12,7 +12,7 @@ use crate::git;
 use crate::queue::{self, State, Task};
 use crate::review;
 use crate::store::Repo;
-use crate::util::{Res, parse_id, shell_word, short};
+use crate::util::{Res, parse_id, shell_path, shell_word, short};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -219,7 +219,7 @@ fn covering(repo: &Repo) -> Res<Option<Grant>> {
 fn needed(repo: &Repo) -> Res<Grant> {
     covering(repo)?.ok_or_else(|| {
         let at = place().0;
-        let here = shell_word(&repo.primary.to_string_lossy());
+        let here = shell_path(&repo.primary);
         match at.exists() {
             true => format!(
                 "{} grants nothing for {here}; the owner adds the table `5w grant {here} --check '<command>'` prints",
@@ -601,10 +601,8 @@ fn check(repo: &Repo, g: &Grant, id: u64, branch: &str, tip: &str) -> Res<String
         .open(&log)
         .map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
-    let line = g
-        .check
-        .replace("{dir}", &shell_word(&tree.dir.to_string_lossy()));
-    println!("rule: checking {branch} merged into {trunk}: {line}");
+    let line = g.check.replace("{dir}", &shell_path(&tree.dir));
+    print!("rule: checking {branch} merged into {trunk}: {line}\n");
     let mut c = Command::new("/bin/sh");
     c.args(["-c", &line])
         .current_dir(&tree.dir)
@@ -687,8 +685,9 @@ pub fn accept(repo: &Repo, args: &[String]) -> Res<()> {
             return Err(e);
         }
         bail!(
-            "{0} does not read back as #{id} landed by rule; look at `git log {0}`",
-            repo.trunk
+            "{0} does not read back as #{id} landed by rule; look at `git log {1}`",
+            repo.trunk,
+            shell_word(&repo.trunk)
         );
     };
     g.write(id, "landed", &landed)?;
@@ -735,7 +734,15 @@ pub fn trailer() -> String {
 // --- grant ------------------------------------------------------------------------------
 
 fn toml_text(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' | '"' => o.extend(['\\', c]),
+            c if crate::out::hidden(c) => o += &format!("\\u{:04x}", c as u32),
+            c => o.push(c),
+        }
+    }
+    o + "\""
 }
 
 /// Print the grant for the owner to install. 5w never writes it: that takes
@@ -908,7 +915,7 @@ pub fn pending_here(repo: &Repo) -> Res<()> {
     }
     if !lines.is_empty() {
         println!("{} ({} waiting)", git::esc_path(p), lines.len());
-        println!("{}", lines.join("\n"));
+        lines.iter().for_each(|l| println!("{l}"));
     }
     Ok(())
 }
