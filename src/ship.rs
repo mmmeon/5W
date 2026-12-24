@@ -518,10 +518,18 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             .lines()
             .any(|l| l.get(3..) != Some(repo.cfg.file.as_str()))
         {
-            bail!(
-                "{} has uncommitted tracked changes; commit or stash before {trunk} can fast-forward",
-                w.display()
-            );
+            let ours = |n: &str| n == repo.cfg.file || n == repo.cfg.archive;
+            match behind_refusal(repo) {
+                Some(why) if dirt.lines().all(|l| l.get(3..).is_some_and(ours)) => bail!("{why}"),
+                Some(why) => bail!(
+                    "{} has uncommitted tracked changes; commit or stash before {trunk} can fast-forward, but not the queue's: {why}",
+                    w.display()
+                ),
+                None => bail!(
+                    "{} has uncommitted tracked changes; commit or stash before {trunk} can fast-forward",
+                    w.display()
+                ),
+            }
         }
     }
 
@@ -747,6 +755,14 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         ),
     };
     if let Err(e) = ff {
+        // Git's own words say to commit the file, which would undo what it missed.
+        if [&repo.cfg.file, &repo.cfg.archive]
+            .iter()
+            .any(|n| e.contains(n.as_str()))
+            && let Some(why) = behind_refusal(repo)
+        {
+            bail!("fast-forward of {trunk} to {branch} failed; nothing was changed: {why}");
+        }
         bail!("fast-forward of {trunk} to {branch} failed; nothing was changed: {e}");
     }
     // Said once it has landed: a refusal before this must stand alone.
@@ -879,6 +895,16 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         short(&landed)
     );
     Ok(())
+}
+
+/// Why the trunk checkout cannot take a landing where its queue is behind the
+/// trunk, with 5w's fix: a commit there, as git advises, would undo queue edits.
+fn behind_refusal(repo: &Repo) -> Option<String> {
+    let b = crate::store::behind(repo, false)?;
+    Some(format!(
+        "{}; do not commit it there, that undoes what it missed — {}, then ship again",
+        b.what, b.remedy
+    ))
 }
 
 /// The landing record `gate_trunk` asks for: an empty commit on the landed tip
