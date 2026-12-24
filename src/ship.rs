@@ -429,9 +429,8 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // (#220). A safety check: --force does not skip it.
     if let Some(wt::Busy { dir, admin, op }) = wt::busy_branches(repo)?.get(&branch) {
         let at = git::esc_path(dir);
-        // Nothing can be finished in a worktree that lost its directory or its
-        // `.git` file, only pruned.
-        if !dir.join(".git").exists() {
+        // Nothing can be finished in a directory that is gone, only pruned.
+        if !dir.exists() {
             let unlock = match admin.join("locked").exists() {
                 true => format!(
                     "`git worktree unlock {}` then ",
@@ -440,14 +439,22 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
                 false => String::new(),
             };
             bail!(
-                "{branch} is mid-{op} in {at}, whose directory or .git file is gone; {unlock}`git worktree prune` to drop that {op}, then ship again"
+                "{branch} is mid-{op} in {at}, which is gone; {unlock}`git worktree prune` to drop that {op}, then ship again"
             );
         }
         let how = match *op {
             "bisect" => "`git bisect reset`",
             _ => "`git rebase --continue` or `git rebase --abort`",
         };
-        bail!("{branch} is mid-{op} in {at}; finish or abort it there ({how}), then ship again");
+        // Its `.git` file alone can be written again; a prune would drop the
+        // operation and the commits made in it.
+        let repair = match dir == p || dir.join(".git").exists() {
+            true => "",
+            false => "its .git file is gone: `git worktree repair`, then ",
+        };
+        bail!(
+            "{branch} is mid-{op} in {at}; {repair}finish or abort it there ({how}), then ship again"
+        );
     }
     let branch_wt = git::worktree_of(p, &branch)?;
     if let Some(w) = &branch_wt {
