@@ -2258,25 +2258,7 @@ fn a_gitmodules_that_is_not_a_regular_file_is_read_as_absent_and_hangs_nothing()
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         env(&mut c, &r.root);
-        let mut child = c.spawn().unwrap();
-        let start = std::time::Instant::now();
-        let done = loop {
-            if child.try_wait().unwrap().is_some() {
-                break true;
-            }
-            if start.elapsed() > std::time::Duration::from_secs(10) {
-                let _ = child.kill();
-                let _ = child.wait();
-                // Let whatever blocks on the pipe go.
-                use std::os::unix::fs::OpenOptionsExt;
-                let _ = std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(0o4000) // O_NONBLOCK: never wait for a reader
-                    .open(wt.join(".gitmodules"));
-                break false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
+        let done = within(10, &mut c).is_some();
         assert!(done, "5w {args:?} hung on a FIFO at .gitmodules");
     }
 }

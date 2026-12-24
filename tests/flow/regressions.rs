@@ -433,3 +433,31 @@ fn archive_moves_closed_tasks_and_keeps_every_guarantee() {
     r.ok(&r.main, &["doctor"]);
     r.lint_history();
 }
+
+#[test]
+fn a_test_that_times_out_leaves_no_grandchild() {
+    let dir = std::env::temp_dir().join(format!("5w-test-group-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pid = dir.join("pid");
+    let mut c = Command::new("sh");
+    c.args(["-c", "sleep 60 & echo $! > \"$1\"; wait", "sh"])
+        .arg(&pid);
+    assert!(within(1, &mut c).is_none());
+    let pid: u32 = std::fs::read_to_string(pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Killed, it may stay a zombie until its new parent waits for it.
+    let gone = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let o = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        stat.is_empty() || stat.starts_with('Z')
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(gone, "{pid} still runs");
+}

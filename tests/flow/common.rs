@@ -124,17 +124,7 @@ impl Repo {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         env(&mut c, &self.root);
-        let mut child = c.spawn().unwrap();
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-        while child.try_wait().unwrap().is_none() {
-            if std::time::Instant::now() > end {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("5w {args:?} still running after {secs}s");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        child.wait_with_output().unwrap()
+        within(secs, &mut c).unwrap_or_else(|| panic!("5w {args:?} still running after {secs}s"))
     }
 
     pub fn ok(&self, cwd: &Path, args: &[&str]) -> String {
@@ -209,6 +199,32 @@ impl Repo {
             .unwrap_or("")
             .to_string()
     }
+}
+
+/// Run `c`, or after `secs` seconds kill it and everything it started, and
+/// return `None`. The whole process group: 5w killed alone leaves the git it
+/// waits for, which can wait on a FIFO for ever, holding every file it
+/// inherited (#233: a lock that kept cargo off a machine for hours).
+/// The cost: Ctrl-C reaches the tests and not a 5w that hangs just then.
+pub fn within(secs: u64, c: &mut Command) -> Option<Output> {
+    use std::os::unix::process::CommandExt;
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let mut child = c.process_group(0).spawn().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > end {
+            // SAFETY: a call with two integers; the group is `child`'s own, and
+            // `child` is not waited for yet, so its id is not reused.
+            // The result says nothing: a group of zombies alone is an error on macOS.
+            unsafe { kill(-(child.id() as i32), 9) };
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Some(child.wait_with_output().unwrap())
 }
 
 /// Make a FIFO at `path`: opening it blocks until its other end is opened.
