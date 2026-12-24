@@ -385,25 +385,33 @@ fn wt_new_over_the_record_of_a_deleted_worktree_leaves_no_branch() {
     r.ok(&r.main, &["wt", "new", "s/a"]);
 }
 
-/// The record names a path under an earlier worktree root, and nothing is there:
-/// it keeps the new branch no more than one at the new path would.
+/// The record names a path under an earlier worktree root, gone alone or with that
+/// root: it keeps the new branch no more than one at the new path would, and the
+/// refusal names what clears it.
 #[test]
 fn wt_new_over_a_deleted_worktree_under_another_root_leaves_no_branch() {
-    let r = Repo::new("newstaleroot");
-    let old = deleted_by_hand(&r);
-    let args = ["wt", "new", "s/a"];
-    let mut c = Command::new(bin5w());
-    c.args(args).current_dir(&r.main);
-    env(&mut c, &r.root);
-    let o = c.env("FIVEW_WT_ROOT", r.root.join("wt2")).output().unwrap();
-    let err = refusal(&o, &args);
-    assert!(!err.contains("is checked out in"), "{err}");
-    assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
-    let config = std::fs::read_to_string(r.main.join(".git/config")).unwrap();
-    assert!(!config.contains("s/a"), "{config}");
-    // The record is left for whoever deleted the directory.
-    let list = r.git(&r.main, &["worktree", "list"]);
-    assert!(list.contains(&*old.to_string_lossy()), "{list}");
+    for (name, root_too) in [("newstaleroot", false), ("newstalerootgone", true)] {
+        let r = Repo::new(name);
+        let old = deleted_by_hand(&r);
+        if root_too {
+            std::fs::remove_dir(r.root.join("wt")).unwrap();
+        }
+        let args = ["wt", "new", "s/a"];
+        let run = || {
+            let mut c = Command::new(bin5w());
+            c.args(args).current_dir(&r.main);
+            env(&mut c, &r.root);
+            c.env("FIVEW_WT_ROOT", r.root.join("wt2")).output().unwrap()
+        };
+        let err = refusal(&run(), &args);
+        assert!(!err.contains("is checked out in"), "{err}");
+        assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
+        let config = std::fs::read_to_string(r.main.join(".git/config")).unwrap();
+        assert!(!config.contains("s/a"), "{config}");
+        assert!(err.contains("`git worktree remove "), "{err}");
+        r.git(&r.main, &["worktree", "remove", old.to_str().unwrap()]);
+        assert!(run().status.success());
+    }
 }
 
 /// A symlink to nothing where the deleted worktree was is not the worktree.
@@ -440,24 +448,6 @@ fn wt_new_over_a_locked_record_whose_directory_is_missing_keeps_the_branch() {
         let kept = r.git(&r.main, &["branch", "--list", "s/a"]);
         assert!(kept.contains("s/a"), "{root}: {err}");
     }
-}
-
-/// Where the directory that held the worktree is gone too, as under a disk that
-/// is not mounted, the record is not taken for dead.
-#[test]
-fn wt_new_over_a_record_whose_parent_directory_is_missing_keeps_the_branch() {
-    let r = Repo::new("newaway");
-    deleted_by_hand(&r);
-    std::fs::remove_dir(r.root.join("wt")).unwrap();
-    let args = ["wt", "new", "s/a"];
-    let mut c = Command::new(bin5w());
-    c.args(args).current_dir(&r.main);
-    env(&mut c, &r.root);
-    let o = c.env("FIVEW_WT_ROOT", r.root.join("wt2")).output().unwrap();
-    let err = refusal(&o, &args);
-    assert!(err.contains("is checked out in"), "{err}");
-    let kept = r.git(&r.main, &["branch", "--list", "s/a"]);
-    assert!(kept.contains("s/a"), "{err}");
 }
 
 /// Keys an earlier branch of the name left come back as they were.

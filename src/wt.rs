@@ -326,12 +326,10 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
         let Ok(records) = git::worktrees(&repo.primary) else {
             return Err(format!("{e}; the branch {branch} it made is kept"));
         };
+        let named = |w: &&git::Worktree| w.branch.as_deref() == Some(branch.as_str());
         // A dead record, left by a worktree of the name deleted by hand, keeps
-        // nothing: git refused over it, and names what clears it.
-        if let Some(w) = records
-            .iter()
-            .find(|w| w.branch.as_deref() == Some(branch.as_str()) && !dead(w))
-        {
+        // nothing.
+        if let Some(w) = records.iter().filter(named).find(|w| !dead(w)) {
             let more = match here(&w.path) && dir.is_dir() {
                 true => format!(
                     "; {branch} and its worktree {} are there all the same: `{}` links it",
@@ -354,7 +352,18 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
             ));
         }
         restore_lineage(repo, &branch, &before);
-        return Err(e);
+        // Git names what clears a record at the new path, not one elsewhere.
+        let clear = records
+            .iter()
+            .filter(named)
+            .find(|w| !here(&w.path) && w.path.symlink_metadata().is_err())
+            .map(|w| {
+                format!(
+                    "; nothing is there: `git worktree remove {}` drops the record",
+                    crate::util::shell_word(&w.path.to_string_lossy())
+                )
+            });
+        return Err(e + &clear.unwrap_or_default());
     }
     link(repo, &dir)?;
     if seen.iter().any(|s| s == "--install") {
@@ -374,22 +383,14 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     Ok(())
 }
 
-/// Whether the directory `w` records is gone, not only out of reach: the record is not
-/// locked, nothing is at the path (or only a symlink to nothing), and the directory it
-/// would be in is there, as it is not below a disk that is not mounted.
+/// Whether `w` is only a record: git would prune it, and nothing is at its path but
+/// perhaps a symlink to nothing. Locked, it may be on a disk that is away.
 fn dead(w: &git::Worktree) -> bool {
-    // Not `exists()`: a path 5w may not search is not one with nothing at it.
-    let nothing =
-        matches!(fs::metadata(&w.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-    if w.locked || !nothing {
-        return false;
-    }
-    // Where a dangling symlink points, else the path itself.
-    let at = match (fs::read_link(&w.path), w.path.parent()) {
-        (Ok(to), Some(up)) => up.join(to),
-        _ => w.path.clone(),
-    };
-    at.parent().is_some_and(Path::is_dir)
+    // Not `exists()`: a path 5w may not search is not one with nothing at it. Git's
+    // word too, as a path that is not UTF-8 is not the one read here.
+    w.held
+        && !w.locked
+        && matches!(fs::metadata(&w.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// What adding a worktree writes: git's directory for it under `.git/worktrees`, and
