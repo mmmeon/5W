@@ -1,3 +1,6 @@
+#[macro_use]
+mod out;
+
 mod audit;
 mod ci;
 mod commit;
@@ -67,10 +70,11 @@ fn main() {
     let reporting = args.first().is_some_and(|a| a == "report")
         || (args.first().is_some_and(|a| a == "commit") && commit::gate().is_err());
     if let Err(e) = dispatch(args.clone()) {
+        // A refusal is one line, whatever is named in it.
+        let e = out::line(&e);
         if !reporting {
             report::record_failure(&args, &e);
         }
-        debug_assert!(!e.contains('\n'), "a refusal is one line: {e:?}");
         eprintln!("{}", util::Sty::stderr().refusal(&e));
         std::process::exit(1);
     }
@@ -142,7 +146,7 @@ fn dispatch(args: Vec<String>) -> Res<()> {
     let cmd = args.first().cloned().unwrap_or_else(|| "ready".into());
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
     if matches!(cmd.as_str(), "help" | "-h" | "--help") {
-        println!("{}", tasks::USAGE);
+        print!("{}\n", tasks::USAGE);
         return Ok(());
     }
     if cmd == "--version" || cmd == "-V" {
@@ -159,8 +163,8 @@ fn dispatch(args: Vec<String>) -> Res<()> {
         && cmd != "audit"
         && cmd != "commit"
     {
-        println!(
-            "{}",
+        print!(
+            "{}\n",
             if cmd == "ship" {
                 ship::USAGE.to_string()
             } else {
@@ -171,7 +175,7 @@ fn dispatch(args: Vec<String>) -> Res<()> {
     }
     // The commands with help of their own, here so that no repository is needed.
     if let Some(usage) = own_help(&cmd, rest) {
-        println!("{usage}");
+        print!("{usage}\n");
         return Ok(());
     }
     if cmd == "report" {
@@ -261,7 +265,7 @@ fn init(repo: &Repo) -> Res<()> {
         && git::config(&repo.primary, "5w.trunk").as_deref() != Some(trunk.as_str())
     {
         git::config_set(&repo.primary, "5w.trunk", &trunk)?;
-        println!("init: git config 5w.trunk {trunk}");
+        println!("init: git config 5w.trunk {}", util::shell_word(&trunk));
     }
     // A clone that does not fetch `refs/5w/*` reads every submitted task as
     // open, because a review lives on a ref and nothing else (`review`). Set it
@@ -269,7 +273,8 @@ fn init(repo: &Repo) -> Res<()> {
     // still needs it, and `init` is idempotent.
     for r in review::fetch_reviews(repo) {
         println!(
-            "init: git config --add remote.{r}.fetch {}",
+            "init: git config --add {} {}",
+            util::shell_word(&format!("remote.{r}.fetch")),
             review::FETCH_REFSPEC
         );
     }
@@ -357,7 +362,9 @@ fn init_trunk(repo: &Repo) -> Res<String> {
         (Some(here), Some((there, from))) => {
             if git::worktree_of(p, &there)?.is_none() {
                 return Err(format!(
-                    "{here} is not the trunk ({from} names {there}) — `git switch {there}`, then `5w init`; or `git config 5w.trunk {here}`"
+                    "{here} is not the trunk ({from} names {there}) — `git switch {}`, then `5w init`; or `git config 5w.trunk {}`",
+                    util::shell_word(&there),
+                    util::shell_word(&here)
                 ));
             }
             there

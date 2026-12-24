@@ -138,6 +138,22 @@ fn a_flag_wt_report_init_lint_ship_ci_or_update_files_does_not_take_is_refused()
 }
 
 #[test]
+fn a_refusal_prints_an_argument_escaped_on_one_line() {
+    let r = Repo::new("escaped-argument");
+    let err = r.refuses(
+        &r.main,
+        &["wt", "new", "x\n\x1b[2K\x1b[1A\u{9b}2K\u{202e}y"],
+    );
+    assert_eq!(
+        err,
+        "5w: not a valid branch name: x\\n\\x1b[2K\\x1b[1A\\x9b2K\\u{202e}y\n"
+    );
+    // A backslash and what is only not ASCII read as they are.
+    let err = r.refuses(&r.main, &["wt", "new", r"é a\b"]);
+    assert_eq!(err, "5w: not a valid branch name: é a\\b\n");
+}
+
+#[test]
 fn a_refusal_that_once_appended_a_usage_block_is_one_line() {
     let r = Repo::new("one-line-refusals");
     r.ok(&r.main, &["add", "x"]);

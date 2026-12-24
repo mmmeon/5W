@@ -1212,6 +1212,16 @@ The queue is read by agents, so every read is priced in tokens.
   closes the first submitted row, `→ 5w ship faces/header` (`→ 5w accept 14` for a row with no
   branch to ship), as
   `next` does; `--json` and `--ids` carry no hint.
+- **What a terminal acts on is printed escaped.** A path, a branch name, a title or a config value
+  may be anyone's, so every message, on stdout and stderr, writes a control character in one as
+  `\n`, `\x1b` or `\x9b` (C0, DEL and C1), and a line separator or bidirectional control as
+  `\u{202e}`; a refusal or a row stays one line whatever it names. Tabs, a body's line breaks and
+  all other text print as they are. In a command to paste, a name that is not plain is quoted as one
+  exact word (`'a b'`, `$'a\x1bb'`: bash, zsh and ksh read the second form, plain `sh` may not). So
+  `wt path` prints a path with a control character in it escaped, which `cd` will not find.
+  `--json` holds the exact value, those characters as `\u001b` (a worktree's path and its dirty
+  files in `status --json` are escaped as text prints them). What a command 5w runs prints itself,
+  `worktrees.install` say, is not touched.
 - **`--json`**, **`--ids`**, **`--limit N`** on every list; **`5w next [filters]`** returns just the
   first ready task with its body. A list's `--json` prints one object per line with what its text
   row shows — `id`, `state`, `level`, `area`, `title`, `branch`, `unmet` (what blocks it) and
@@ -1735,7 +1745,7 @@ config that does not parse never hands them a name a parsing one would refuse.
 | `[levels]`                                  | the tier text per complexity                                                          |
 | `[lanes.<name>]`                            | `kind`, `section`; `delegable`, `close`, `note`, `refuse` override the kind            |
 | `[worktrees]`                               | `root`, `links_file` (a relative path inside the checkout, like `file`), `install`, `install_marker`, `disposable`; hardened, only `disposable` is read (the rest from git config: see the allowlist above) |
-| `[delegate]`                                | `context`, `area_docs` (relative paths inside the checkout; one that is empty, absolute, or holds `..`, `.git` or a control character is skipped by every brief and noted by `doctor`, never read; an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
+| `[delegate]`                                | `context`, `area_docs` (relative paths inside the checkout; one that is empty, absolute, or holds `..`, `.git` or a control character is skipped by every brief and noted by `doctor`, never read; an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`; `{branch}` is one shell word, quoted already where the name needs it) |
 | `[review]`                                  | `checklist`, printed under `5w review`                                                |
 | `[commands]`                                | how briefs spell the tools: `tasks`, `wt`, `ship`                                     |
 

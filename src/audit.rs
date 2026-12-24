@@ -975,7 +975,7 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
                 i += 1;
             }
             "-h" | "--help" | "help" => {
-                println!("{USAGE}");
+                print!("{USAGE}\n");
                 return Ok(());
             }
             a => bail!("unexpected {a:?} (5w audit [--since <rev|YYYY-MM-DD>] [--json] [--full])"),
@@ -1297,6 +1297,8 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
     }
 
     // --- text -----------------------------------------------------------------------------
+    // `out` keeps its line breaks when printed: a value in it has none.
+    use crate::out::line as one;
     let sty = Sty::new();
     let cap = if compact { 3 } else { 10 };
     let width = if compact { 100 } else { 160 };
@@ -1343,7 +1345,7 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
     };
     let since_note = since_arg
         .as_deref()
-        .map(|s| format!(" since {s}"))
+        .map(|s| format!(" since {}", one(s)))
         .unwrap_or_default();
     let _ = writeln!(
         out,
@@ -1524,7 +1526,7 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
             why.join("; ")
         );
         for l in lint.iter().take(if compact { 1 } else { 5 }) {
-            let _ = writeln!(out, "    lint: {}", truncate(l, width));
+            let _ = writeln!(out, "    lint: {}", truncate(&one(l), width));
         }
         let shown = if compact { 1 } else { 5 };
         if lint.len() > shown {
@@ -1560,11 +1562,11 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
                 d.notes.len()
             );
             for p in d.problems.iter().take(cap) {
-                let _ = writeln!(out, "  {}", truncate(p, width));
+                let _ = writeln!(out, "  {}", truncate(&one(p), width));
             }
             more(&mut out, d.problems.len());
             for n in d.notes.iter().take(cap) {
-                let _ = writeln!(out, "  note: {}", truncate(n, width));
+                let _ = writeln!(out, "  note: {}", truncate(&one(n), width));
             }
             more(&mut out, d.notes.len());
         }
