@@ -14,10 +14,11 @@ use crate::bail;
 use crate::git;
 use crate::queue::{self, State, Task};
 use crate::report;
+use crate::review::{Event, Kind, Worker};
 use crate::store::{self, Repo};
 use crate::tasks::{self, js};
 use crate::util::{Res, Sty, short, truncate};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 pub const USAGE: &str = "\
@@ -25,7 +26,7 @@ usage: 5w audit [--since <rev|YYYY-MM-DD>] [--json] [--full]
 
   How this repository has used 5W, from the queue's history and 5W's records:
   tasks by lane, level and area; submit→accept time; rework and its reasons;
-  reopened tasks; time blocked on needs; queue edits made outside 5w, with
+  first-pass acceptance and rework per agent and per model; reopened tasks; time blocked on needs; queue edits made outside 5w, with
   lint's findings; doctor; recorded failures and reports; the cost of each
   open task's brief. Reads only. Sections: README, *Auditing how a repository
   uses 5W*.
@@ -359,6 +360,7 @@ struct Found {
     accepts: Vec<(u64, i64)>,
     /// (id, time, reason)
     rejects: Vec<(u64, i64, String)>,
+    rounds: Vec<Round>,
     reopens: Vec<u64>,
     /// (id, seconds, needs, still blocked)
     blocked: Vec<(u64, i64, Vec<u64>, bool)>,
@@ -449,12 +451,12 @@ fn outside_why(repo: &Repo, subject: &str, files: &[String]) -> Vec<String> {
 /// not when it was handed back, so the first of them counts — but never one from
 /// before `closed`, the row's close before this one, which answered it.
 fn submitted_by(
-    reviews: &HashMap<u64, Vec<crate::review::Event>>,
+    reviews: &HashMap<u64, Vec<Event>>,
     id: u64,
     before: i64,
     closed: Option<i64>,
 ) -> Option<i64> {
-    let submit = |e: &crate::review::Event| e.kind == crate::review::Kind::Submit;
+    let submit = |e: &Event| e.kind == Kind::Submit;
     let log = reviews.get(&id)?;
     let last = log.iter().rposition(|e| submit(e) && e.time <= before)?;
     log[..=last]
@@ -464,6 +466,147 @@ fn submitted_by(
         .take_while(|e| e.time == log[last].time || closed.is_none_or(|c| e.time > c))
         .last()
         .map(|e| e.time)
+}
+
+/// A row's close, as the trunk records it.
+struct Close {
+    time: i64,
+    /// `via:review`, of a row the queue held open.
+    accepted: bool,
+    inside: bool,
+}
+
+/// How a round of review ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    Accepted,
+    Rejected,
+    /// Accepted with no submit on the refs to answer: whether anything was sent
+    /// back before it is unknown too, so it is no verdict on anyone's work.
+    Unsubmitted,
+    /// Still in review, or closed without one.
+    NoVerdict,
+}
+
+/// A run of submits and what ended it, credited to the last of them: a second
+/// submit corrects the first, or replaces its work.
+struct Round {
+    id: u64,
+    worker: Worker,
+    end: End,
+    inside: bool,
+}
+
+/// Every task's rounds. The refs hold the submits and rejects and the trunk the
+/// closes, so the two are merged by time; an event in the same second as a close
+/// comes before it, as `submitted_by` reads it.
+fn rounds(
+    reviews: &HashMap<u64, Vec<Event>>,
+    closes: &HashMap<u64, Vec<Close>>,
+    start: Option<i64>,
+) -> Vec<Round> {
+    let ids: BTreeSet<u64> = reviews.keys().chain(closes.keys()).copied().collect();
+    let in_window = |t: i64| start.is_none_or(|s| t >= s);
+    let mut out = Vec::new();
+    for id in ids {
+        let mut events = reviews.get(&id).into_iter().flatten().peekable();
+        let mut closes = closes.get(&id).into_iter().flatten();
+        let mut last: Option<&Event> = None;
+        let mut push = |submit: Option<&Event>, end, inside| {
+            out.push(Round {
+                id,
+                worker: submit.map(|e| e.worker.clone()).unwrap_or_default(),
+                end,
+                inside,
+            })
+        };
+        loop {
+            let close = closes.next();
+            while let Some(e) = events.next_if(|e| close.is_none_or(|c| e.time <= c.time)) {
+                match e.kind {
+                    Kind::Submit => last = Some(e),
+                    Kind::Reject => push(last.take(), End::Rejected, in_window(e.time)),
+                    Kind::Land => {}
+                }
+            }
+            let submit = last.take();
+            match (close, submit) {
+                (Some(c), Some(_)) if c.accepted => push(submit, End::Accepted, c.inside),
+                (Some(c), Some(_)) => push(submit, End::NoVerdict, c.inside),
+                (Some(c), None) if c.accepted => push(None, End::Unsubmitted, c.inside),
+                (Some(_), None) => {}
+                (None, Some(e)) => push(submit, End::NoVerdict, in_window(e.time)),
+                (None, None) => {}
+            }
+            if close.is_none() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// What one agent or one model has to its name; `name` is `None` for the rounds
+/// that say nobody's.
+struct Tally {
+    name: Option<String>,
+    /// Tasks it submitted.
+    tasks: usize,
+    /// Of those, the ones a review gave a verdict on.
+    judged: usize,
+    /// Of those, the ones accepted with none of its submits rejected.
+    first_pass: usize,
+    /// Rejects that answered its submits.
+    rework: usize,
+}
+
+/// The rounds by `key`, most tasks first and the unknown last. A task counts
+/// once under each name that submitted it. A window picks the rounds counted,
+/// but a reject before it still means the task was not accepted first time.
+fn tally(rounds: &[Round], key: fn(&Worker) -> &Option<String>) -> Vec<Tally> {
+    let mut by: BTreeMap<&Option<String>, Vec<&Round>> = BTreeMap::new();
+    for r in rounds {
+        by.entry(key(&r.worker)).or_default().push(r);
+    }
+    let mut out: Vec<Tally> = by
+        .into_iter()
+        .map(|(name, all)| {
+            let tasks = |ends: &[End]| -> BTreeSet<u64> {
+                all.iter()
+                    .filter(|r| r.inside && ends.contains(&r.end))
+                    .map(|r| r.id)
+                    .collect()
+            };
+            let rejected: HashSet<u64> = all
+                .iter()
+                .filter(|r| r.end == End::Rejected)
+                .map(|r| r.id)
+                .collect();
+            Tally {
+                name: name.clone(),
+                tasks: all
+                    .iter()
+                    .filter(|r| r.inside)
+                    .map(|r| r.id)
+                    .collect::<HashSet<_>>()
+                    .len(),
+                judged: tasks(&[End::Accepted, End::Rejected]).len(),
+                first_pass: tasks(&[End::Accepted])
+                    .iter()
+                    .filter(|id| !rejected.contains(id))
+                    .count(),
+                rework: all
+                    .iter()
+                    .filter(|r| r.inside && r.end == End::Rejected)
+                    .count(),
+            }
+        })
+        .filter(|t| t.tasks > 0)
+        .collect();
+    out.sort_by(|a, b| {
+        (a.name.is_none(), b.tasks, &a.name).cmp(&(b.name.is_none(), a.tasks, &b.name))
+    });
+    out
 }
 
 fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u64, Task>)> {
@@ -487,8 +630,8 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
     // `refs/5w/review/<id>`, with their own times (`review`). Latency is
     // measured from the last submit before the close that answered it.
     let reviews = crate::review::all_logs(repo);
-    // When each row last closed: where the review before a reopen ended.
-    let mut closed_at: HashMap<u64, i64> = HashMap::new();
+    // When each row closed: where the review before a reopen ended.
+    let mut closes: HashMap<u64, Vec<Close>> = HashMap::new();
     let mut blocked_since: HashMap<u64, i64> = HashMap::new();
     let mut with_needs: HashSet<u64> = HashSet::new();
     let mut fs = [File::default(), File::default()];
@@ -576,8 +719,12 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
                 match (prev, n.state) {
                     (Some(State::Open | State::Review), State::Done) => {
                         if n.via.as_deref() == Some("review")
-                            && let Some(s) =
-                                submitted_by(&reviews, id, c.time, closed_at.get(&id).copied())
+                            && let Some(s) = submitted_by(
+                                &reviews,
+                                id,
+                                c.time,
+                                closes.get(&id).and_then(|v| v.last()).map(|x| x.time),
+                            )
                         {
                             found.accepts.push((id, c.time - s));
                         }
@@ -590,7 +737,11 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
                 }
             }
             if n.state == State::Done && prev != Some(State::Done) {
-                closed_at.insert(id, c.time);
+                closes.entry(id).or_default().push(Close {
+                    time: c.time,
+                    accepted: prev.is_some() && n.via.as_deref() == Some("review"),
+                    inside,
+                });
             }
             if n.needs.is_empty() {
                 with_needs.remove(&id);
@@ -651,7 +802,7 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
         for e in log {
             // A window named by commits still has a start time: a review event
             // is not a trunk commit, so time is what places it.
-            if e.kind == crate::review::Kind::Reject && window_start.is_none_or(|w| e.time >= w) {
+            if e.kind == Kind::Reject && window_start.is_none_or(|w| e.time >= w) {
                 found
                     .rejects
                     .push((*id, e.time, e.rework.clone().unwrap_or_default()));
@@ -660,7 +811,8 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
         }
     }
     found.rejects.sort_by_key(|(_, t, _)| *t);
-    let latest: HashMap<u64, crate::review::Event> = reviews
+    found.rounds = rounds(&reviews, &closes, window_start);
+    let latest: HashMap<u64, Event> = reviews
         .iter()
         .filter_map(|(id, log)| log.last().map(|e| (*id, e.clone())))
         .collect();
@@ -903,6 +1055,15 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
     let mut reasons = found.rejects.clone();
     reasons.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
 
+    let agents = tally(&found.rounds, |w| &w.agent);
+    let models = tally(&found.rounds, |w| &w.model);
+    let submitted = |end: fn(End) -> bool| {
+        let of = found.rounds.iter().filter(|r| r.inside && end(r.end));
+        of.map(|r| r.id).collect::<HashSet<_>>().len()
+    };
+    let worked = submitted(|_| true);
+    let unsubmitted = submitted(|e| e == End::Unsubmitted);
+
     let reopened = counts_u64(&found.reopens);
 
     // Blocked, per task: the total, and whether it still is.
@@ -1000,6 +1161,28 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
                     ))
                     .collect()
             )
+        );
+        let tallies = |key: &str, v: &[Tally]| {
+            list(
+                v.iter()
+                    .map(|t| {
+                        format!(
+                            "{{\"{key}\":{},\"tasks\":{},\"judged\":{},\"first_pass\":{},\"rework\":{}}}",
+                            t.name.as_deref().map(js).unwrap_or("null".into()),
+                            t.tasks,
+                            t.judged,
+                            t.first_pass,
+                            t.rework
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let _ = write!(
+            o,
+            ",\"workers\":{{\"tasks\":{worked},\"no_submit\":{unsubmitted},\"agents\":{},\"models\":{}}}",
+            tallies("agent", &agents),
+            tallies("model", &models)
         );
         let _ = write!(
             o,
@@ -1230,6 +1413,35 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
         let _ = writeln!(out, "  #{id}{times} {} {}", date(*t), truncate(r, width));
     }
     more(&mut out, reasons.len());
+
+    let _ = write!(out, "{} {worked} tasks", head("workers"));
+    if unsubmitted > 0 {
+        let _ = write!(
+            out,
+            " · {unsubmitted} accepted with no submit recorded: unknown, in no first-pass count"
+        );
+    }
+    out.push('\n');
+    for (key, v) in [("agent", &agents), ("model", &models)] {
+        let named = v.iter().filter(|t| t.name.is_some()).count();
+        let shown = v.iter().take(named.min(cap));
+        for t in shown.chain(&v[named..]) {
+            let name = match &t.name {
+                Some(n) => format!("{key}:{n}"),
+                None => format!("{key} unknown"),
+            };
+            let _ = write!(
+                out,
+                "  {name} {} tasks · first pass {}/{}",
+                t.tasks, t.first_pass, t.judged
+            );
+            if let Some(rate) = (t.first_pass * 100).checked_div(t.judged) {
+                let _ = write!(out, " ({rate}%)");
+            }
+            let _ = writeln!(out, " · rework {}", t.rework);
+        }
+        more(&mut out, named);
+    }
 
     let _ = write!(out, "{} {}", head("reopened"), found.reopens.len());
     if !reopened.is_empty() {
