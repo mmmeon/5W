@@ -1342,8 +1342,9 @@ in its config or `.gitmodules`, else `diff.ignoreSubmodules`): `all` and `dirty`
 skips its untracked files. `ship` also asks, before it lands, what the removal at its end will:
 the same refusals as `wt rm`, whatever the ignore setting. A locked worktree is refused before anything is touched, by `wt rm` and
 by `ship` before it lands (`git worktree unlock`). So is a branch checked out in the primary
-worktree, which git will not delete: `ship` (`--force` and `--sync` too, and `--accepted` when it
-reaches that branch) refuses before anything lands or is rebased, naming `git switch <trunk>`.
+worktree, which is not 5w's to remove: `ship` (`--force` and `--sync` too, and `--accepted` when it
+reaches that branch) refuses before anything lands or is rebased, naming the switch away
+and the `wt add` that let it ship.
 A worktree that only needs a submodule's files can
 skip the checkout: have `worktrees.install` export them, e.g.
 `git --git-dir=<common>/modules/<name> archive <sha> | tar -x -C <path>`.
