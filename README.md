@@ -914,8 +914,8 @@ Hand edits are checked, not trusted:
   `hook install` writes only where there is no hook or 5w's own: a hook it cannot read, a FIFO or a
   directory is refused, and any other hook, text or not, is left as it is. The new hook is written
   beside the old one and renamed over it, so an install cut short leaves what was there. `doctor`
-  notes a 5w hook that is not executable, which git skips, and one it cannot read; `update-files` and
-  `hook install` mend the former. A hook holding 5w's mark (`# installed by 5w`) is 5w's and is
+  notes a 5w hook that is not executable, which git skips, and one it cannot read; `update-files`
+  and `hook install` mend the former. A hook holding 5w's mark (`# installed by 5w`) is 5w's and is
   replaced whole, so a check of your own belongs in another file.
 - **A hook's environment.** git runs a hook with `GIT_DIR` set in a linked worktree and
   `GIT_INDEX_FILE` set for every commit — for `git commit -a` or `git commit <path>` a temporary
@@ -1622,20 +1622,23 @@ branch. `wt add` and `wt prune` do not notice such a parent: the branch's own ti
 which parent was meant, so the fix stays a deliberate command.
 
 A sandbox can mount `.git/config` read-only (Claude Code's does, and others do on purpose, so an
-agent cannot set `core.hooksPath`). Claude Code's protects `.git/config.lock` too: inside the sandbox
-the path is an empty read-only file or `/dev/null` mounted over it, and for that it leaves an empty
-file with no write bit on disk, which stays for as long as the sandboxed session runs, so git
-outside the sandbox finds its lock taken too. 5w tells the two apart. An empty `.git/config.lock`
-that nobody may write is the placeholder, since git's own lock is always writable by its owner: run
-the command once no sandboxed session runs in the repository, and do not remove the file before that,
-as a sandbox may be mounting over it; one still there then was left behind by a session that was
-killed, and can go. Any other plain file there is git's: retry once it is gone, or remove it if it is
-stale, which it is only when no git process is running. `5w doctor` notes either. While
-the config cannot be written the lineage is best-effort: `wt new` still makes the branch and its
-worktree, and `ship` still lands and deletes the branch (with `update-ref -d`, since `git branch -D`
-rewrites the config too). Each prints one note naming the `5w wt reparent` that records the missing
-parent; run it where the file can be written. `wt reparent` and `wt setup` exist only to write the
-config, so there they refuse, in one line naming the same fix.
+agent cannot set `core.hooksPath`). Claude Code's protects `.git/config.lock` too: inside the
+sandbox the path is an empty read-only file or `/dev/null` mounted over it, and for that it leaves
+an empty file with no write bit on disk, which stays for as long as the sandboxed session runs, so
+git outside the sandbox finds its lock taken too. 5w tells the two apart. An empty
+`.git/config.lock` that nobody may write is the placeholder, since git's own lock is always writable
+by its owner: run the command once no sandboxed session runs in the repository, and do not remove
+the file before that, as a sandbox may be mounting over it; one still there then was left behind by
+a session that was killed, and can go. Any other plain file there is git's: retry once it is gone,
+or remove it if it is stale, which it is only when no git process is running. `5w doctor` notes
+either. While the config cannot be written the lineage is best-effort: `wt new` still makes the
+branch and its worktree, and `ship` still lands and deletes the branch (with `update-ref -d`, since
+`git branch -D` rewrites the config too). Each prints one note naming the `5w wt reparent` that
+records the missing parent; run it where the file can be written. `wt reparent` and `wt setup` exist
+only to write the config, so there they refuse, in one line naming the same fix. The notes on a
+remote not fetched for review refs and on a branch stacked on another but recorded on the trunk, and
+the refusal of a worktree root that `5w.worktreeRoot` would mend, say there who runs the `git
+config` command they name, and where.
 
 The same sandbox can mount `.git/worktrees` and `.git/hooks` read-only too, and what writes there
 cannot carry on without it: a worktree cannot be added or removed, nor a stale hook rewritten. So
@@ -1989,7 +1992,9 @@ folder on the way, so a path that reaches a checkout through a linked parent (a 
 projects folder, `/tmp` on macOS, `~` under a linked `HOME`) is judged as that checkout. Only
 `<common git dir>/hooks`, or a `core.hooksPath` outside every checkout, is the repository owner's,
 and a hook there may be a link on purpose: it is written where the link points (the same through
-`<link>/.git/hooks`).
+`<link>/.git/hooks`). Where a link of the owner's, at the hook or its folder, leads into a checkout,
+the rule holds from there on: a script the project tracks is kept current, and no symlink in the
+checkout is followed.
 
 5w installs the hook where `core.hooksPath` leads from the primary checkout, whatever worktree you
 run it in. A relative `core.hooksPath` is read by git from the worktree a commit runs in, so a
