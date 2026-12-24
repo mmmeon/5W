@@ -361,7 +361,7 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
         restore_lineage(repo, &branch, &before);
         // Git names what clears a record at the new path, not one elsewhere, nor a
         // symlink to nothing: it calls that a path that exists.
-        let link = |at: &Path| at.symlink_metadata().is_ok() && !at.exists();
+        let link = |at: &Path| at.symlink_metadata().is_ok() && nothing_at(at);
         let then = |w: &git::Worktree| match w.locked {
             true => drop_record(w),
             false => format!("then {}", drop_record(w)),
@@ -410,9 +410,10 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
 /// record alone: `git worktree prune` would drop every other stale one, with the
 /// commits only a moved worktree's HEAD holds.
 fn drop_record(w: &git::Worktree) -> String {
-    let of = w.branch.as_deref().map_or("a worktree".to_string(), |b| {
-        format!("{}'s worktree", git::esc_text(b))
-    });
+    let of = match &w.branch {
+        Some(b) => format!("{}'s worktree", git::esc_text(b)),
+        None => "a worktree on no branch, with any commit only it holds".to_string(),
+    };
     let moved = "if it was moved, `git worktree repair <its new path>` keeps it";
     match w.locked {
         true => {
@@ -428,11 +429,14 @@ fn drop_record(w: &git::Worktree) -> String {
 /// Whether `w` is only a record: git would prune it, and nothing is at its path but
 /// perhaps a symlink to nothing. Locked, it may be on a disk that is away.
 fn dead(w: &git::Worktree) -> bool {
-    // Not `exists()`: a path 5w may not search is not one with nothing at it. Git's
-    // word too, as a path that is not UTF-8 is not the one read here.
-    w.held
-        && !w.locked
-        && matches!(fs::metadata(&w.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    // Git's word too, as a path that is not UTF-8 is not the one read here.
+    w.held && !w.locked && nothing_at(&w.path)
+}
+
+/// Whether `at` leads to nothing. Not `!exists()`: a path 5w may not search is not
+/// one with nothing at it.
+fn nothing_at(at: &Path) -> bool {
+    matches!(fs::metadata(at), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// What adding a worktree writes: git's directory for it under `.git/worktrees`, and
