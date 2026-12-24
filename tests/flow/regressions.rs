@@ -256,6 +256,112 @@ fn ignored_files_in_the_worktree_stop_ship_until_discarded() {
     r.ok(&r.main, &["ship", "f/a", "--discard-ignored"]);
 }
 
+/// What a sandbox leaves at the names it protects: an empty file nobody may write.
+fn placeholder(at: std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(&at, "").unwrap();
+    std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o444)).unwrap();
+}
+
+/// A branch `f/a` with a commit, where git ignores `.claude/` whole and `.mcp.json`.
+fn ignoring_claude(name: &str) -> (Repo, std::path::PathBuf) {
+    let r = Repo::new(name);
+    r.commit_in(&r.main, ".gitignore", ".claude/\n.mcp.json\n");
+    r.ok(&r.main, &["wt", "new", "f/a"]);
+    let wt = r.wt("f/a");
+    r.commit_in(&wt, "x", "x\n");
+    (r, wt)
+}
+
+/// #260: ignored or untracked, a sandbox's placeholders are nothing to lose. Those in
+/// the main checkout stay: a running sandbox may be using them.
+#[test]
+fn sandbox_placeholders_stop_no_submit_ship_or_removal_and_are_counted() {
+    let (r, wt) = ignoring_claude("placeholders");
+    r.ok(&r.main, &["add", "one"]);
+    let fill = |wt: &std::path::Path| {
+        for f in [".claude/agents", ".claude/skills", ".mcp.json", ".bashrc"] {
+            placeholder(wt.join(f));
+        }
+        std::fs::create_dir(wt.join(".claude/empty")).unwrap();
+    };
+    fill(&wt);
+    placeholder(r.main.join(".zshrc"));
+    let out = r.ok(&r.main, &["submit", "1", "f/a"]);
+    assert!(out.contains("4 sandbox placeholders in "), "{out}");
+    let json = r.ok(&r.main, &["status", "--json"]);
+    assert!(json.contains("\"dirty\":[]"), "{json}");
+    r.ok(&r.main, &["accept", "1"]);
+    let out = r.ok(&r.main, &["ship", "f/a"]);
+    assert!(
+        out.contains("4 sandbox placeholders went with it") && !wt.exists(),
+        "{out}"
+    );
+    assert!(r.main.join(".zshrc").exists());
+
+    r.ok(&r.main, &["wt", "new", "f/b"]);
+    fill(&r.wt("f/b"));
+    let out = r.ok(&r.main, &["wt", "rm", "f/b"]);
+    assert!(out.contains("4 sandbox placeholders went with it"), "{out}");
+    r.ok(&r.main, &["wt", "new", "f/c"]);
+    placeholder(r.wt("f/c").join("sub/.vscode"));
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(out.contains("1 sandbox placeholder went with"), "{out}");
+    assert!(!r.wt("f/c").exists());
+}
+
+/// Each of the three conditions counts, and a `.claude/` ignored whole is looked into.
+#[test]
+fn what_is_not_quite_a_sandbox_placeholder_still_refuses() {
+    use std::os::unix::fs::PermissionsExt;
+    let put = |at: std::path::PathBuf, text: &str, mode| {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(&at, text).unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let (r, wt) = ignoring_claude("noplaceholder");
+    placeholder(wt.join(".claude/agents"));
+    // Gitignored: ship names it.
+    for (file, text, mode) in [
+        (".mcp.json", "{}", 0o444),
+        (".mcp.json", "", 0o644),
+        (".claude/notes.md", "", 0o444),
+        (".claude/settings.json", "{}", 0o444),
+        (".claude/agents.d/a.md", "x", 0o444),
+    ] {
+        put(wt.join(file), text, mode);
+        let err = r.refuses(&r.main, &["ship", "f/a"]);
+        assert!(
+            err.contains("would delete ignored files: "),
+            "{file}: {err}"
+        );
+        std::fs::remove_file(wt.join(file)).unwrap();
+    }
+    // Untracked: nothing goes, and it is still there.
+    for (file, text, mode) in [
+        (".bashrc", "x", 0o444),
+        (".bashrc", "", 0o644),
+        ("bashrc", "", 0o444),
+    ] {
+        put(wt.join(file), text, mode);
+        for args in [&["ship", "f/a"][..], &["wt", "rm", "f/a"]] {
+            let err = r.refuses(&r.main, args);
+            assert!(err.contains("uncommitted"), "{file} {args:?}: {err}");
+        }
+        assert!(wt.join(file).exists());
+        std::fs::remove_file(wt.join(file)).unwrap();
+    }
+    // A link at such a name is no plain file.
+    std::os::unix::fs::symlink(wt.join(".claude/agents"), wt.join(".bashrc")).unwrap();
+    r.refuses(&r.main, &["wt", "rm", "f/a"]);
+    std::fs::remove_file(wt.join(".bashrc")).unwrap();
+    // Added to the index, it is work: the branch would lack it.
+    placeholder(wt.join(".zshrc"));
+    r.git(&wt, &["add", ".zshrc"]);
+    r.refuses(&r.main, &["wt", "rm", "f/a"]);
+}
+
 /// #211: a bare name is a directory at any depth, an entry with a slash a path
 /// from the root, and neither reaches a file so named or a longer sibling.
 #[test]
