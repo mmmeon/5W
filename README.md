@@ -354,7 +354,8 @@ before it. A submit takes the submitted tip as a parent — the second where it 
 event, the only one where it opens the chain — and that tip's tree as its own, so one push of the ref carries the
 work under review with it, and `git diff main refs/5w/review/14` is the change.
 
-**A submit can say who did the work**, so rejections can later be compared across agents and models:
+**A submit can say who did the work**, so `5w audit` can compare acceptance and rework across agents
+and models:
 
 ```bash
 5w delegate 14 --agent general-opus --param effort=medium      # puts them in the brief, stores nothing
@@ -1221,12 +1222,25 @@ lists; `--full` lists more, `--json` everything.
 | `tasks` | tasks by state, closure (`via:`), lane, level and area | where the work is, and whether lanes and levels are used as configured |
 | `review` | submit→accept time per accepted attempt: median, p90, the slowest — the submit from the task's review ref, the accept from the trunk | how long finished work waits on a reviewer, the bottleneck once the queue grows |
 | `rework` | rejections (from the review refs), how many tasks were sent back once, twice, three or more times, and the reasons | a reason that repeats points at a brief, a convention or a level that is wrong |
+| `workers` | per agent and per model, as submits name them: tasks submitted, how many were accepted first time out of those judged, and the rejections (below) | which agent or model suits the work. The counts stand beside each rate, since most groups are small |
 | `reopened` | closed tasks opened again, and how often | work that was closed too early |
 | `blocked` | time open tasks waited on `needs:`, the longest waits and what held them | dependencies that stall delegable work |
 | `outside` | queue commits 5W does not make — a message it never writes, a subject naming other rows than it changes, or other files in the same commit — with lint's findings on them | hand edits, each judged against PROTOCOL.md. 5W's own commits pass lint by construction and are not linted again |
 | `doctor` | `5w doctor`'s findings on the queue as it is now | a problem in the file now, beside the history that made it |
 | `failures` | the last failure 5W recorded (`.git/5w/last-failure.md`) and the saved reports, sent or not | refusals and crashes agents met. Only the last failure is kept, so this is a pointer, not a rate |
 | `briefs` | the `delegate` brief of every open delegable task, in bytes and estimated tokens, largest first | a worker's context starts with its brief; the estimator is the benchmark's |
+
+**How `workers` counts.** A round is a run of submits ended by a reject or a close, and belongs to
+the last submit in it, which corrects or replaces the ones before. A reject belongs to the agent
+whose submit it answers, so a task handed from one agent to another counts once under each: the
+first has the rework, and the second a first pass if its own submits were never sent back. Models
+are counted the same way, on their own, so the groups can add up to more than the tasks. *Judged*,
+the number after the slash, leaves out tasks with no verdict yet and those closed without one. A submit
+that names nobody is `unknown` (`null` in `--json`), never dropped. So is a task accepted with no
+submit on its refs, such as one from before review moved there or closed by hand; nothing says whether
+it was ever sent back, so it is counted (`no_submit`) but not judged. `--since` picks the rounds by
+when they ended, and a task rejected before the window is still not a first pass in it. The names
+are the submitters' claims: nothing checks them.
 
 **Cut: branches shipped without a task.** Ship lands the branch and deletes it, so a
 shipped branch's name survives nowhere 5W records — not in the commits, and in the reflog only

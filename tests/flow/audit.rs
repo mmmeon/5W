@@ -218,6 +218,154 @@ fn a_corrected_submit_leaves_the_review_time_as_it_was() {
     took("max 4h00m #1");
 }
 
+/// First-pass acceptance and rework, per agent and per model: a task accepted
+/// first time, one reworked, one handed from an agent to another, one that names
+/// nobody and one still in review.
+#[test]
+fn audit_counts_first_pass_and_rework_per_agent_and_per_model() {
+    let r = Repo::new("audit-workers");
+    let at = |h: u32| format!("2026-01-01T{h:02}:00:00Z");
+    for (id, b) in [(1, "w/1"), (2, "w/2"), (3, "w/3"), (4, "w/4"), (5, "w/5")] {
+        r.ok_at(&at(0), &["add", &format!("task {id}")]);
+        r.ok(&r.main, &["wt", "new", b]);
+        r.commit_in(&r.wt(b), &format!("f{id}"), "1\n");
+    }
+    let (a, b) = (["--agent", "ann"], ["--agent", "bob"]);
+    let submit = |h: u32, id: &str, who: &[&str]| {
+        let branch = format!("w/{id}");
+        r.ok_at(&at(h), &[&["submit", id, &branch], who].concat());
+    };
+    // #1: ann, first time.
+    submit(1, "1", &[&a[..], &["--model", "m-1"]].concat());
+    r.ok_at(&at(2), &["accept", "1"]);
+    // #2: ann, sent back twice, on two models.
+    submit(1, "2", &[&a[..], &["--model", "m-1"]].concat());
+    r.ok_at(&at(2), &["reject", "2", "no"]);
+    submit(3, "2", &[&a[..], &["--model", "m-2"]].concat());
+    r.ok_at(&at(4), &["reject", "2", "still no"]);
+    submit(5, "2", &[&a[..], &["--model", "m-2"]].concat());
+    r.ok_at(&at(6), &["accept", "2"]);
+    // #3: ann's submit is sent back, bob's is accepted.
+    submit(1, "3", &a);
+    r.ok_at(&at(2), &["reject", "3", "no"]);
+    submit(3, "3", &b);
+    r.ok_at(&at(6), &["accept", "3"]);
+    // #4: nobody named. #5: bob, no verdict yet.
+    submit(1, "4", &[]);
+    r.ok_at(&at(2), &["accept", "4"]);
+    submit(7, "5", &b);
+
+    let out = r.ok(&r.main, &["audit"]);
+    let want = "\
+workers 5 tasks
+  agent:ann 3 tasks · first pass 1/3 (33%) · rework 3
+  agent:bob 2 tasks · first pass 1/1 (100%) · rework 0
+  agent unknown 1 tasks · first pass 1/1 (100%) · rework 0
+  model:m-1 2 tasks · first pass 1/2 (50%) · rework 1
+  model:m-2 1 tasks · first pass 0/1 (0%) · rework 1
+  model unknown 3 tasks · first pass 1/2 (50%) · rework 1
+reopened";
+    assert!(out.contains(want), "want {want} in:\n{out}");
+    let json = r.ok(&r.main, &["audit", "--json"]);
+    let want = "\"workers\":{\"tasks\":5,\"no_submit\":0,\"agents\":[\
+        {\"agent\":\"ann\",\"tasks\":3,\"judged\":3,\"first_pass\":1,\"rework\":3},\
+        {\"agent\":\"bob\",\"tasks\":2,\"judged\":1,\"first_pass\":1,\"rework\":0},\
+        {\"agent\":null,\"tasks\":1,\"judged\":1,\"first_pass\":1,\"rework\":0}],\
+        \"models\":[\
+        {\"model\":\"m-1\",\"tasks\":2,\"judged\":2,\"first_pass\":1,\"rework\":1},\
+        {\"model\":\"m-2\",\"tasks\":1,\"judged\":1,\"first_pass\":0,\"rework\":1},\
+        {\"model\":null,\"tasks\":3,\"judged\":2,\"first_pass\":1,\"rework\":1}]}";
+    assert!(json.contains(want), "want {want} in:\n{json}");
+
+    // A window counts the verdicts in it, and an accept in it is still not a
+    // first pass when the reject came before it.
+    let out = r.ok(&r.main, &["audit", "--since", "2026-01-01T05:00:00Z"]);
+    let has = |out: &str, want: &str| assert!(out.contains(want), "want {want} in:\n{out}");
+    has(&out, "workers 3 tasks\n");
+    has(
+        &out,
+        "  agent:ann 1 tasks · first pass 0/1 (0%) · rework 0\n",
+    );
+    has(
+        &out,
+        "  agent:bob 2 tasks · first pass 1/1 (100%) · rework 0\n",
+    );
+    // By commit: #2's accept is the last one before it, #3's the first in it.
+    let sha = r.git(&r.main, &["log", "--format=%H", "--grep=accept #2", "main"]);
+    let out = r.ok(&r.main, &["audit", "--since", &sha]);
+    has(
+        &out,
+        "  agent:bob 2 tasks · first pass 1/1 (100%) · rework 0\n",
+    );
+    assert!(!out.contains("agent:ann"), "{out}");
+}
+
+/// A round is what a verdict or a close ends, credited to its last submit: a
+/// correction is not a second one, a reopened task's next submit is, at the same
+/// commit too, and a close without review judges nobody.
+#[test]
+fn audit_credits_a_round_to_its_last_submit_and_a_reopen_starts_another() {
+    let r = Repo::new("audit-rounds");
+    let at = |h: u32| format!("2026-01-01T{h:02}:00:00Z");
+    for (id, b) in [(1, "w/1"), (2, "w/2"), (3, "w/3")] {
+        r.ok_at(&at(0), &["add", &format!("task {id}")]);
+        r.ok(&r.main, &["wt", "new", b]);
+        r.commit_in(&r.wt(b), &format!("f{id}"), "1\n");
+    }
+    let has = |want: &str| {
+        let out = r.ok(&r.main, &["audit"]);
+        assert!(out.contains(want), "want {want} in:\n{out}");
+    };
+    // #1: said to be ann's, corrected to bob's before the reject.
+    r.ok_at(&at(1), &["submit", "1", "w/1", "--agent", "ann"]);
+    r.ok_at(&at(2), &["submit", "1", "--agent", "bob"]);
+    r.ok_at(&at(3), &["reject", "1", "no"]);
+    has("workers 1 tasks\n  agent:bob 1 tasks · first pass 0/1 (0%) · rework 1\n  model unknown");
+    // #2: ann's accept, then reopened, submitted as it was by cat and sent back.
+    r.ok_at(&at(1), &["submit", "2", "w/2", "--agent", "ann"]);
+    r.ok_at(&at(2), &["accept", "2"]);
+    r.ok_at(&at(3), &["open", "2"]);
+    r.ok_at(&at(4), &["submit", "2", "w/2", "--agent", "cat"]);
+    r.ok_at(&at(5), &["reject", "2", "no"]);
+    has("  agent:ann 1 tasks · first pass 1/1 (100%) · rework 0\n");
+    has("  agent:cat 1 tasks · first pass 0/1 (0%) · rework 1\n");
+    // #3: closed without review, so submitted and never judged.
+    r.ok_at(&at(1), &["submit", "3", "w/3", "--agent", "dee"]);
+    r.ok_at(&at(2), &["done", "3", "--self"]);
+    let out = r.ok(&r.main, &["audit", "--full"]);
+    let want = "  agent:dee 1 tasks · first pass 0/0 · rework 0\n";
+    assert!(out.contains(want), "want {want} in:\n{out}");
+    // Off a terminal the named are capped, the unknown never.
+    r.ok_at(&at(6), &["open", "3"]);
+    r.ok_at(&at(7), &["submit", "3", "w/3"]);
+    let out = r.ok(&r.main, &["audit"]);
+    assert!(!out.contains("agent:dee"), "{out}");
+    has("  agent unknown 1 tasks · first pass 0/0 · rework 0\n  … 1 more (--full, --json)\n");
+}
+
+/// A task accepted with no submit on its refs, as every one was before review
+/// moved to them, is unknown rather than dropped, and no first pass: nothing
+/// says whether it was ever sent back.
+#[test]
+fn audit_counts_an_accept_with_no_submit_as_unknown_and_unjudged() {
+    let r = Repo::new("audit-unsubmitted");
+    r.ok(&r.main, &["add", "an old one"]);
+    let line = r.line(1);
+    let closed = format!("{} via:review", line.replace("[ ]", "[x]"));
+    std::fs::write(r.main.join("TASKS.md"), r.tasks().replace(&line, &closed)).unwrap();
+    r.git(
+        &r.main,
+        &["commit", "--no-verify", "-qam", "accepted by hand"],
+    );
+    let out = r.ok(&r.main, &["audit"]);
+    let want = "\
+workers 1 tasks · 1 accepted with no submit recorded: unknown, in no first-pass count
+  agent unknown 1 tasks · first pass 0/0 · rework 0
+  model unknown 1 tasks · first pass 0/0 · rework 0
+";
+    assert!(out.contains(want), "want {want} in:\n{out}");
+}
+
 #[test]
 fn audit_on_a_repository_with_no_history_is_an_empty_report() {
     let r = Repo::new("audit-empty");
