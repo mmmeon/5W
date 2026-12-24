@@ -1577,6 +1577,7 @@ pub struct Worktree {
     pub branch: Option<String>,
     /// Locked, or its directory gone (`prunable`): not ours to remove.
     pub held: bool,
+    pub locked: bool,
 }
 
 pub fn worktrees(dir: &Path) -> Res<Vec<Worktree>> {
@@ -1588,12 +1589,18 @@ pub fn worktrees(dir: &Path) -> Res<Vec<Worktree>> {
                 path: PathBuf::from(p),
                 branch: None,
                 held: false,
+                locked: false,
             });
         } else if let Some(b) = line.strip_prefix("branch refs/heads/")
             && let Some(w) = v.last_mut()
         {
             w.branch = Some(b.to_string());
-        } else if (line == "locked" || line.starts_with("locked ") || line.starts_with("prunable"))
+        } else if (line == "locked" || line.starts_with("locked "))
+            && let Some(w) = v.last_mut()
+        {
+            w.held = true;
+            w.locked = true;
+        } else if line.starts_with("prunable")
             && let Some(w) = v.last_mut()
         {
             w.held = true;
