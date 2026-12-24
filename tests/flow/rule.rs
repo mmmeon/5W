@@ -451,6 +451,49 @@ fn a_grant_needs_the_allowlist() {
     no(&r, "x", BY_RULE, "only with the repository allowlist");
 }
 
+/// #235: a path the owner granted, a directory in a checkout, swapped by a session there
+/// for a symlink to this repository.
+#[test]
+fn a_grant_whose_path_a_session_can_swap_lands_nothing() {
+    if !testable() {
+        return;
+    }
+    let (r, _) = submitted("rule-path", PASS, "");
+    let other = r.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    r.git(&other, &["init", "-q", "-b", "main"]);
+    let main = r.main.to_str().unwrap();
+    let list = || allowlist(&r, &[main, other.to_str().unwrap()]);
+    let granted_at = |p: &Path| {
+        let text = std::fs::read_to_string(grant_file(&r)).unwrap();
+        let line = format!("path = \"{main}\"");
+        assert!(text.contains(&line));
+        let text = text.replace(&line, &format!("path = \"{}\"", p.display()));
+        std::fs::write(grant_file(&r), text).unwrap();
+    };
+    ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
+    let before = trunk(&r);
+    std::os::unix::fs::symlink(&r.main, other.join("app")).unwrap();
+    list();
+    granted_at(&other.join("app"));
+    no(&r, "x", BY_RULE, "the grant repos.r counts for nothing: ");
+    // From this one's own checkout as well.
+    std::os::unix::fs::symlink(&r.main, r.main.join("self")).unwrap();
+    grant(&r, PASS, "");
+    list();
+    granted_at(&r.main.join("self"));
+    no(&r, "x", BY_RULE, "where a session can swap it");
+    std::fs::remove_file(r.main.join("self")).unwrap();
+    assert_eq!(trunk(&r), before);
+    // A link of the owner's, where no session writes, is the owner's word.
+    std::os::unix::fs::symlink(&r.main, r.root.join("owners")).unwrap();
+    grant(&r, PASS, "");
+    list();
+    granted_at(&r.root.join("owners"));
+    ok(&r, "x", BY_RULE);
+    assert_ne!(trunk(&r), before);
+}
+
 #[test]
 fn a_reject_that_cannot_be_recorded_is_refused() {
     if !testable() {
