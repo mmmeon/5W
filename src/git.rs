@@ -2274,6 +2274,8 @@ pub fn worktree_add_detached(dir: &Path, path: &Path, commit: &str) -> Res<()> {
             "worktree",
             "add",
             "--quiet",
+            // Over the record of one whose directory is gone.
+            "--force",
             "--detach",
             "--end-of-options",
             &path.to_string_lossy(),

@@ -25,7 +25,7 @@ or `TASKS.md` field. And in the second case nothing owned by the user is evidenc
 | Someone reviewed this commit and accepts it | a line `5w reviewed` wrote in the grant's `records` directory, naming the full commit | no: it cannot write there, only through 5w | yes: it can write the file |
 | The reviewer is not the author | the session id in 5w's own environment at submit and at review, both in the records. Every session that ever submitted the task counts as an author | only by using a second session (below) | yes |
 | The merged result passes | 5w merges, checks the merge out whole under `records` and runs the grant's `check` on it, now; then lands only that content | no, if `check` is a jail (below) | yes: it can edit the checkout while the check runs |
-| Nobody rejected it | a `rejected` record for the tip, or for any commit under it, refuses; `5w reject` fails if it cannot write one | no | yes |
+| Nobody rejected it | a `rejected` record for the tip refuses, as does another task's for a commit under it with no reviewed fix; `5w reject` fails if the grant names the repository and it cannot write one | no | yes |
 | Nothing else lands with it | the landed commit's files are compared with the checked ones, the queue files aside | no | no |
 
 **In a repository whose sessions are not sandboxed, the rule stops mistakes, not a session that sets
@@ -33,7 +33,7 @@ out to forge.** 5w's own repository is one today (`.claude/settings.local.json` 
 off). The rule gives away nothing new in either case: a session that can commit can already move
 the local `main` without 5w. What it adds is that 5w does not land unproved work, and that a landing
 5w did not make can be told apart: each one 5w makes is a `landed` line in the records. That line is
-written after reading the trunk back, and `using` before it, so a run that died shows.
+written after reading the trunk back, and `using` before it: a run that died, or a trunk rewound under it, leaves `using` alone.
 
 ## The check must be a jail
 
@@ -104,9 +104,9 @@ one day, and a check can name machines. A close without `by:rule` is an accept s
 reads `by:rule` as a word of the title and refuses the close, so the project's `requires` must be
 raised before a landing by rule is pushed.
 
-The landing is one commit. `5w accept --by-rule` prints how to undo it: revert that commit's code,
-then `5w reopen <id>`. The branch's own commits stay on `refs/5w/log/<id>`. The same commit does not
-land by rule again.
+The landing is one commit. `5w accept --by-rule` prints how to undo it: take that commit's code out,
+then `5w reopen <id>`. The branch's own commits stay on `refs/5w/log/<id>`. That review does not land
+it again: a new one, under a new task, can.
 
 ## Taken on recommendation, the owner can reverse
 

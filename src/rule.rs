@@ -176,15 +176,35 @@ fn parse(text: &str) -> Res<Vec<Grant>> {
     Ok(out)
 }
 
-/// The grant covering `repo`, by real path.
+/// The grant of `all` for `repo`, by real path.
+fn of(all: Vec<Grant>, repo: &Repo) -> Res<Option<Grant>> {
+    let here = std::fs::canonicalize(&repo.primary).map_err(|e| e.to_string())?;
+    Ok(all
+        .into_iter()
+        .find(|g| std::fs::canonicalize(&g.path).is_ok_and(|p| p == here)))
+}
+
+/// Whether the grant file names `repo`, whoever owns the file: what decides
+/// whether a repository is touched by it at all. An error: it cannot be read.
+fn named(repo: &Repo) -> Res<bool> {
+    let file = place().0;
+    match crate::util::read_capped(&file, crate::util::SMALL_CAP) {
+        Ok(t) => Ok(of(parse(&t)?, repo)?.is_some()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => bail!("{}: {e}", file.display()),
+    }
+}
+
+/// The grant covering `repo`, held to what a grant rests on.
 fn covering(repo: &Repo) -> Res<Option<Grant>> {
+    if matches!(named(repo), Ok(false)) {
+        return Ok(None);
+    }
     let Some(all) = grants()? else {
         return Ok(None);
     };
-    let here = std::fs::canonicalize(&repo.primary).map_err(|e| e.to_string())?;
-    let found = all
-        .into_iter()
-        .find(|g| std::fs::canonicalize(&g.path).is_ok_and(|p| p == here));
+    let here = &repo.primary;
+    let found = of(all, repo)?;
     // Unhardened, the trunk's `.5w.toml` picks where 5w makes worktrees: a
     // session could have it write files of a branch over the records.
     if found.is_some() && git::hardened().is_none() {
@@ -275,26 +295,29 @@ impl Grant {
             .collect()
     }
 
-    /// Every commit rejected under any task: a stacked branch carries its
-    /// parent's commits, and a parent's rejection is its child's.
-    fn rejects(&self) -> Res<Vec<(u64, String)>> {
+    /// A commit among `new` that a task other than `id` was rejected at, and
+    /// that task: a stacked branch carries its parent's commits. Not once a
+    /// fix of that task was reviewed and is in `new` too.
+    fn rejected_below(&self, id: u64, new: &[&str]) -> Res<Option<(u64, String)>> {
         let Some(d) = self.held()? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        let mut out = Vec::new();
         for e in std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))? {
             let name = e.map_err(|e| e.to_string())?.file_name();
-            let Some(id) = name.to_str().and_then(|n| n.parse::<u64>().ok()) else {
+            let Some(other) = name.to_str().and_then(|n| n.parse::<u64>().ok()) else {
                 continue;
             };
-            out.extend(
-                self.read(id)?
-                    .into_iter()
-                    .filter(|r| r.what == "rejected")
-                    .map(|r| (id, r.at)),
-            );
+            let last = self.read(other)?.into_iter().rfind(|r| {
+                matches!(r.what.as_str(), "rejected" | "reviewed") && new.contains(&r.at.as_str())
+            });
+            if let Some(r) = last
+                && other != id
+                && r.what == "rejected"
+            {
+                return Ok(Some((other, r.at)));
+            }
         }
-        Ok(out)
+        Ok(None)
     }
 
     /// Hold `id` for one run: a second waits for nothing and is refused.
@@ -352,8 +375,13 @@ pub fn submitted(repo: &Repo, id: u64, at: &str) {
 }
 
 /// `id` is sent back at `at`: that commit never lands by rule, whatever is
-/// written to its review ref later.
+/// written to its review ref later. A refusal where the grant names `repo` and
+/// the record fails; a grant file nobody can read stops no reject.
 pub fn rejected(repo: &Repo, id: u64, at: &str) -> Res<()> {
+    if let Err(e) = named(repo) {
+        eprintln!("note: #{id}: the rejection is not recorded for accept --by-rule ({e})");
+        return Ok(());
+    }
     note(repo, id, "rejected", at)
         .map_err(|e| format!("#{id} is not sent back, since its rejection cannot be recorded: {e}"))
 }
@@ -473,17 +501,20 @@ fn evidence(repo: &Repo, g: &Grant, id: u64) -> Res<(String, String)> {
         }
     }
     let new = git::rev_list(&repo.primary, &format!("{base}..{tip}"))?;
-    if let Some((by, at)) = g
-        .rejects()?
-        .into_iter()
-        .find(|(_, r)| *r == tip || new.lines().any(|c| c == r))
-    {
+    let new: Vec<&str> = new.lines().collect();
+    if let Some((by, at)) = g.rejected_below(id, &new)? {
         bail!(
-            "{b} holds {}, which was rejected at review of #{by}; a fix is a new commit",
+            "{b} holds {}, which #{by} was rejected at; #{by}'s fix is reviewed first",
             short(&at)
         );
     }
     let all = g.read(id)?;
+    if all.iter().any(|r| r.what == "rejected" && r.at == tip) {
+        bail!(
+            "#{id} was rejected at {}; a fix is a new commit",
+            short(&tip)
+        );
+    }
     // A review is good for one landing: the owner may have undone it since.
     if all
         .iter()
@@ -552,8 +583,10 @@ fn check(repo: &Repo, g: &Grant, id: u64, branch: &str, tip: &str) -> Res<String
     // Apart from the records. A run that was killed left its own here; `id` is
     // held, so whatever is there is no one's.
     let dir = g.made(".check")?.join(format!("{}-{id}", g.name));
+    let _ = git::worktree_remove(p, &dir);
     if dir.symlink_metadata().is_ok() {
-        git::worktree_remove(p, &dir)?;
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| format!("{} is in the way ({e}); remove it", dir.display()))?;
     }
     git::worktree_add_detached(p, &dir, &merged)?;
     let tree = Checkout { repo, dir };
@@ -645,22 +678,27 @@ pub fn accept(repo: &Repo, args: &[String]) -> Res<()> {
     // Read back what the trunk holds, not what ship says it did: it can land
     // the branch and then fail to remove its worktree.
     let Some(landed) = landing(repo, id, &before, &checked)? else {
-        g.write(id, "unused", &tip)?;
-        shipped?;
+        // The review is given back only when nothing can have landed: ship
+        // refused, and the trunk gained no code.
+        if let Err(e) = shipped {
+            let now = git::rev(p, &trunk).ok_or("cannot read the trunk")?;
+            if same_code(repo, &before, &now)? {
+                g.write(id, "unused", &tip)?;
+            }
+            return Err(e);
+        }
         bail!(
             "{0} does not read back as #{id} landed by rule; look at `git log {0}`",
             repo.trunk
         );
     };
     g.write(id, "landed", &landed)?;
-    let files: Vec<&str> = [repo.cfg.file.as_str(), repo.cfg.archive.as_str()]
-        .into_iter()
-        .filter(|f| git::has_file(p, &landed, f))
-        .collect();
+    // Not a revert: that conflicts once the queue has moved on.
     println!(
-        "rule: #{id} landed by rule on the local {}, not pushed. To undo it, on {0}: git revert --no-commit {before}..{landed} && git restore --staged --worktree --source=HEAD -- {} && git commit -m 'revert: #{id}' && {} reopen {id}",
+        "rule: #{id} landed by rule on the local {}, not pushed. To undo it, on {0}: git diff --no-ext-diff --no-textconv --binary --src-prefix=a/ --dst-prefix=b/ {before} {landed} -- . {} {} | git apply -R --index && git commit -m 'revert: #{id}' && {} reopen {id}",
         repo.trunk,
-        files.join(" "),
+        shell_word(&format!(":!{}", repo.cfg.file)),
+        shell_word(&format!(":!{}", repo.cfg.archive)),
         repo.cfg.cmd_tasks
     );
     shipped

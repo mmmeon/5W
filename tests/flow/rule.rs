@@ -114,6 +114,9 @@ fn a_reviewed_and_checked_task_lands_and_is_undone() {
     // The printed undo works as printed.
     let undo = out.split("on main: ").nth(1).unwrap().trim();
     let (git, reopen) = undo.rsplit_once(" && ").unwrap();
+    // The queue moved on since, next to the row.
+    r.ok(&r.main, &["add", "later work"]);
+    r.ok(&r.main, &["add", "more of it"]);
     let mut c = Command::new("sh");
     c.args(["-ec", git]).current_dir(&r.main);
     env(&mut c, &r.root);
@@ -211,6 +214,43 @@ fn a_rejected_commit_stays_rejected_when_submitted_again() {
     ok(&r, "author", &["submit", "1", "f/x"]);
     no(&r, "x", BY_RULE, "was rejected at");
     no(&r, "y", &["reviewed", "1", "--at", &at], "was rejected at");
+}
+
+#[test]
+fn a_fix_on_top_of_a_rejected_commit_lands() {
+    if !testable() {
+        return;
+    }
+    let (r, w) = submitted("rule-rework", PASS, "");
+    ok(&r, "y", &["reject", "1", "no"]);
+    r.commit_in(&w, "fix", "1\n");
+    ok(&r, "author", &["submit", "1", "f/x"]);
+    ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
+    ok(&r, "x", BY_RULE);
+    assert!(r.main.join("fix").exists());
+}
+
+#[test]
+fn a_grant_file_that_does_not_concern_this_repository_stops_no_reject() {
+    if !testable() {
+        return;
+    }
+    let (r, _) = submitted("rule-foreign", PASS, "");
+    let text = std::fs::read_to_string(grant_file(&r)).unwrap();
+    // Someone else's repository, in a file 5w would not trust.
+    let other = text.replace(&r.main.display().to_string(), "/nowhere");
+    std::fs::write(grant_file(&r), other).unwrap();
+    std::fs::set_permissions(grant_file(&r), std::fs::Permissions::from_mode(0o666)).unwrap();
+    let out = ok(&r, "y", &["reject", "1", "no"]);
+    assert!(!out.contains("note:"), "{out}");
+    // Naming this one, the same file does.
+    ok(&r, "author", &["submit", "1", "f/x"]);
+    std::fs::write(grant_file(&r), text).unwrap();
+    no(&r, "y", &["reject", "1", "no"], "is not sent back");
+    // Unreadable as a grant: said, and no more.
+    std::fs::write(grant_file(&r), "nonsense").unwrap();
+    let out = ok(&r, "y", &["reject", "1", "no"]);
+    assert!(out.contains("not recorded for accept --by-rule"), "{out}");
 }
 
 #[test]
@@ -408,7 +448,7 @@ fn a_rejected_parent_does_not_land_through_its_child() {
         &r,
         "x",
         &["accept", "--by-rule", "2"],
-        "rejected at review of #1",
+        "which #1 was rejected at",
     );
 }
 
@@ -443,23 +483,23 @@ fn a_landing_whose_cleanup_fails_is_still_recorded() {
     }
     let (r, _) = submitted("rule-cleanup", PASS, "");
     ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
-    // The check locks the worktree, which then cannot be removed.
-    grant(
-        &r,
-        &format!(
-            "/usr/bin/env git -C {} worktree lock {}",
-            r.main.display(),
-            r.wt("f/x").display()
-        ),
-        "",
-    );
+    // Locked once the trunk has moved, the worktree cannot be removed.
+    let hook = r.main.join(".git/hooks/post-merge");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ngit -C '{}' worktree lock '{}'\n", r.main.display(), r.wt("f/x").display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     let o = as_session(&r, "x", BY_RULE);
+    assert!(!o.status.success(), "{o:?}");
     let log = std::fs::read_to_string(r.root.join("records/r/1")).unwrap();
-    let out = String::from_utf8_lossy(&o.stdout);
-    let landed = r.line(1).contains("by:rule");
-    assert_eq!(landed, log.contains("\nlanded "), "{log}{out}");
-    assert_eq!(landed, out.contains("To undo it"), "{out}");
-    assert_eq!(!landed, log.contains("\nunused "), "{log}");
+    assert!(r.line(1).contains("by:rule"));
+    assert!(
+        log.contains("\nlanded ") && !log.contains("unused"),
+        "{log}"
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("To undo it"),
+        "{o:?}"
+    );
 }
 
 #[test]
@@ -481,6 +521,12 @@ fn a_killed_runs_checkout_is_cleared_and_a_live_one_refuses() {
     h.lock().unwrap();
     no(&r, "x", BY_RULE, "another accept --by-rule 1 is running");
     drop(h);
+    // Its directory gone, or git's record of it: either is cleared too.
+    std::fs::remove_dir_all(left).unwrap();
+    grant(&r, "/bin/false", "");
+    no(&r, "x", BY_RULE, "the check exited 1");
+    std::fs::create_dir_all(Path::new(left).join("junk")).unwrap();
+    grant(&r, PASS, "");
     ok(&r, "x", BY_RULE);
     assert_eq!(r.git(&r.main, &["worktree", "list"]).lines().count(), 1);
 }

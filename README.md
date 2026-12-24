@@ -425,9 +425,10 @@ it and nobody else can write it; no variable moves it. 5w prints it and never in
 should not run a binary your sessions may be able to replace. Which session submitted and which
 reviewed comes from the environment variable `session_env` names, written by 5w to the directory
 `records` names (and only while the allowlist, `~/.config/5w/repos`, lists the repository), never from the review refs or the queue, which any session can write. Every session
-that ever submitted the task counts as its author. A commit rejected under any task never lands by
-rule, in its own branch or in one stacked on it; nor does a branch that moved after its submit, nor
-one commit twice, so what the owner undid stays undone. 5w then merges the branch into the trunk, checks
+that ever submitted the task counts as its author. A rejected commit never lands by rule, nor
+does a branch stacked on it before the fix is reviewed, nor one that moved after its submit. A
+review is good for one landing, so what the owner undid stays undone: it takes a new commit, or a
+new task, and a new review. 5w then merges the branch into the trunk, checks
 the merge out under `records`, runs `check` there (`{dir}` is its path), and lands only the files
 that passed: new code on the trunk meanwhile refuses, queue commits do not.
 
