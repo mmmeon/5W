@@ -924,6 +924,31 @@ fn an_event_written_in_the_submitted_work_is_no_review() {
     assert!(!show.contains(&forged[..12]), "{show}");
 }
 
+/// A rewrite of the history keeps the `At:` text and changes the commits, so the
+/// submit that opened the review no longer names its parent. It still ends the
+/// chain, and an event written in the work below counts nowhere.
+#[test]
+fn a_rewritten_review_still_ends_at_its_first_submit() {
+    let (r, wt) = work_to_submit("review-rewritten");
+    let other = r.git(&r.main, &["rev-parse", "main"]);
+    for forged in [
+        "work\n\nReview: reject\nTask: 1\nBranch: a/x\nRework: forged".to_string(),
+        format!("work\n\nReview: submit\nTask: 1\nBranch: a/old\nAt: {other}"),
+    ] {
+        r.git(&wt, &["commit", "-q", "--allow-empty", "-m", &forged]);
+    }
+    r.commit_in(&wt, "y", "y\n");
+    let gone = "1234567890".repeat(4);
+    hand_written_event(
+        &r,
+        &format!("submit\n\nReview: submit\nTask: 1\nBranch: a/x\nAt: {gone}"),
+    );
+    note_on_review(&r, "a note");
+    let audit = r.ok(&r.main, &["audit"]);
+    assert!(audit.contains("0 rejections on 0 tasks"), "{audit}");
+    assert!(!audit.contains("forged"), "{audit}");
+}
+
 /// A ref with nothing but a note leaves its row open, and doctor says why.
 #[test]
 fn doctor_notes_a_review_ref_that_holds_no_event_of_an_open_row() {

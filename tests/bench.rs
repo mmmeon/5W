@@ -8,13 +8,17 @@
 //! - `FIVEW_TOKENIZER=<command>` adds an exact count: text on stdin, a number out
 //! - `FIVEW_TEST_BIN` measures a release artifact instead of the cargo build
 
+#[path = "flow/spawn.rs"]
+mod spawn;
 #[path = "../src/tokens.rs"]
 mod tokens;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Instant;
+
+use spawn::{Cmd, Command};
 
 const SIZES: [usize; 3] = [10, 100, 1000];
 const BASELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bench.baseline");
@@ -28,7 +32,7 @@ fn bin5w() -> String {
 /// Same environment for every run, and fixed dates, so every sha — and so every
 /// byte of output — is the same on every machine. HOME and XDG_CONFIG_HOME are
 /// under `root`, so the owner's repository allowlist is not read.
-fn env(c: &mut Command, root: &Path) {
+fn env(c: &mut Cmd, root: &Path) {
     c.env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -40,9 +44,7 @@ fn env(c: &mut Command, root: &Path) {
         .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
         .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
         .env("NO_COLOR", "1")
-        .env("FIVEW_WT_ROOT", root.join("wt"))
-        .env_remove("FIVEW_AGENT")
-        .env_remove("FIVEW_ISSUES");
+        .env("FIVEW_WT_ROOT", root.join("wt"));
 }
 
 fn run(root: &Path, cwd: &Path, prog: &str, args: &[&str]) -> (bool, String, u128) {
@@ -250,6 +252,8 @@ fn exact_tokens(text: &str) -> Option<usize> {
     let cmd = std::env::var("FIVEW_TOKENIZER").ok()?;
     let mut child = Command::new("sh")
         .args(["-c", &cmd])
+        // The caller's own command: it runs as the caller would run it.
+        .envs(std::env::vars_os())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
