@@ -1767,12 +1767,22 @@ pub fn worktrees(dir: &Path) -> Res<Vec<Worktree>> {
 fn one_line_paths(common: &Path) -> Res<()> {
     use std::os::unix::ffi::OsStrExt;
     let dir = common.join("worktrees");
-    let unread = |p: &Path, e: std::io::Error| unreadable(p, &e);
+    let unread = |p: &Path, e: std::io::Error| {
+        format!(
+            "cannot read the worktree record {}, and this git cannot list a path with a newline in it — make it readable, or use git 2.36 or later",
+            unreadable(p, &e)
+        )
+    };
     let Some(rd) = absent(std::fs::read_dir(&dir)).map_err(|e| unread(&dir, e))? else {
         return Ok(());
     };
     for e in rd {
-        let gd = e.map_err(|e| unread(&dir, e))?.path();
+        let e = e.map_err(|e| unread(&dir, e))?;
+        // A stray file there is no record: git skips it.
+        if e.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let gd = e.path();
         let at = gitdir_line(&gd).map_err(|e| unread(&gd.join("gitdir"), e))?;
         let Some(at) = at.filter(|at| at.contains(&b'\n')) else {
             continue;
