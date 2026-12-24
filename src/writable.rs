@@ -50,11 +50,11 @@ impl Why {
             Why::Unwritable(p) => format!("{} cannot be written", p.display()),
             Why::Locked(p) => format!(
                 "{} exists — another git process holds the config lock",
-                p.display()
+                git::esc_path(p)
             ),
             Why::Placeholder(p) => format!(
                 "{} is a sandbox's placeholder, not git's lock, and git cannot write the config while it is there",
-                p.display()
+                git::esc_path(p)
             ),
             Why::Mounted(m) => format!(
                 "{} is a mount point, and removing the worktree would delete through it: unmount it (`umount {}`)",
@@ -90,9 +90,9 @@ impl Why {
                 "{clause}; run `{rerun}` once it is gone, or `rm {}` if it is stale (no git process running)",
                 crate::util::shell_path(p)
             ),
-            Why::Placeholder(_) => {
-                format!("{clause}; run `{rerun}` once no sandboxed session runs in this repository")
-            }
+            Why::Placeholder(_) => format!(
+                "{clause}; run `{rerun}` once no sandboxed session runs in this repository (if it is still there then, it was left behind and can go)"
+            ),
             Why::Mounted(_) => format!("{clause}, or run `{rerun}` where it is not mounted"),
         }
     }
@@ -173,7 +173,7 @@ pub fn removal_blocker(wt: &Path) -> Option<Why> {
 /// this), and where it did not exist an empty file with no write bit is made on
 /// the disk to mount over, which stays while the sandboxed session runs: from
 /// outside, a `Placeholder`. Any other is `Locked`: git's own lock its owner can
-/// write, also with `core.sharedRepository` (git refuses a value that says
+/// write (but for a moment under a umask that denies it), also with `core.sharedRepository` (git refuses a value that says
 /// otherwise) and once it takes the mode of `config`, which git does not
 /// rewrite unless it can write it.
 pub fn config_lock(common: &Path) -> Option<Why> {
@@ -197,7 +197,7 @@ pub fn config_lock_note(common: &Path) -> Option<String> {
             "`rm {}` if it is stale (no git process running)",
             crate::util::shell_path(p)
         ),
-        _ => "run what writes the config once no sandboxed session runs in this repository".into(),
+        _ => "run what writes the config once no sandboxed session runs in this repository (if it is still there then, it was left behind and can go)".into(),
     };
     Some(format!("{}; {fix}", why.clause()))
 }
