@@ -201,6 +201,49 @@ fn update_files_says_which_refspec_a_read_only_config_did_not_take() {
     assert!(out.contains("updated remote.origin.fetch"), "{out}");
 }
 
+/// #249: where the config cannot be written, a note whose fix is a git config command
+/// says that the owner runs it; elsewhere it names the command alone.
+#[test]
+fn doctor_says_who_runs_a_git_config_fix_where_the_config_is_read_only() {
+    let r = Repo::new("roconfigfix");
+    r.git(&r.main, &["remote", "add", "origin", "/nowhere"]);
+    // s/c on top of s/b, both recorded on the trunk.
+    r.ok(&r.main, &["wt", "new", "s/b"]);
+    r.commit_in(&r.wt("s/b"), "f", "1\n");
+    r.ok(&r.main, &["wt", "new", "s/c"]);
+    r.git(&r.wt("s/c"), &["reset", "-q", "--hard", "s/b"]);
+    r.commit_in(&r.wt("s/c"), "g", "1\n");
+    r.git(
+        &r.main,
+        &["config", "--unset-all", "remote.origin.fetch", "5w"],
+    );
+    let fixes = ["reads open here — ", "records main as its parent — "]
+        .into_iter()
+        .zip([
+            "`git config --add remote.origin.fetch \"+refs/5w/*:refs/5w/*\"`",
+            "`git config git-town-branch.s/c.parent s/b`",
+        ]);
+    let check = |owner: bool| {
+        let doc = r.ok(&r.main, &["doctor"]);
+        for (note, cmd) in fixes.clone() {
+            let want = match owner {
+                true => format!(
+                    "{note}the owner runs {cmd} outside the sandbox (.git/config cannot be written here)"
+                ),
+                false => format!("{note}{cmd}"),
+            };
+            assert!(doc.contains(&want), "{want}\n{doc}");
+        }
+    };
+    check(false);
+    std::fs::create_dir(r.main.join(".git/config.lock")).unwrap();
+    check(true);
+    std::fs::remove_dir(r.main.join(".git/config.lock")).unwrap();
+    // Another git's lock is soon gone: the command is as good as ever.
+    std::fs::write(r.main.join(".git/config.lock"), "").unwrap();
+    check(false);
+}
+
 /// A stale hook in a `core.hooksPath` shared read-only from outside the
 /// repository cannot be written from anywhere a caller can go: it is left with
 /// a note, and PROTOCOL.md and the pin are refreshed all the same.
