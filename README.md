@@ -443,10 +443,12 @@ staged row (`checkout fixed: #1 matches main`), or moving a peer's staged row in
 where a rename from there is refused, as across bind mounts) before the commit and renamed into place after it, the archive first, so a moved row is never in neither: one that
 cannot be written (a directory in its place) refuses with nothing committed, and an archive in a
 directory the checkout lacks creates it. A queue or archive the trunk tracks as a symlink refuses
-every queue command, reads too (read through, a link shows whatever it points at), naming the `git rm` and copy that put the file in its place (or, when the link names a
-file that is not a queue, a checkout of `TASKS.md` alone from before the first-parent commit that set the link, so a merge
-that took the link from a side branch restores the trunk's own rows; by hand when that commit has no
-parent), and lint flags a commit
+every queue command, reads too (read through, a link shows whatever it points at), naming the git
+commands that put the file in its place, with the content the trunk tracks where the link leads
+(rows not committed there stay there). When that is not a queue, or no file the trunk tracks (one
+outside the checkout, in `.git` or ignored), they are instead a checkout of `TASKS.md` alone from
+before the first-parent commit that set the link, so a merge that took the link from a side branch
+restores the trunk's own rows; by hand when that commit's parent has no such file. Lint flags a commit
 that makes either a symlink or points one elsewhere: a retargeted link would aim
 queue writes at another file. A commit that turns such a link back into a file is linted against the
 file as the first-parent history last held it, not the link's empty reading, so a restore that drops
@@ -1751,7 +1753,7 @@ through one in the file's place: 5w would print what it read there (as rows, as 
 `no match for`), and that may be a file its caller cannot read. Each must be a regular file in real
 directories; a file the owner keeps elsewhere on purpose and links in is refused in one line naming
 the fix: for the queue or archive the `rm` and `git checkout` (or, for a link the trunk tracks, the
-`git rm` and copy) above, for the others the link's `rm` and, where the trunk has the file, a `git
+git commands) above, for the others the link's `rm` and, where the trunk has the file, a `git
 checkout` of it from there — never a copy through the link, which would bring what it points at
 into the checkout. The directories on the way are checked once, before the read, so a directory
 swapped for a link during the run is still followed. A FIFO or device in place of

@@ -1390,11 +1390,35 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
     };
     let to = git::blob(&repo.primary, &blob)?;
     let at = normalize(&Path::new(name).parent().unwrap_or(Path::new("")).join(&to));
-    let (git_c, name_p) = in_checkout(checkout, name);
+    let (git_c, _) = in_checkout(checkout, name);
     let name_w = shell_word(name);
     let trunk = &repo.trunk;
-    if at.extension().is_none_or(|e| e != "md") {
-        // Copying a source file over the queue would not restore it; the queue
+    let named = tracked_target(repo, checkout, old, &at);
+    // A queue by its content too: `README.md` is one the trunk tracks as well.
+    let is_queue = |blob: &str| {
+        git::blob(&repo.primary, blob).is_ok_and(|t| {
+            !queue::parse(&t).is_empty()
+                || t.lines()
+                    .any(|l| l == repo.cfg.open_section || l == repo.cfg.done_section)
+        })
+    };
+    let queue = named
+        .as_ref()
+        .filter(|(p, blob)| Path::new(p).extension().is_some_and(|e| e == "md") && is_queue(blob));
+    // With no checkout of the trunk, the commands would act on another branch.
+    let place = match checkout {
+        Some(_) => String::new(),
+        None => format!(" at the top of a checkout of {trunk}"),
+    };
+    let Some((from, blob)) = queue else {
+        let shown = crate::util::shown(&at.to_string_lossy(), 120);
+        let what = match named {
+            Some(_) => "not a queue file".to_string(),
+            None => format!("which is no file {trunk} tracks"),
+        };
+        // Copying a source file over the queue would not restore it, and copying
+        // one the trunk does not track would commit whatever the link's author
+        // named (a file outside, `.git/config`, an ignored one); the queue
         // file as it was before the commit that set this link does, and only it.
         // First parent: a merge that took the link from a side branch is where
         // the trunk's own queue ends, not the side commit, whose parent predates
@@ -1406,27 +1430,50 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
             && entry(repo, &before, name).is_some_and(|(m, _)| m != "120000" && m != "040000");
         if !restorable {
             bail!(
-                "{name} is a symlink on {trunk} to {}, not a queue file, and no commit before it holds the file; replace the link with the queue file by hand and commit",
-                crate::util::shown(&at.to_string_lossy(), 120)
+                "{name} is a symlink on {trunk} to {shown}, {what}, and the commit before the one that set it does not hold the file; replace the link with the queue file by hand and commit"
             )
         }
         bail!(
-            "{name} is a symlink on {trunk} to {}, not a queue file; restore the file from before {by}, which set the link (`{git_c} checkout {before} -- {name_w}`), and commit",
-            crate::util::shown(&at.to_string_lossy(), 120)
+            "{name} is a symlink on {trunk} to {shown}, {what}; restore the file from before {by}, which set the link (`{git_c} checkout {before} -- {name_w}`{place}), and commit — rows added since are not in it"
         )
-    }
-    // A copy, not `git mv`: the commit then touches the queue file alone, as lint
-    // asks of a queue edit; the file the link named can go in a commit of its own.
-    // The link's text is the committer's: quoted so a control character in it
-    // prints escaped (`$'…'`), never raw.
-    let at_p = shell_word(&match checkout {
-        Some(w) => w.join(&at).to_string_lossy().into_owned(),
-        None => at.to_string_lossy().into_owned(),
-    });
-    let fix = format!("{git_c} rm -q {name_w} && cp {at_p} {name_p} && {git_c} add {name_w}");
+    };
+    // The blob the trunk tracks, not a copy of the working file, which can be
+    // changed into a link to anywhere before the fix is run. Not `git mv`: the
+    // commit then touches the queue file alone, as lint asks of a queue edit; the
+    // file the link named can go in a commit of its own.
+    let fix = format!(
+        "{git_c} update-index --cacheinfo 100644,{blob},{name_w} && {git_c} checkout -- {name_w}"
+    );
     bail!(
-        "{name} is a symlink on {trunk}; replace it with the file (`{fix}`) and commit — 5w edits the queue file itself"
+        "{name} is a symlink on {trunk} to {}; replace it with the file as {trunk} has it (`{fix}`{place}) and commit — 5w edits the queue file itself",
+        crate::util::shown(from, 120)
     )
+}
+
+/// The regular file the trunk tracks (`old`) that `at`, a tracked link's target
+/// from the top of the checkout, leads to, and its blob: as named, else where
+/// the checkout's own links take it. None for anything else, so a file outside
+/// the checkout, in `.git` or untracked is never offered as the queue.
+fn tracked_target(
+    repo: &Repo,
+    checkout: Option<&Path>,
+    old: &str,
+    at: &Path,
+) -> Option<(String, String)> {
+    let tracked = |rel: &Path| {
+        let rel = rel.to_str().filter(|r| !r.is_empty())?;
+        let (mode, blob) = entry(repo, old, rel)?;
+        mode.starts_with("100").then(|| (rel.to_string(), blob))
+    };
+    let top = checkout.unwrap_or(&repo.primary);
+    let path = normalize(&top.join(at));
+    if let Some(t) = path.strip_prefix(top).ok().and_then(tracked) {
+        return Some(t);
+    }
+    // Another branch's links say nothing of where the trunk's lead.
+    checkout?;
+    let real = fs::canonicalize(top).ok()?;
+    tracked(resolve(&path)?.strip_prefix(real).ok()?)
 }
 
 /// Refuse a queue write where the trunk checkout holds `name` as a symlink the
