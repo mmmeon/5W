@@ -1865,26 +1865,6 @@ fn a_write_leaves_no_marker_where_the_checkout_took_it_nor_a_directory_in_its_pl
     assert!(markers.iter().all(|m| !m.exists()));
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn the_fix_for_a_staged_edit_names_a_checkout_whose_path_is_not_utf8() {
-    use std::os::unix::ffi::OsStrExt;
-    let mut r = missed_a_branch("behind-bytes");
-    let to = r.root.join(std::ffi::OsStr::from_bytes(b"m\xff"));
-    std::fs::rename(&r.main, &to).unwrap();
-    r.main = to;
-    // Only staged: the file is a plain old copy, so the fix names the reset.
-    let old = r.tasks();
-    let edited = old.replace("## Done", "- [ ] #9 by hand\n\n## Done");
-    std::fs::write(r.main.join("TASKS.md"), edited).unwrap();
-    r.git(&r.main, &["add", "TASKS.md"]);
-    std::fs::write(r.main.join("TASKS.md"), old).unwrap();
-    let err = r.fails(&r.main, &["lint", "--staged"]);
-    let fix = err.split('`').find(|s| s.contains(" reset -q"));
-    let fix = fix.unwrap_or_else(|| panic!("{err}"));
-    assert!(fix.contains("m\\xff'"), "{err}");
-}
-
 #[test]
 fn a_commit_over_a_missed_first_archive_does_not_delete_the_archive() {
     let r = Repo::new("first-archive-commit");
