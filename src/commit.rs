@@ -783,7 +783,7 @@ fn hooks(repo: &Repo, top: &Path) -> Res<bool> {
             }
         }
         bail!(
-            "the {kind} hook {} is not 5w's; 5w commit runs no hook and will not skip one, so the owner commits, or removes it",
+            "the {kind} hook {} is not 5w's, or is where whoever commits may change it; 5w commit runs no hook and will not skip one, so the owner commits, or removes it",
             git::esc_path(&path)
         );
     }
