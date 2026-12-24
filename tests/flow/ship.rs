@@ -2177,15 +2177,11 @@ fn run_the_named(r: &Repo, out: &str) -> Vec<String> {
     cmds
 }
 
-/// #220: with the worktree's directory or `.git` file gone there is nowhere to finish or abort
+/// #220: with the worktree's directory gone there is nowhere to finish or abort
 /// the rebase: what is left of it is pruned, after an unlock if it is locked.
 #[test]
 fn ship_names_the_prune_for_a_rebase_in_a_worktree_that_is_gone() {
-    for (name, locked, whole) in [
-        ("busygone", false, true),
-        ("busygonegit", false, false),
-        ("busygonelocked", true, true),
-    ] {
+    for (name, locked) in [("busygone", false), ("busygonelocked", true)] {
         let (r, wt) = branch_in_a_worktree(name);
         // A path the shell splits, unless it is quoted.
         let moved = r.root.join("a worktree");
@@ -2204,10 +2200,7 @@ fn ship_names_the_prune_for_a_rebase_in_a_worktree_that_is_gone() {
         if locked {
             r.git(&r.main, &["worktree", "lock", at.to_str().unwrap()]);
         }
-        match whole {
-            true => std::fs::remove_dir_all(&wt).unwrap(),
-            false => std::fs::remove_file(wt.join(".git")).unwrap(),
-        }
+        std::fs::remove_dir_all(&wt).unwrap();
         let trunk = r.git(&r.main, &["rev-parse", "main"]);
         let out = r.refuses(&r.main, &["ship", "s/p"]);
         assert!(out.contains("s/p is mid-rebase in "), "{out}");
@@ -2222,6 +2215,26 @@ fn ship_names_the_prune_for_a_rebase_in_a_worktree_that_is_gone() {
         r.ok(&r.main, &["ship", "s/p"]);
         assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
     }
+}
+
+/// #220: where only the worktree's `.git` file is gone, the rebase can still be
+/// saved: the refusal names the repair, not a prune that would drop it.
+#[test]
+fn ship_names_the_repair_for_a_busy_worktree_that_lost_its_git_file() {
+    let (r, wt) = branch_in_a_worktree("busygonegit");
+    stop_a_rebase(&r, &wt);
+    r.commit_in(&wt, "during.txt", "kept");
+    let during = r.git(&wt, &["rev-parse", "HEAD"]);
+    std::fs::remove_file(wt.join(".git")).unwrap();
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let out = r.refuses(&r.main, &["ship", "s/p"]);
+    assert!(out.contains("`git worktree repair`, then finish"), "{out}");
+    assert!(!out.contains("prune"), "{out}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    r.git(&r.main, &["worktree", "repair"]);
+    assert_eq!(r.git(&wt, &["rev-parse", "HEAD"]), during);
+    r.git(&wt, &["rebase", "--abort"]);
+    r.ok(&r.main, &["ship", "s/p"]);
 }
 
 /// #220: `worktree.useRelativePaths` records the worktree relative to its admin
