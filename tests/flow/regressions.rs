@@ -264,7 +264,7 @@ fn placeholder(at: std::path::PathBuf) {
     std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o444)).unwrap();
 }
 
-/// A branch `f/a` with a commit, where git ignores `.claude/` whole and `.mcp.json`.
+/// A branch `f/a` with a commit, where git ignores `.claude/` and `.mcp.json`.
 fn ignoring_claude(name: &str) -> (Repo, std::path::PathBuf) {
     let r = Repo::new(name);
     r.commit_in(&r.main, ".gitignore", ".claude/\n.mcp.json\n");
@@ -305,13 +305,45 @@ fn sandbox_placeholders_stop_no_submit_ship_or_removal_and_are_counted() {
     let out = r.ok(&r.main, &["wt", "rm", "f/b"]);
     assert!(out.contains("4 sandbox placeholders went with it"), "{out}");
     r.ok(&r.main, &["wt", "new", "f/c"]);
-    placeholder(r.wt("f/c").join("sub/.vscode"));
+    let wt = r.wt("f/c");
+    placeholder(wt.join("sub/.vscode"));
     let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
     assert!(out.contains("1 sandbox placeholder went with"), "{out}");
-    assert!(!r.wt("f/c").exists());
+    assert!(!wt.exists());
 }
 
-/// Each of the three conditions counts, and a `.claude/` ignored whole is looked into.
+/// `commit --all` leaves placeholders out and one named is committed; a rebase git will
+/// not begin over one is not called a conflict.
+#[test]
+fn sandbox_placeholders_stay_out_of_commit_all_and_a_rebase_they_block_says_so() {
+    let (r, wt) = ignoring_claude("placeholdercommit");
+    placeholder(wt.join(".bashrc"));
+    placeholder(wt.join("a b/.zshrc"));
+    let err = r.refuses(&wt, &["commit", "-m", "none", "--all"]);
+    assert!(err.contains("nothing to commit"), "{err}");
+    std::fs::write(wt.join("y"), "y\n").unwrap();
+    let out = r.ok(&wt, &["commit", "-m", "more", "--all"]);
+    assert!(out.contains("2 sandbox placeholders left out"), "{out}");
+    assert_eq!(
+        r.git(&wt, &["show", "--format=", "--name-only", "HEAD"]),
+        "y"
+    );
+
+    r.commit_in(&r.main, ".bashrc", "real\n");
+    let tip = r.git(&wt, &["rev-parse", "HEAD"]);
+    let err = r.refuses(&r.main, &["ship", "f/a", "--sync"]);
+    assert!(
+        err.contains("did not start in ") && err.contains(".bashrc") && !err.contains("conflicts"),
+        "{err}"
+    );
+    assert_eq!(r.git(&wt, &["rev-parse", "HEAD"]), tip);
+
+    r.ok(&wt, &["commit", "-m", "named", "--", "a b/.zshrc"]);
+    let out = r.ok(&r.main, &["wt", "rm", "f/a"]);
+    assert!(out.contains("1 sandbox placeholder went with it"), "{out}");
+}
+
+/// Each of the three conditions counts.
 #[test]
 fn what_is_not_quite_a_sandbox_placeholder_still_refuses() {
     use std::os::unix::fs::PermissionsExt;

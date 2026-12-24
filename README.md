@@ -1593,9 +1593,9 @@ untracked file. Where the path did not exist it makes an empty file there to mou
 killed session leaves behind. The same checks, ship's for gitignored files too, pass over such a
 **placeholder**: a plain file of no bytes and mode 0444 at a name Claude Code's sandbox protects, in
 any directory. All three, or it is a file like any other. `submit` and a removal say how many there
-were; `status` only leaves them out of `dirty`. They go with a worktree that is removed. 5w deletes
-none elsewhere: one that a running sandbox uses is part of its write protection, and `claude doctor`
-names those left behind.
+were, submodules' own apart; `status` only leaves them out of `dirty`, and `commit --all` leaves
+them out of the commit. They go with a worktree that is removed. 5w deletes none elsewhere: one that
+a running sandbox uses is part of its write protection, and `claude doctor` names those left behind.
 
 Stacking records the parent in git-town's own config keys, so `git town sync` and friends work on
 these branches when git-town is installed, and nothing requires it when it is not. `5w wt setup`

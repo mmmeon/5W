@@ -222,8 +222,17 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
 
     // Each wanted path as 5w itself reads it: the entry it gets in the index.
     let mut new: BTreeMap<Vec<u8>, Option<(String, String)>> = BTreeMap::new();
+    let mut passed = 0;
     for path in &entries {
         if !wanted(path) {
+            continue;
+        }
+        // Named, it is committed as any file is.
+        if named.is_none()
+            && !index.contains_key(path)
+            && git::placeholder(&top.join(OsStr::from_bytes(path)))
+        {
+            passed += 1;
             continue;
         }
         if path.ends_with(b"/") {
@@ -349,6 +358,9 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         crate::util::short(&commit),
         git::esc_text(subject)
     );
+    if let Some(s) = git::say_placeholders(passed) {
+        println!("commit: {s} left out");
+    }
     Ok(())
 }
 
