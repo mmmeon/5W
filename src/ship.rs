@@ -25,7 +25,7 @@ use crate::bail;
 use crate::git;
 use crate::queue::{self, State};
 use crate::store::Repo;
-use crate::util::{Res, shell_path, shell_word, short};
+use crate::util::{Res, shell_word, short};
 use crate::wt;
 use std::collections::HashSet;
 
@@ -434,7 +434,10 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         // Nothing can be finished in a directory that is gone, only pruned.
         if !dir.exists() {
             let unlock = match admin.join("locked").exists() {
-                true => format!("`git worktree unlock {}` then ", shell_path(dir)),
+                true => format!(
+                    "`git worktree unlock {}` then ",
+                    crate::util::shell_path(dir)
+                ),
                 false => String::new(),
             };
             bail!(
