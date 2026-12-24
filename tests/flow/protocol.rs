@@ -1669,6 +1669,32 @@ fn a_missed_first_archive_reads_each_row_once_and_the_next_write_catches_it_up()
 }
 
 #[test]
+fn an_archived_row_reworded_in_a_checkout_that_missed_it_is_read_once() {
+    let r = Repo::new("first-archive-reworded");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    r.lands_behind(&r.main, &["archive"]);
+    std::fs::remove_file(r.main.join(".git/index.lock")).unwrap();
+    let t = r.tasks().replace("#1 first", "#1 first, reworded");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+
+    // Main has #1 in the archive, the checkout its own #1 in the queue.
+    let out = r.ok(&r.main, &["ready"]);
+    assert!(out.contains("(differs on #1)"), "{out}");
+    r.ok(&r.main, &["add", "third"]);
+    let out = r.ok(&r.main, &["ready"]);
+    assert!(
+        out.contains("#3 third") && out.contains("(differs on #1)"),
+        "{out}"
+    );
+    assert!(r.tasks().contains("#1 first, reworded"), "{}", r.tasks());
+    let main = |f: &str| r.git(&r.main, &["show", &format!("main:{f}")]);
+    assert!(!main("TASKS.md").contains("#1 first") && main("DONE.md").contains("#1 first"));
+}
+
+#[test]
 fn a_commit_over_a_missed_first_archive_does_not_delete_the_archive() {
     let r = Repo::new("first-archive-commit");
     r.ok(&r.main, &["add", "first"]);
@@ -1894,6 +1920,67 @@ fn a_row_staged_over_a_missed_archive_keeps_the_hook_refusing() {
 }
 
 #[test]
+fn a_write_over_a_staged_row_keeps_the_marker_of_the_archive_the_index_missed() {
+    let r = Repo::new("missed-archive-staged-write");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    r.ok(&r.main, &["archive"]);
+    r.ok(&r.main, &["done", "2", "--self"]);
+    r.ok(&r.main, &["hook", "install"]);
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    r.lands_behind(&r.main, &["archive"]);
+    std::fs::remove_file(r.main.join(".git/index.lock")).unwrap();
+    let tasks = r
+        .tasks()
+        .replace("## Open\n\n", "## Open\n\n- [ ] #3 third\n");
+    std::fs::write(r.main.join("TASKS.md"), tasks).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+
+    // The write updates the index, on top of what is staged: #2 is still in its
+    // queue, so the marker stands and the hook still reads it as the miss.
+    r.ok(&r.main, &["add", "fourth"]);
+    let staged = r.git(&r.main, &["show", ":TASKS.md"]);
+    assert!(
+        staged.contains("#2 second") && staged.contains("#4 fourth"),
+        "{staged}"
+    );
+    assert!(r.main.join(".git/5w-missed-main").exists());
+    let mut c = Command::new("git");
+    c.args(["commit", "-qm", "wip"]).current_dir(&r.main);
+    env(&mut c, &r.root);
+    let o = c.output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{err}");
+    assert!(
+        err.contains("#2: archived in DONE.md, back in TASKS.md")
+            && err.contains("missed a commit to main"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_older_queue_staged_on_purpose_is_not_undone_by_a_write() {
+    let r = Repo::new("queue-staged-back");
+    for i in 1..=17 {
+        r.ok(&r.main, &["add", &format!("task {i}")]);
+    }
+    r.git(&r.main, &["checkout", "-q", "main~15", "--", "TASKS.md"]);
+    assert!(!r.tasks().contains("#17 "), "{}", r.tasks());
+
+    let out = r.ok(&r.main, &["add", "last"]);
+    assert!(!out.contains("caught up"), "{out}");
+    let staged = r.git(&r.main, &["show", ":TASKS.md"]);
+    for t in [r.tasks(), staged] {
+        assert!(t.contains("#18 last") && !t.contains("#17 "), "{t}");
+    }
+    assert!(
+        r.git(&r.main, &["show", "main:TASKS.md"])
+            .contains("#17 task 17")
+    );
+}
+
+#[test]
 fn a_checkout_index_update_that_fails_changes_neither_queue_entry() {
     let r = Repo::new("index-both-or-neither");
     r.ok(&r.main, &["add", "first"]);
@@ -2009,7 +2096,7 @@ fn catching_the_checkout_up_leaves_a_row_edited_there_by_hand() {
 
     let out = r.ok(&r.main, &["add", "second"]);
     assert!(
-        out.contains("has its own #1") && !out.contains("caught up"),
+        out.contains("differs on #1") && !out.contains("caught up"),
         "{out}"
     );
     // The index takes the trunk's #1; the working file keeps the hand edit.
@@ -2237,20 +2324,20 @@ fn a_hand_added_row_that_took_a_missed_id_is_named_until_it_is_settled() {
 
     let out = r.ok(&r.main, &["ready"]);
     assert!(
-        out.contains("#2 mine") && out.contains("(has its own #2)"),
+        out.contains("#2 mine") && out.contains("(differs on #2)"),
         "{out}"
     );
     let out = r.ok(&r.main, &["doctor"]);
     assert!(
-        out.contains("(has its own #2)") && out.contains("settle #2 by hand"),
+        out.contains("(differs on #2)") && out.contains("settle #2 by hand"),
         "{out}"
     );
     // A write settles nothing: said again, and still marked.
     let out = r.ok(&r.main, &["set", "2", "level", "1"]);
-    assert!(out.contains("(has its own #2)"), "{out}");
+    assert!(out.contains("(differs on #2)"), "{out}");
     assert!(marker.exists() && r.tasks().contains("#2 mine"));
     r.ok(&r.main, &["add", "third"]);
-    assert!(r.ok(&r.main, &["ready"]).contains("(has its own #2)"));
+    assert!(r.ok(&r.main, &["ready"]).contains("(differs on #2)"));
 
     r.git(&r.main, &["checkout", "-q", "main", "--", "TASKS.md"]);
     assert!(!r.ok(&r.main, &["ready"]).contains("behind"));
@@ -2273,7 +2360,7 @@ fn a_row_reworded_by_hand_that_missed_a_commit_is_named_where_a_submit_reads_it(
     std::fs::write(r.main.join("TASKS.md"), t).unwrap();
     let out = r.fails(&wt, &["submit", "1"]);
     assert!(
-        out.contains("s/old") && out.contains("(has its own #1)"),
+        out.contains("s/old") && out.contains("(differs on #1)"),
         "{out}"
     );
 }

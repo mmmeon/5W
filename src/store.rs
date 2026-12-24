@@ -637,7 +637,7 @@ impl Repo {
         }
         if let Some(w) = checkout {
             let here = crate::util::read_in(&w, name, crate::util::QUEUE_CAP, Some(&self.trunk))?;
-            if let Some(st) = stand(self, &w, Side::Files, false)? {
+            if let Some(st) = stand(self, &w, Side::Files, 0)? {
                 let archive = name != self.cfg.file;
                 if st.edited() {
                     st.say_behind(self);
@@ -1062,7 +1062,7 @@ fn in_checkout(checkout: Option<&Path>, name: &str) -> (String, String) {
 fn catch_up(repo: &Repo, w: &Path, old: &str, q: &mut Copies, a: &mut Copies) -> Res<()> {
     if q.staged_blob == q.old_blob && a.staged_blob == a.old_blob {
         clear(repo, Side::Index);
-    } else if let Some(st) = stand(repo, w, Side::Index, true)?.filter(|st| !st.edited()) {
+    } else if let Some(st) = stand(repo, w, Side::Index, RECENT)?.filter(|st| !st.edited()) {
         st.mark_from_here(repo, Side::Index, old);
         // Marked before the index moves, which is what tells of the files too
         // where no marker does.
@@ -1087,7 +1087,7 @@ fn catch_up(repo: &Repo, w: &Path, old: &str, q: &mut Copies, a: &mut Copies) ->
     if !marked(repo, Side::Files) {
         return Ok(());
     }
-    let Some(st) = stand(repo, w, Side::Files, false)? else {
+    let Some(st) = stand(repo, w, Side::Files, 0)? else {
         clear(repo, Side::Files);
         return Ok(());
     };
@@ -1258,7 +1258,7 @@ fn clear(repo: &Repo, side: Side) {
 
 /// Whether a marker is left over: the checkout has caught up with it.
 fn left_over(repo: &Repo, w: &Path, side: Side) -> bool {
-    marked(repo, side) && matches!(stand(repo, w, side, false), Ok(None))
+    marked(repo, side) && matches!(stand(repo, w, side, 0), Ok(None))
 }
 
 /// Whether `doctor` has a left-over marker to note.
@@ -1289,10 +1289,14 @@ pub fn missed_marker_fix(repo: &Repo) -> Option<String> {
     behind(repo, false).filter(|b| b.index).map(|b| b.remedy)
 }
 
-/// How many of the trunk's commits are read for a copy no marker tells of (left
-/// behind by an older 5w, or by a run killed before it wrote one), or whose
-/// marker cannot be used.
+/// How many of the trunk's commits `doctor` reads for a copy no marker tells of (left
+/// behind by an older 5w, or by a run killed before it wrote one), and
+/// every command for one whose marker cannot be used.
 const DEEP: usize = 1000;
+
+/// The same for a write, which undoes what it takes for an old copy: the tip and
+/// ten before it. An index further back was put there on purpose.
+const RECENT: usize = 11;
 
 /// Which of the trunk's versions a copy in the checkout is.
 enum Place {
@@ -1313,6 +1317,8 @@ struct Stand {
     at: [Place; 2],
     /// Where a file is edited, both as the last of `revs` has them.
     before: [String; 2],
+    /// Where a file is edited, the queue as the copy has it.
+    queue: String,
     /// Where a file is edited, the rows missed that it has as they were before.
     lacks: Vec<u64>,
     /// And those it has otherwise than either: edited there, changed on the trunk.
@@ -1320,15 +1326,18 @@ struct Stand {
 }
 
 /// How the checkout's copy on `side` is behind the trunk; `None` where it is
-/// not, or nothing tells. Without a marker only `deep` looks.
+/// not, or nothing tells. Without a marker, `unmarked` of the trunk's commits are
+/// looked through.
 ///
 /// A copy is behind where a file is, byte for byte, one of the trunk's earlier
 /// versions, or, edited by hand, reads a row the missed commits changed
 /// otherwise than the tip does. Nothing off the trunk's own history counts.
-fn stand(repo: &Repo, w: &Path, side: Side, deep: bool) -> Res<Option<Stand>> {
-    if !deep && !marked(repo, side) {
-        return Ok(None);
-    }
+fn stand(repo: &Repo, w: &Path, side: Side, unmarked: usize) -> Res<Option<Stand>> {
+    let depth = match marked(repo, side) {
+        true => DEEP,
+        false if unmarked == 0 => return Ok(None),
+        false => unmarked,
+    };
     let Some(tip) = git::rev(&repo.primary, &format!("refs/heads/{}", repo.trunk)) else {
         return Ok(None);
     };
@@ -1363,7 +1372,7 @@ fn stand(repo: &Repo, w: &Path, side: Side, deep: bool) -> Res<Option<Stand>> {
             revs.extend(versions(repo, from, 1, names)?);
             revs
         }
-        None => versions(repo, &tip, DEEP, names)?,
+        None => versions(repo, &tip, depth, names)?,
     };
     // The index's entries move together, so they are one commit's or edited; the
     // files are renamed into place one by one.
@@ -1384,6 +1393,7 @@ fn stand(repo: &Repo, w: &Path, side: Side, deep: bool) -> Res<Option<Stand>> {
         revs,
         at,
         before: Default::default(),
+        queue: String::new(),
         lacks: Vec::new(),
         conflicts: Vec::new(),
     };
@@ -1416,6 +1426,7 @@ fn stand(repo: &Repo, w: &Path, side: Side, deep: bool) -> Res<Option<Stand>> {
         }
     }
     st.before = before;
+    st.queue = texts[0].take().unwrap_or_default();
     let behind = !st.lacks.is_empty() || !st.conflicts.is_empty();
     Ok(behind.then_some(st))
 }
@@ -1465,8 +1476,9 @@ impl Stand {
     /// read as in both.
     fn archive_beside(&self, text: &str) -> String {
         let mut d = Doc::new(text);
-        let queue = Doc::new(&self.before[0]);
-        d.take(|t| self.lacks.contains(&t.id) && queue.block(t.id).is_some());
+        let queue = Doc::new(&self.queue);
+        let missed = |id| self.lacks.contains(&id) || self.conflicts.contains(&id);
+        d.take(|t| missed(t.id) && queue.block(t.id).is_some());
         d.text()
     }
 
@@ -1536,7 +1548,7 @@ impl Stand {
             notes.push(format!("lacks {trunk}'s {}", rows(&self.lacks)));
         }
         if !self.conflicts.is_empty() {
-            notes.push(format!("has its own {}", rows(&self.conflicts)));
+            notes.push(format!("differs on {}", rows(&self.conflicts)));
         }
         format!(
             "{}{} {} behind {trunk} in {}{}",
@@ -1608,8 +1620,9 @@ pub fn behind(repo: &Repo, deep: bool) -> Option<Behind> {
         return None;
     }
     let w = repo.trunk_checkout().ok()??;
-    let files = stand(repo, &w, Side::Files, deep).ok()?;
-    let index = stand(repo, &w, Side::Index, deep).ok()?;
+    let unmarked = if deep { DEEP } else { 0 };
+    let files = stand(repo, &w, Side::Files, unmarked).ok()?;
+    let index = stand(repo, &w, Side::Index, unmarked).ok()?;
     let what = files.as_ref().or(index.as_ref())?.says(repo);
     // A write catches up an index with nothing of its own staged.
     let staged = index.as_ref().is_some_and(Stand::edited);
@@ -2314,7 +2327,10 @@ fn write(
                 landed(e);
                 return Ok(());
             }
-            clear(repo, Side::Index);
+            // What was staged by hand can still lack the rows missed.
+            if left_over(repo, w, Side::Index) {
+                clear(repo, Side::Index);
+            }
             match pending.finish() {
                 Ok(()) if left_over(repo, w, Side::Files) => clear(repo, Side::Files),
                 Ok(()) => {}
