@@ -140,6 +140,13 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   From the review of #231, 2026-12-24, by reading; on main before it. all_logs() in src/review.rs gives an empty map (or, for the second read of #231, the short one) when a git call fails, and rejected_and_moved() in src/ship.rs then sees no rejection. With require_task off, ship goes on as "no task references"; with it on, ship refuses anyway. The other readers fail closed: submit, reject, accept --by-rule and lint.
   Fix: all_logs returns Res; ship refuses on an error, naming the ref it could not read; audit keeps going and says so.
   Acceptance: a test with a review ref whose commit object is missing; the ship is refused, the trunk unchanged; fails without the fix.
+- [ ] #241 Leftovers of a checkout that is behind: archive can put a row in DONE.md twice @queue !2 needs:230 from:#230
+  and the fix for a staged hand row does not apply
+  From the last review of #230 (3e69982), 2026-12-24. No row is lost in any of these.
+  (1) The first archive is missed and the archived #1 is reworded by hand in TASKS.md: after a write, DONE.md has the trunk's #1, and 5w archive then moves the reworded one in beside it (seen). By reading, every queue command then refuses on duplicate ids until a line is deleted by hand; main refuses from the first read there. doctor suggests that archive itself. Fix: archive does not take a closed row whose id that copy's archive already holds, and names it as one to settle (src/tasks.rs, the archive op).
+  (2) A hand row is staged and the index is behind (an edit made while index.lock was held): the printed git apply does not apply (seen), and no write heals the index, so doctor stays at exit 1. Fix in behind() (src/store.rs): for an edited index name a 5w write while the files are behind, then git add of the queue and archive once they have caught up.
+  (3) Low: a run killed between the commit and the marker, then another edit: the checkout lacks the row and doctor says ok; main too. Writing the marker before update_ref closes it. A directory at the marker path survives every write. README: 5w-missed-<trunk> now stays while the staged copy lacks missed rows.
+  Acceptance: a test for (1) and for (2), running the printed commands, each failing without the fix.
 
 ## Done
 
