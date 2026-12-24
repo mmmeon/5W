@@ -82,6 +82,7 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   Setup: ~/.config/5w/repos lists main, and also ~/a, the owner's own symlink to main/vendor/n. The caller, who writes main's checkout, replaces main/vendor/n with a symlink to a repository of theirs. 5w then runs in that unlisted repository, hardened. Cause: only the entry's real path marks it as lying inside another entry (src/git.rs listed()), and the caller can change where it leads.
   Fix: judge an entry inside another by every path its symlinks pass through, not only by where they end now; an entry any step of which lies in another entry's territory admits nothing. Keep the allowlist no more permissive than it is.
   Acceptance: a test, failing without the fix, that makes the swap and finds 5w refused in the unlisted repository; an owner's symlink that passes through no listed checkout still admits. The README's allowlist section says what is judged.
+  Confirmed 2026-12-24 by a second run in the main session, on a binary built from main's source at 27dd50d, with scratch repositories and a scratch config. With main and ~/a listed, the unlisted repository and main/vendor/n are both refused before the swap; after main/vendor/n is replaced by a symlink to the unlisted repository, 5w ls prints that repository's queue, run from it directly, through main/vendor/n and through ~/a. Control: with main alone listed, the unlisted repository is refused.
 
 ## Done
 
