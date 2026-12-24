@@ -992,6 +992,7 @@ fn hardened_no_command_writes_a_ref_reflog_or_object_through_a_symlink() {
         r.commit_in(&r.wt("s/a"), "a", "a\n");
         r.commit_in(&r.wt("s/b"), "b", "b\n");
         r.ok(&r.main, &["submit", "1", "s/a"]);
+        let kept = [r.wt("s/a"), r.wt("s/empty")];
         harden(&r);
         let outside = r.root.join("outside");
         link_dir(&r, rel, &outside);
@@ -1013,9 +1014,15 @@ fn hardened_no_command_writes_a_ref_reflog_or_object_through_a_symlink() {
             );
             assert_eq!(contents(&outside), before, "{rel} {args:?}");
         }
-        assert!(r.wt("s/a").exists() && r.wt("s/empty").exists());
-        // Reads go on, and unlinked everything works again.
-        r.ok(&r.main, &["ready"]);
+        assert!(kept.iter().all(|w| w.exists()));
+        // A read is refused where a FIFO behind the link would hang it; and
+        // unlinked everything works again.
+        if rel.starts_with("objects") {
+            r.ok(&r.main, &["ready"]);
+        } else {
+            let err = r.refuses(&r.main, &["ready"]);
+            assert!(err.contains("is a symlink"), "{err}");
+        }
         std::fs::remove_file(r.main.join(".git").join(rel)).unwrap();
         copy_dir(&outside, &r.main.join(".git").join(rel));
         r.ok(&r.main, &["add", "three"]);
@@ -1126,6 +1133,110 @@ fn hardened_a_fifo_among_the_refs_is_refused_not_waited_on() {
             );
         }
     }
+}
+
+/// A link git reads through hides a FIFO as well as a bare one does, and a
+/// status waits on one in a rebase's state.
+#[test]
+fn hardened_a_fifo_behind_a_link_or_in_a_rebases_state_is_refused() {
+    for (rel, name) in [
+        ("objects/info", "alternates"),
+        ("info", "exclude"),
+        ("rebase-merge", "head-name"),
+    ] {
+        for linked in [true, false] {
+            let r = Repo::new(&format!("hard-hidden-fifo-{name}-{linked}"));
+            harden(&r);
+            let at = r.main.join(".git").join(rel);
+            let dir = if linked {
+                r.root.join("outside")
+            } else {
+                at.clone()
+            };
+            if linked {
+                let _ = std::fs::remove_dir_all(&at);
+                std::fs::create_dir(&dir).unwrap();
+                std::os::unix::fs::symlink(&dir, &at).unwrap();
+            } else {
+                std::fs::create_dir_all(&dir).unwrap();
+            }
+            let _ = std::fs::remove_file(dir.join(name));
+            mkfifo(&dir.join(name));
+            for args in [&["ready"][..], &["doctor"]] {
+                let o = r.cli_within(10, &r.main, args);
+                let err = String::from_utf8_lossy(&o.stderr).into_owned();
+                assert!(
+                    !o.status.success() && err.contains(&format!(".git/{rel}")),
+                    "{rel} {linked} {args:?}: {err}"
+                );
+            }
+        }
+    }
+}
+
+/// An editor's lock link, and an owner's link to a file git only reads.
+#[test]
+fn hardened_a_link_git_does_not_write_through_refuses_nothing_it_need_not() {
+    let r = Repo::new("hard-harmless-link");
+    harden(&r);
+    let git = r.main.join(".git");
+    std::os::unix::fs::symlink("me@host.1:2", git.join(".#COMMIT_EDITMSG")).unwrap();
+    std::os::unix::fs::symlink(r.root.join("shared"), git.join("rr-cache")).unwrap();
+    r.ok(&r.main, &["add", "one"]);
+    let mine = r.root.join("exclude");
+    std::fs::write(&mine, "x\n").unwrap();
+    let _ = std::fs::remove_file(git.join("info/exclude"));
+    std::fs::create_dir_all(git.join("info")).unwrap();
+    std::os::unix::fs::symlink(&mine, git.join("info/exclude")).unwrap();
+    r.ok(&r.main, &["ready"]);
+    let err = r.refuses(&r.main, &["add", "two"]);
+    assert!(err.contains("info/exclude is a symlink"), "{err}");
+}
+
+/// A directory `rr-cache` turns rerere on, and a conflicting rebase writes the
+/// branch's text to a file in it whose name can be worked out beforehand.
+#[test]
+fn hardened_a_rebase_records_no_conflict_through_a_link_in_rr_cache() {
+    let r = Repo::new("hard-rerere");
+    r.commit_in(&r.main, "f", "base\n");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.commit_in(&r.wt("s/a"), "f", "theirs\n");
+    r.ok(&r.main, &["submit", "1", "s/a"]);
+    r.commit_in(&r.main, "f", "mine\n");
+    harden(&r);
+    // The conflict's id, from a clone where rerere records it.
+    let clone = r.root.join("clone");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            r.main.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    r.git(&clone, &["config", "rerere.enabled", "true"]);
+    r.git(&clone, &["checkout", "-q", "s/a"]);
+    let mut c = Command::new("git");
+    c.args(["rebase", "origin/main"]).current_dir(&clone);
+    env(&mut c, &r.root);
+    assert!(!c.output().unwrap().status.success());
+    let known = std::fs::read_dir(clone.join(".git/rr-cache")).unwrap();
+    let known = known.map(|e| e.unwrap().path()).next().unwrap();
+    let ours = r
+        .main
+        .join(".git/rr-cache")
+        .join(known.file_name().unwrap());
+    std::fs::create_dir_all(&ours).unwrap();
+    std::fs::copy(known.join("preimage"), ours.join("preimage")).unwrap();
+    std::fs::write(ours.join("postimage"), "x\n").unwrap();
+    let outside = r.root.join("outside");
+    std::fs::write(&outside, "owner\n").unwrap();
+    std::os::unix::fs::symlink(&outside, ours.join("thisimage")).unwrap();
+    let err = r.fails(&r.main, &["ship", "s/a", "--sync", "--force"]);
+    assert!(err.contains("conflicts"), "{err}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "owner\n");
 }
 
 /// The pre-commit check `5w commit` runs judges the index it commits, not one
