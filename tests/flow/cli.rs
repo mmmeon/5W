@@ -387,12 +387,16 @@ fn ci_judges_a_branch_named_like_a_help_flag() {
     let edited = format!("{}- [ ] #9 mine\n", r.tasks());
     r.commit_in(&r.main, "TASKS.md", &edited);
     r.git(&r.main, &["checkout", "-q", "main"]);
-    for name in ["c/x", "--help", "-h", "help"] {
+    for name in ["c/x", "--help", "-h", "help", "--no-color"] {
         let args = ["ci", "--base", &base, "--head", "c/x", "--branch", name];
         let err = String::from_utf8_lossy(&r.cli(&r.main, &args).stderr).to_string();
         assert!(!r.cli(&r.main, &args).status.success(), "{name} passed");
         assert!(err.contains("queue edits go on main"), "{name}: {err}");
+        // Judged as that branch, not as a range nobody named.
+        assert!(!err.contains("finding(s) — range"), "{name}: {err}");
     }
+    let err = r.refuses(&r.main, &["ci", "--head", "c/x", "--branch"]);
+    assert!(err.contains("--branch needs a value"), "{err}");
     let help = r.ok(&r.main, &["ci", "--base", &base, "--help"]);
     assert_eq!(help, r.ok(&r.main, &["ci", "--help"]));
 }

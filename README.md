@@ -1129,7 +1129,7 @@ The queue is read by agents, so every read is priced in tokens.
   start with `--`.
 - **Colour only for a person:** styling is off when stdout is not a terminal, under `NO_COLOR` or
   `TERM=dumb`, and with `--no-color`. That flag is global — any command, any position — except where
-  it is text: a `--body`, `--expected` or `-m` value, `reject`'s reason and `report`'s text once
+  it is text: a `--body`, `--expected` or `-m` value, any value of a `ci` flag, `reject`'s reason and `report`'s text once
   they begin, and anything after `--`.
   A refusal (`5w: <error>`) is red by the same rules, judged on stderr: coloured only when stderr is
   a terminal, byte-identical otherwise.
