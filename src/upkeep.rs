@@ -291,15 +291,83 @@ impl HookAt {
             .map(|e| format!("the {kind} hook is left as it is: {e}"))
     }
 
-    /// The hook's text, None when there is none or it cannot be judged safely.
-    pub fn read(&self) -> Option<String> {
-        match self.root {
-            Some(_) => self
-                .judge()
-                .ok()
-                .and_then(|()| crate::util::read_nofollow(&self.real()).ok()),
-            None => fs::read_to_string(&self.path).ok(),
+    /// The hook's bytes, None only when there is none: one that is there and
+    /// cannot be read (or is not a regular file) is refused, as it may be
+    /// somebody else's. The owner's link is followed; a FIFO is not waited on.
+    pub fn read(&self) -> Res<Option<Vec<u8>>> {
+        use std::io::Read;
+        self.judge()?;
+        let p = self.path.display();
+        let rm = || crate::util::shell_word(&self.path.to_string_lossy());
+        let cannot = |e: std::io::Error| {
+            format!("cannot read {p}: {e} — 5w leaves it as it is; make it readable, or remove it")
+        };
+        match fs::metadata(self.real()) {
+            Ok(m) if m.is_dir() => {
+                bail!(
+                    "{p} is a directory, not a regular file — remove it (`rm -r {}`)",
+                    rm()
+                )
+            }
+            Ok(m) if !m.is_file() => {
+                bail!(
+                    "{p} is not a regular file (a FIFO or device?) — remove it (`rm {}`)",
+                    rm()
+                )
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(cannot(e)),
         }
+        let f = crate::util::open_nofollow(&self.target()?).map_err(cannot)?;
+        if !f.metadata().map_err(cannot)?.is_file() {
+            bail!("{p} is not a regular file — remove it (`rm {}`)", rm());
+        }
+        let cap = crate::util::FILE_CAP;
+        let mut b = Vec::new();
+        f.take(cap + 1).read_to_end(&mut b).map_err(cannot)?;
+        if b.len() as u64 > cap {
+            bail!(
+                "{p} is larger than the {} MB 5w reads of it, so is not one it wrote — call 5w from it, or move it aside",
+                cap >> 20
+            );
+        }
+        Ok(Some(b))
+    }
+
+    /// Whether these bytes are a hook 5w wrote: whatever else is in them.
+    pub fn ours(text: &[u8]) -> bool {
+        text.windows(HOOK_MARK.len())
+            .any(|w| w == HOOK_MARK.as_bytes())
+    }
+
+    /// The file the hook is: `real`, and in the owner's place what a link
+    /// there leads to, one that does not exist yet included.
+    fn target(&self) -> Res<PathBuf> {
+        let mut at = self.real();
+        if self.root.is_some() {
+            return Ok(at);
+        }
+        for _ in 0..40 {
+            let Ok(to) = fs::read_link(&at) else {
+                return Ok(at);
+            };
+            at = at.parent().unwrap_or(Path::new("/")).join(to);
+        }
+        bail!("{} is a loop of symlinks", self.path.display())
+    }
+
+    /// What `write` needs: the hook itself, so one made read-only is refused,
+    /// and the folder its new file is made in and renamed within.
+    pub fn write_parts(&self) -> Vec<crate::writable::Part> {
+        use crate::writable::Part;
+        let mut parts = vec![Part::Path(self.path.clone())];
+        if let Ok(t) = self.target()
+            && let Some(d) = t.parent()
+        {
+            parts.push(Part::Path(d.to_path_buf()));
+        }
+        parts
     }
 
     /// `mode` with execute wherever it gives read, and for the owner: git asks
@@ -349,22 +417,36 @@ impl HookAt {
         })
     }
 
-    /// Write `script` as the hook, executable. In a checkout judged first and
-    /// written by `util::write_file_mode`; the owner's directory as a plain
-    /// write, through a link there.
+    /// Write `script` as the hook, executable: a new file beside it, renamed
+    /// over it, so a write cut short (a full disk) leaves what was there, not
+    /// an empty hook. In a checkout judged first; the owner's link stays, and
+    /// what it points at is replaced.
     pub fn write(&self, script: &str) -> Res<()> {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         self.judge()?;
-        let real = self.real();
-        if let Some(d) = real.parent() {
+        if let Some(d) = self.real().parent() {
             fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
-        if self.root.is_some() {
-            return crate::util::write_file_mode(&real, script, Some(0o755));
-        }
-        fs::write(&self.path, script).map_err(|e| e.to_string())?;
-        fs::set_permissions(&self.path, fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())
+        let target = self.target()?;
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        let new = target.with_file_name(format!(".{name}.5w-{}", std::process::id()));
+        // One left by a killed run of the same pid; `create_new` follows no link.
+        let _ = fs::remove_file(&new);
+        let done = crate::util::write_options()
+            .create_new(true)
+            .mode(0o755)
+            .open(&new)
+            .and_then(|mut f| {
+                f.write_all(script.as_bytes())?;
+                f.set_permissions(fs::Permissions::from_mode(0o755))?;
+                f.sync_all()?;
+                fs::rename(&new, &target)
+            });
+        done.map_err(|e| {
+            let _ = fs::remove_file(&new);
+            format!("cannot write {}: {e}", self.path.display())
+        })
     }
 }
 
@@ -400,12 +482,18 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
     }
     let hooks = hooks_of(repo)?;
     for (kind, hook) in &hooks {
-        if let Some(t) = hook.read()
-            && t.contains(HOOK_MARK)
-            && t != hook_script(repo, kind)
-        {
+        let Some(t) = our_text(hook) else {
+            continue;
+        };
+        if t != hook_script(repo, kind).as_bytes() {
             out.push(format!(
                 "the {kind} hook is from an older 5w — `5w update-files` refreshes it"
+            ));
+        }
+        if !hook.is_executable() {
+            out.push(format!(
+                "the {kind} hook {} is not executable for everyone who can read it, and git skips it for whoever cannot run it — `5w hook install {kind}`",
+                hook.path.display()
             ));
         }
     }
@@ -432,14 +520,18 @@ fn hooks_of(repo: &Repo) -> Res<Vec<(&'static str, HookAt)>> {
         .collect()
 }
 
-/// The hooks 5w installed that differ from this version's: what `update-files`
-/// rewrites, with where each is.
+/// The text of a hook 5w installed, None for anything else there.
+fn our_text(hook: &HookAt) -> Option<Vec<u8>> {
+    hook.read().ok().flatten().filter(|t| HookAt::ours(t))
+}
+
+/// The hooks 5w installed that differ from this version's, or that git would
+/// skip as not executable: what `update-files` mends, with where each is.
 fn stale_hooks(repo: &Repo) -> Res<Vec<(&'static str, HookAt)>> {
     let mut out = Vec::new();
     for (kind, hook) in hooks_of(repo)? {
-        if let Some(t) = hook.read()
-            && t.contains(HOOK_MARK)
-            && t != hook_script(repo, kind)
+        if let Some(t) = our_text(&hook)
+            && (t != hook_script(repo, kind).as_bytes() || !hook.is_executable())
         {
             out.push((kind, hook));
         }
@@ -447,16 +539,24 @@ fn stale_hooks(repo: &Repo) -> Res<Vec<(&'static str, HookAt)>> {
     Ok(out)
 }
 
+/// Whether a hook of ours is another version's text, to be written anew.
+fn outdated(repo: &Repo, kind: &str, hook: &HookAt) -> bool {
+    our_text(hook).is_some_and(|t| t != hook_script(repo, kind).as_bytes())
+}
+
 /// A hook in a `core.hooksPath` outside the repository, which cannot be
 /// written here: no checkout or git directory holds it, so no other place
 /// to run `update-files` writes it either (a directory shared read-only).
-fn shared_read_only(repo: &Repo, hook: &HookAt) -> bool {
+fn shared_read_only(repo: &Repo, kind: &str, hook: &HookAt) -> bool {
     let common = repo.common.canonicalize().unwrap_or(repo.common.clone());
     let at = hook.path.canonicalize().unwrap_or(hook.path.clone());
-    hook.root.is_none()
-        && !at.starts_with(&common)
-        && crate::writable::unwritable(repo, &[crate::writable::Part::Path(hook.path.clone())])
-            .is_some()
+    hook.root.is_none() && !at.starts_with(&common) && {
+        let parts = match outdated(repo, kind, hook) {
+            true => hook.write_parts(),
+            false => vec![crate::writable::Part::Path(hook.path.clone())],
+        };
+        crate::writable::unwritable(repo, &parts).is_some()
+    }
 }
 
 /// `5w update-files [--pin] [--force]`: rewrite what 5w installed, in the
@@ -505,12 +605,16 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
     // never committed, and the files this run refreshes are not held up by it.
     let (hooks, shared): (Vec<_>, Vec<_>) = stale_hooks(repo)?
         .into_iter()
-        .partition(|(_, h)| !shared_read_only(repo, h));
+        .partition(|(k, h)| !shared_read_only(repo, k, h));
     let mut notes: Vec<String> = shared
         .iter()
         .map(|(kind, h)| {
+            let why = match outdated(repo, kind, h) {
+                true => "is from an older 5w",
+                false => "is not executable",
+            };
             format!(
-                "the {kind} hook {} is from an older 5w and cannot be written here: left as it is; whoever can write it runs `{}`",
+                "the {kind} hook {} {why} and cannot be written here: left as it is; whoever can write it runs `{}`",
                 h.path.display(),
                 crate::writable::command_line(
                     &repo.cfg.cmd_tasks,
@@ -519,10 +623,10 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
             )
         })
         .collect();
-    let parts: Vec<_> = hooks
-        .iter()
-        .map(|(_, h)| crate::writable::Part::Path(h.path.clone()))
-        .collect();
+    // Only a new text is a write: a mode alone is the owner's to change.
+    let (rewrite, chmod): (Vec<_>, Vec<_>) =
+        hooks.into_iter().partition(|(k, h)| outdated(repo, k, h));
+    let parts: Vec<_> = rewrite.iter().flat_map(|(_, h)| h.write_parts()).collect();
     // It writes into this worktree: the rerun goes there first.
     let rerun = format!(
         "{} && {}",
@@ -530,6 +634,11 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
         crate::writable::command_line(&format!("{} update-files", repo.cfg.cmd_tasks), args)
     );
     crate::writable::require(repo, &parts, &rerun)?;
+    // Before any file is written, as one that cannot be changed refuses.
+    for (kind, hook) in chmod {
+        hook.make_executable()?;
+        changed.push(format!("{kind} hook"));
+    }
     if stale {
         crate::util::write_file(&proto, &want)?;
         changed.push("PROTOCOL.md".to_string());
@@ -594,8 +703,8 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
     }
     // One in a checkout behind a symlink is not read, so not known as ours
     // (`stale_hooks`): left as it is.
-    for (kind, _) in hooks {
-        HookAt::new(repo, kind)?.write(&hook_script(repo, kind))?;
+    for (kind, hook) in rewrite {
+        hook.write(&hook_script(repo, kind))?;
         changed.push(format!("{kind} hook"));
     }
 
