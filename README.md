@@ -821,7 +821,9 @@ Hand edits are checked, not trusted:
   `hook install` writes only where there is no hook or 5w's own: a hook it cannot read, a FIFO or a
   directory is refused, and any other hook, text or not, is left as it is. The new hook is written
   beside the old one and renamed over it, so an install cut short leaves what was there. `doctor`
-  notes a 5w hook that is not executable, which git skips; `update-files` and `hook install` mend it.
+  notes a 5w hook that is not executable, which git skips, and one it cannot read; `update-files` and
+  `hook install` mend the former. A hook holding 5w's mark (`# installed by 5w`) is 5w's and is
+  replaced whole, so a check of your own belongs in another file.
 - **A hook's environment.** git runs a hook with `GIT_DIR` set in a linked worktree and
   `GIT_INDEX_FILE` set for every commit — for `git commit -a` or `git commit <path>` a temporary
   index holding what is being committed. `lint --staged` reads that index. Every other git call 5w
@@ -1737,7 +1739,8 @@ A project using 5W drifts in three places, and each is covered:
   CI, is one reviewed line.
 - **Files 5W installed.** PROTOCOL.md and the hooks carry the version that wrote them.
   `5w doctor` notes a stale or hand-edited copy and a pin older than the running binary;
-  `5w update-files` rewrites them in the worktree you stand in (hooks in place), and `--pin` raises
+  `5w update-files` rewrites them in the worktree you stand in (a hook where it is, by a new file
+  renamed over it), and `--pin` raises
   `requires` — left uncommitted, to review like any change. It also sets `+refs/5w/*:refs/5w/*` on
   any remote missing it, as `init` does: local like the hooks, needing no commit, and without it
   this clone reads every submitted task as open. Where `.git/config` does not take it (read-only,
