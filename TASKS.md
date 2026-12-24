@@ -117,6 +117,9 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   From the review of #183, 2026-12-24; on main before it, reproduced by the reviewer. git worktree list shows a worktree mid-rebase as detached, so ship's worktree_of finds none and skips the dirty and locked checks. With s/p submitted and git rebase -i stopped at an edit, 5w ship s/p lands the tip from before the rebase, closes the task and deletes refs/heads/s/p; git rebase --continue then fails (update_ref failed for ref) and --abort brings the shipped branch back. A bisect does the same with --force.
   Fix: in ship's preflight, refuse when wt::busy_branches (src/wt.rs, already used by wt prune) holds the branch: finish or abort it first. For --accepted, before anything of that branch is written.
   Acceptance: a test with a rebase stopped in the primary and one in a linked worktree; trunk, branch and row unchanged, one line; fails without the fix.
+- [ ] #221 In a linked worktree of a bare repository, ship says no such branch for one that exists @ship !3
+  From the review of #183, 2026-12-24; on main before it, reproduced by the reviewer. Repo::open_with asks git::is_bare(&cwd), which is false in a linked worktree, so it takes the bare directory's parent for the primary and 5w ship s/p says no such branch: s/p. Nothing lands. Run from inside the bare directory it works.
+  Acceptance: a test that ships from a linked worktree of a bare repository, or a refusal that names the bare directory; fails without the fix.
 
 ## Done
 
