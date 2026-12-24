@@ -33,7 +33,9 @@ impl Sty {
     }
     fn wrap(&self, code: &str, s: &str) -> String {
         if self.0 {
-            format!("\x1b[{code}m{s}\x1b[0m")
+            // `ESC [`, once printed (`out`).
+            let m = crate::out::mark();
+            format!("{m}{code}m{s}{m}0m")
         } else {
             s.to_string()
         }
@@ -118,34 +120,46 @@ pub fn resolved_inside(root: &std::path::Path, rel: &str) -> Option<std::path::P
 }
 
 /// `s` as one shell word, to paste back: bare when it is letters, digits and
-/// `/._-=:@+,` alone; else in single quotes, or, with a newline or other
-/// control character in it, in `$'...'` with each such character escaped, so
-/// the line stays one and nothing raw reaches the terminal.
+/// `/._-=:@+,` alone (and starts with no `=`, which zsh expands); else in single
+/// quotes, or, with a character in it that would not be seen (`out::unseen`), in
+/// `$'...'` with each such character escaped, so the line stays one, nothing raw
+/// reaches the terminal and the printer has nothing left to escape.
 pub fn shell_word(s: &str) -> String {
-    let safe = !s.is_empty()
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"/._-=:@+,".contains(&c));
-    if safe {
-        return s.to_string();
-    }
-    if !s.chars().any(char::is_control) {
-        return format!("'{}'", s.replace('\'', r"'\''"));
-    }
-    let mut out = String::from("$'");
-    for c in s.chars() {
-        match c {
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            c if c.is_control() => {
-                let mut b = [0; 4];
-                for byte in c.encode_utf8(&mut b).bytes() {
-                    out.push_str(&format!("\\x{byte:02x}"));
-                }
-            }
-            c => out.push(c),
+    shell_bytes(s.as_bytes())
+}
+
+/// `shell_word` of a path, exact where it is not UTF-8 too.
+pub fn shell_path(p: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    shell_bytes(p.as_os_str().as_bytes())
+}
+
+fn shell_bytes(b: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(b) {
+        let plain = |c: &u8| c.is_ascii_alphanumeric() || b"/._-=:@+,".contains(c);
+        if !b.is_empty() && b[0] != b'=' && b.iter().all(plain) {
+            return s.to_string();
         }
+        if !s.chars().any(crate::out::unseen) {
+            return format!("'{}'", s.replace('\'', r"'\''"));
+        }
+    }
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|x| format!("\\x{x:02x}")).collect() };
+    let mut out = String::from("$'");
+    for chunk in b.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                c if crate::out::unseen(c) => {
+                    out.push_str(&hex(c.encode_utf8(&mut [0; 4]).as_bytes()))
+                }
+                c => out.push(c),
+            }
+        }
+        out.push_str(&hex(chunk.invalid()));
     }
     out.push('\'');
     out
@@ -171,7 +185,7 @@ pub fn refuse_link(path: &std::path::Path) -> Res<()> {
         bail!(
             "{} is a symlink; 5w does not write through one — remove it (`rm {}`)",
             path.display(),
-            path.display()
+            shell_path(path)
         );
     }
     Ok(())
@@ -312,16 +326,16 @@ pub fn open_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 /// symlink would be followed, and a FIFO or device would block the open (a
 /// FIFO waits for its other end) or read as something else.
 pub fn plain_file(path: &std::path::Path) -> Res<bool> {
-    let p = path.display();
+    let (p, q) = (path.display(), shell_path(path));
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => Ok(true),
         Ok(m) if m.file_type().is_symlink() => {
-            bail!("{p} is a symlink; 5w does not write through one — remove it (`rm {p}`)")
+            bail!("{p} is a symlink; 5w does not write through one — remove it (`rm {q}`)")
         }
         Ok(m) if m.is_dir() => {
-            bail!("{p} is a directory, not a regular file — remove it (`rm -r {p}`)")
+            bail!("{p} is a directory, not a regular file — remove it (`rm -r {q}`)")
         }
-        Ok(_) => bail!("{p} is not a regular file (a FIFO or device?) — remove it (`rm {p}`)"),
+        Ok(_) => bail!("{p} is not a regular file (a FIFO or device?) — remove it (`rm {q}`)"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => bail!("cannot read {p}: {e}"),
     }
@@ -349,7 +363,7 @@ pub fn read_nofollow(path: &std::path::Path) -> std::io::Result<String> {
 /// `lstat` and the open does not make the open wait: it carries `O_NONBLOCK`,
 /// and the handle is refused (`read_open`).
 pub fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
-    let (p, q) = (path.display(), shell_word(&path.to_string_lossy()));
+    let (p, q) = (path.display(), shell_path(path));
     let refuse = |why: String| Err(std::io::Error::other(why));
     let m = std::fs::symlink_metadata(path)?;
     if m.file_type().is_symlink() {
@@ -390,7 +404,7 @@ fn read_open(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
     let f = open_nofollow(path)?;
     let m = f.metadata()?;
     if !m.is_file() {
-        let q = shell_word(&path.to_string_lossy());
+        let q = shell_path(path);
         return refuse(format!("{p} is not a regular file — remove it (`rm {q}`)"));
     }
     if m.len() > cap {
@@ -438,7 +452,7 @@ pub fn read_in(
     refuse_linked_dirs(root, rel)?;
     let path = root.join(rel);
     if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-        let rm = format!("rm {}", shell_word(&path.to_string_lossy()));
+        let rm = format!("rm {}", shell_path(&path));
         // Never a copy through the link (`read_capped`): the trunk's copy, or none.
         // A link or a directory on the trunk would only be restored as such.
         let regular = |t: &&str| {
@@ -448,7 +462,7 @@ pub fn read_in(
         let fix = match trunk.filter(regular) {
             Some(t) => format!(
                 "replace the link with the file (`{rm} && git -C {} checkout {} -- {}`)",
-                shell_word(&root.to_string_lossy()),
+                shell_path(root),
                 shell_word(t),
                 shell_word(rel)
             ),
@@ -501,7 +515,7 @@ pub fn write_file(path: &std::path::Path, contents: impl AsRef<[u8]>) -> Res<()>
         bail!(
             "{} is not a regular file — remove it (`rm {}`)",
             path.display(),
-            path.display()
+            shell_path(path)
         );
     }
     f.set_len(0).map_err(cannot)?;
@@ -557,6 +571,19 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_word_is_quoted_for_zsh_unseen_characters_and_raw_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(super::shell_word("=ls"), "'=ls'");
+        assert_eq!(super::shell_word("k=v"), "k=v");
+        assert_eq!(super::shell_word("a\u{200b}b"), r"$'a\xe2\x80\x8bb'");
+        assert_eq!(super::shell_word("a\u{ad}b"), r"$'a\xc2\xadb'");
+        let path = |b: &[u8]| super::shell_path(std::ffi::OsStr::from_bytes(b).as_ref());
+        assert_eq!(path(b"/a/b"), "/a/b");
+        assert_eq!(path(b"/a b"), "'/a b'");
+        assert_eq!(path(b"/a\xffb'\n"), r"$'/a\xffb\'\n'");
+    }
+
+    #[test]
     fn stays_inside_takes_relative_paths_without_dot_dot() {
         for ok in ["TASKS.md", "docs/CLOSED.md", "./a", "docs/"] {
             assert!(super::stays_inside(ok), "{ok}");
@@ -589,7 +616,10 @@ mod tests {
     #[test]
     fn refusal_is_red_only_on_a_colour_terminal_and_otherwise_unchanged() {
         let xterm = Some(OsStr::new("xterm-256color"));
-        let line = |tty, env, term, flag| Sty(colour(tty, env, term, flag)).refusal("no task #9");
+        let line = |tty, env, term, flag| {
+            let e = Sty(colour(tty, env, term, flag)).refusal("no task #9");
+            crate::out::line(&e).into_owned()
+        };
         assert_eq!(
             line(true, false, xterm, false),
             "\x1b[31m5w: no task #9\x1b[0m"

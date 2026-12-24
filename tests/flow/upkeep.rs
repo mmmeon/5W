@@ -585,6 +585,82 @@ fn doctor_notes_a_skipped_hook_once_and_only_where_5w_installs_one() {
     assert_eq!(skipped(&r), 1);
 }
 
+/// #192: a hooks path with a newline and an ESC sequence stays on its line in
+/// doctor's note, audit's copy of it and a refusal, whose command names it
+/// exactly.
+#[test]
+fn a_hook_path_with_control_characters_is_printed_escaped_and_quoted() {
+    let r = Repo::new("hook-escaped");
+    let dir = ".hooks\n\x1b[2K\x1b[1Ax";
+    let shown = r".hooks\n\x1b[2K\x1b[1Ax/pre-commit";
+    r.git(&r.main, &["config", "core.hooksPath", dir]);
+    std::fs::create_dir_all(r.main.join(dir)).unwrap();
+    let link = r.main.join(dir).join("pre-commit");
+    std::os::unix::fs::symlink(r.root.join("x"), link).unwrap();
+    let doc = r.harmless(&r.main, &["doctor"]);
+    assert!(
+        doc.lines()
+            .any(|l| l.starts_with("  note: ") && l.contains(&format!("{shown} is a symlink"))),
+        "{doc}"
+    );
+    let audit = r.harmless(&r.main, &["audit", "--full"]);
+    assert!(
+        audit
+            .lines()
+            .any(|l| l.starts_with("  note: the pre-commit hook ") && l.contains(r"\n\x1b[2K")),
+        "{audit}"
+    );
+    let err = r.refuses(&r.main, &["hook", "install"]);
+    assert!(err.contains(&format!("{shown} is a symlink")), "{err:?}");
+    assert!(
+        err.contains("(`rm $'") && err.contains(&format!("/{shown}'`)")),
+        "{err:?}"
+    );
+    assert!(!err.contains('\x1b'), "{err:?}");
+}
+
+/// #229: a bare repository with linked worktrees takes commits in them, so a
+/// skipped pre-commit hook is noted there beside pre-receive.
+#[test]
+fn doctor_in_a_worktree_of_a_bare_repository_notes_a_skipped_hook_of_either_kind() {
+    let r = Repo::new("hook-note-hub");
+    let hub = r.root.join("hub.git");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            r.main.to_str().unwrap(),
+            hub.to_str().unwrap(),
+        ],
+    );
+    let hooks = hub.join("shared-hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    for kind in ["pre-commit", "pre-receive"] {
+        std::os::unix::fs::symlink(r.root.join("x"), hooks.join(kind)).unwrap();
+    }
+    r.git(&hub, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    // A server, with no worktree, makes no commits.
+    let doc = r.ok(&hub, &["doctor"]);
+    assert!(doc.contains("the pre-receive hook "), "{doc}");
+    assert!(!doc.contains("the pre-commit hook "), "{doc}");
+
+    let work = r.root.join("work");
+    r.git(
+        &hub,
+        &["worktree", "add", "-q", work.to_str().unwrap(), "main"],
+    );
+    let doc = r.ok(&work, &["doctor"]);
+    assert!(doc.contains("the pre-receive hook "), "{doc}");
+    assert!(doc.contains("the pre-commit hook "), "{doc}");
+
+    // Its record alone is no worktree.
+    std::fs::remove_dir_all(&work).unwrap();
+    let doc = r.ok(&hub, &["doctor"]);
+    assert!(!doc.contains("the pre-commit hook "), "{doc}");
+}
+
 #[test]
 fn a_file_or_fifo_in_place_of_the_hooks_folder_is_refused_naming_the_fix() {
     let r = Repo::new("hook-fifo-folder");
@@ -980,7 +1056,13 @@ fn self_update_installs_only_a_signed_matching_release() {
     // every such file is refused whole.
     let good_sums = std::fs::read_to_string(&sums).unwrap();
     let line = good_sums.trim_end();
+    let also = |target: &str| format!("{good_sums}{}  5w-{FAKE}-{target}\n", "0".repeat(64));
     for bad in [
+        also("x86_64-pc-windows-msvc"),
+        also("x86_64-unknown-linux-gnu"),
+        also("x86_64-apple-ios"),
+        also("-apple-darwin"),
+        also("x86_64-apple-darwin.sig"),
         format!("{good_sums}\n"),
         format!("{good_sums}# note\n"),
         format!("{good_sums}{good_sums}"),
@@ -1089,13 +1171,40 @@ fn self_update_installs_only_a_signed_matching_release() {
     assert!(!ok && out.contains("is not a 5w SHA256SUMS"), "{out}");
     std::fs::write(&latest, good_latest).unwrap();
     std::fs::write(&asset, &good).unwrap();
-    std::fs::write(&sums, &good_sums).unwrap();
+    // From here on the release lists binaries for the other systems too.
+    let other_system = match cfg!(target_os = "macos") {
+        true => "unknown-linux-musl",
+        false => "apple-darwin",
+    };
+    let others = format!(
+        "{good_sums}{}",
+        [std::env::consts::ARCH, "riscv64"]
+            .map(|a| format!("{}  5w-{FAKE}-{a}-{other_system}\n", "0".repeat(64)))
+            .concat()
+    );
+    std::fs::write(&sums, &others).unwrap();
+    std::fs::write(&latest, &others).unwrap();
+    let (ok, out) = rel.run(&rel.root, &path, &["version", "--latest"]);
+    assert!(
+        ok && out.contains(&format!("newest release {FAKE}")),
+        "{out}"
+    );
 
     // Signed, but the binary is not the one the sums name.
     sign(&release);
     std::fs::write(&asset, evil).unwrap();
     let (ok, out) = rel.run(&rel.root, &path, &["self-update", "--latest"]);
     assert!(!ok && out.contains("does not match SHA256SUMS"), "{out}");
+    untouched(&out);
+
+    // No binary for this system.
+    std::fs::remove_file(&asset).unwrap();
+    let (ok, out) = rel.run(&rel.root, &path, &["self-update", "--latest"]);
+    let none = format!("has no {}; nothing installed", Releases::asset());
+    assert!(
+        !ok && out.contains(&none) && out.contains("by hand"),
+        "{out}"
+    );
     untouched(&out);
     std::fs::write(&asset, good).unwrap();
 

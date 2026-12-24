@@ -39,6 +39,100 @@ fn over_long_text_becomes_title_and_body() {
     r.ok(&r.main, &["doctor"]);
 }
 
+/// Over-long text for a hand-written row: the split cuts at the first `; `.
+const CUT_TAIL: &str = "then enough further words follow to push the whole line well past the title limit of one hundred and twenty characters";
+
+/// Write `rows` into the queue's open section as a hand edit would, and commit them.
+fn commit_rows(r: &Repo, rows: &str) {
+    let queue = r.tasks();
+    assert!(queue.contains("## Done"), "{queue}");
+    let with = queue.replacen("## Done", &format!("{rows}\n## Done"), 1);
+    std::fs::write(r.main.join("TASKS.md"), with).unwrap();
+    r.git(&r.main, &["commit", "--no-verify", "-qam", "rows by hand"]);
+}
+
+/// `split` drops the punctuation it cuts at, so it can make a field of prose as
+/// `add` could: a row that waits, or one moved to another lane without a word.
+#[test]
+fn split_refuses_a_title_that_would_make_a_field_of_prose() {
+    for (name, word) in [("splitneeds", "needs:#99"), ("splitlane", ">owner")] {
+        let r = Repo::new(name);
+        // The row that could be split comes first: it must not be, alone.
+        commit_rows(
+            &r,
+            &format!(
+                "- [ ] #2 a row with nothing in the way; {CUT_TAIL}\n- [ ] #1 this one waits on {word}; {CUT_TAIL}\n"
+            ),
+        );
+        let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+        let tasks = r.tasks();
+        let err = r.refuses(&r.main, &["split"]);
+        assert!(
+            err.contains("#1 ") && err.contains(&format!("{word:?}")) && err.contains("and commit"),
+            "{err}"
+        );
+        assert_eq!(err.trim().lines().count(), 1, "{err}");
+        assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), head);
+        assert_eq!(r.tasks(), tasks);
+        assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+        // Reworded as the refusal says, both split.
+        let reworded = tasks.replace(&format!("{word};"), &format!("`{word}`;"));
+        std::fs::write(r.main.join("TASKS.md"), reworded).unwrap();
+        r.git(&r.main, &["commit", "--no-verify", "-qam", "reword"]);
+        r.ok(&r.main, &["split"]);
+        r.ok(&r.main, &["doctor"]);
+    }
+}
+
+/// A closed row is not reworded, and opening it would drop how it was closed: the
+/// refusal names the split that passes it by.
+#[test]
+fn split_all_names_the_split_that_leaves_a_closed_row_it_refuses() {
+    let r = Repo::new("splitclosed");
+    commit_rows(
+        &r,
+        &format!(
+            "- [x] #1 this one waited on needs:#99; {CUT_TAIL}\n- [ ] #2 an open one; {CUT_TAIL}\n"
+        ),
+    );
+    let tasks = r.tasks();
+    let err = r.refuses(&r.main, &["split", "--all"]);
+    assert!(
+        err.contains("#1 ") && err.contains("split` without --all") && !err.contains("open 1"),
+        "{err}"
+    );
+    assert_eq!(r.tasks(), tasks);
+    r.ok(&r.main, &["split"]);
+    assert!(r.line(1).contains(CUT_TAIL), "{}", r.tasks());
+    assert!(!r.line(2).contains(CUT_TAIL), "{}", r.tasks());
+}
+
+/// A field of the row's own comes after the title, so the same word before it
+/// stays prose: such a row splits, and its fields read as they did.
+#[test]
+fn split_passes_a_word_the_rows_own_field_follows() {
+    let r = Repo::new("splitown");
+    commit_rows(
+        &r,
+        &format!(
+            "- [ ] #2 the blocker\n- [ ] #1 this one waits on needs:#99; {CUT_TAIL} @x !2 >agent needs:#2\n- [ ] #3 this one is handed to >owner; {CUT_TAIL} >agent\n"
+        ),
+    );
+    r.ok(&r.main, &["split"]);
+    let t = r.tasks();
+    assert!(
+        t.contains("- [ ] #1 this one waits on needs:#99 @x !2 >agent needs:#2\n  then enough"),
+        "{t}"
+    );
+    assert!(
+        t.contains("- [ ] #3 this one is handed to >owner >agent\n  then enough"),
+        "{t}"
+    );
+    r.ok(&r.main, &["doctor"]);
+    let ready = r.ok(&r.main, &["ready", "--ids"]);
+    assert_eq!(ready, "2\n3\n");
+}
+
 #[test]
 fn compact_json_ids_limit_and_next() {
     let r = Repo::new("compact");
@@ -409,6 +503,140 @@ fn doctor_in_a_bare_repository_notes_no_missing_context_doc() {
     let server = server_of(&r);
     let out = r.ok(&server, &["doctor"]);
     assert!(!out.contains("delegate.context lists"), "{out}");
+}
+
+/// #229: a linked worktree of a bare repository has no primary checkout, and the
+/// docs were looked for in the bare directory: briefs cite them as the trunk
+/// commits them, whether or not it has a worktree.
+#[test]
+fn a_brief_in_a_worktree_of_a_bare_repository_cites_the_docs_the_trunk_commits() {
+    let r = Repo::new("context-hub");
+    let before = r.git(&r.main, &["rev-parse", "HEAD"]).trim().to_string();
+    std::fs::create_dir_all(r.main.join("docs")).unwrap();
+    std::fs::write(r.main.join("docs/README.md"), "# area\n").unwrap();
+    let long = format!("# 1 here\n\n{}\n", "word ".repeat(500));
+    std::fs::write(r.main.join("README.md"), long).unwrap();
+    std::fs::write(r.root.join("outside.md"), "# 1 SECRET\n").unwrap();
+    std::os::unix::fs::symlink("README.md", r.main.join("alias.md")).unwrap();
+    std::os::unix::fs::symlink("../outside.md", r.main.join("out.md")).unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        &cfg.replace(
+            "context = []",
+            "context = [\"alias.md\", \"out.md\", \"./docs/\", \"nope.md\"]\ndoc_max_kb = 1",
+        ),
+    );
+    r.ok(
+        &r.main,
+        &[
+            "add",
+            "fix it",
+            "--body",
+            "See README.md #1, README.md #9 and out.md #1.",
+        ],
+    );
+    let hub = r.root.join("hub.git");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            r.main.to_str().unwrap(),
+            hub.to_str().unwrap(),
+        ],
+    );
+    // A server briefs nobody: the clones' doctor says it.
+    let server = r.ok(&hub, &["doctor"]);
+    for note in ["delegate.context lists", "KB and every brief", "#1 cites"] {
+        assert!(!server.contains(note), "{server}");
+    }
+
+    // No worktree has the trunk.
+    let work = r.root.join("work");
+    r.git(
+        &hub,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "s/p",
+            work.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    let brief = r.ok(&work, &["delegate", "1"]);
+    assert!(
+        brief.contains("docs: alias.md, ./docs/README.md\n"),
+        "{brief}"
+    );
+    assert!(brief.contains("README.md #1 \"1 here\""), "{brief}");
+    assert!(brief.contains("#9 — no such section"), "{brief}");
+    assert!(!brief.contains("SECRET"), "{brief}");
+
+    let doctor = r.ok(&work, &["doctor"]);
+    for gone in ["out.md", "nope.md"] {
+        let want = format!("delegate.context lists {gone}, which is no file in main's commit");
+        assert!(doctor.contains(&want), "{doctor}");
+    }
+    assert!(
+        !doctor.contains("delegate.context lists alias.md"),
+        "{doctor}"
+    );
+    assert!(
+        !doctor.contains("delegate.context lists ./docs"),
+        "{doctor}"
+    );
+    assert!(doctor.contains("alias.md is 2 KB"), "{doctor}");
+    assert!(
+        doctor.contains("#1 cites README.md #9, which no heading has"),
+        "{doctor}"
+    );
+
+    // The trunk's worktree reads the commit too, not its working copy; and the
+    // write that cites a missing section warns.
+    let trunk = r.root.join("trunk");
+    r.git(
+        &hub,
+        &["worktree", "add", "-q", trunk.to_str().unwrap(), "main"],
+    );
+    std::fs::write(trunk.join("nope.md"), "# uncommitted\n").unwrap();
+    let again = r.ok(&trunk, &["delegate", "1"]);
+    assert!(
+        again.contains("docs: alias.md, ./docs/README.md\n"),
+        "{again}"
+    );
+    let added = r.cli(&trunk, &["add", "two", "--body", "See README.md #7."]);
+    let err = String::from_utf8_lossy(&added.stderr);
+    assert!(err.contains("README.md #7 — no such section"), "{err}");
+
+    // A branch cut before the docs is told to rebase.
+    let branch = brief
+        .split_once("wt new ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap();
+    let old = r.root.join("old");
+    r.git(
+        &hub,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            old.to_str().unwrap(),
+            &before,
+        ],
+    );
+    let brief = r.ok(&work, &["delegate", "1"]);
+    let want = format!("rebase: {branch} lacks alias.md, ./docs/README.md, README.md");
+    assert!(brief.contains(&want), "{brief}");
 }
 
 #[test]

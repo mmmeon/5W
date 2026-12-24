@@ -228,17 +228,17 @@ impl HookAt {
         };
         crate::util::refuse_linked_dirs(root, &rel.to_string_lossy())?;
         let real = self.real();
-        let p = self.path.display();
+        let (p, q) = (self.path.display(), crate::util::shell_path(&self.path));
         self.not_a_dir()?;
         match fs::symlink_metadata(&real) {
             Ok(m) if m.file_type().is_symlink() => bail!(
-                "{p} is a symlink in a checkout or the git directory, which 5w neither reads nor writes through — call 5w from the script it points at, or remove it (`rm {p}`)"
+                "{p} is a symlink in a checkout or the git directory, which 5w neither reads nor writes through — call 5w from the script it points at, or remove it (`rm {q}`)"
             ),
             Ok(m) if m.is_dir() => {
-                bail!("{p} is a directory, not a regular file — remove it (`rm -r {p}`)")
+                bail!("{p} is a directory, not a regular file — remove it (`rm -r {q}`)")
             }
             Ok(m) if !m.is_file() => {
-                bail!("{p} is not a regular file (a FIFO or device?) — remove it (`rm {p}`)")
+                bail!("{p} is not a regular file (a FIFO or device?) — remove it (`rm {q}`)")
             }
             Ok(_) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -258,9 +258,10 @@ impl HookAt {
             .take_while(|a| *a != root.as_path())
         {
             if fs::symlink_metadata(a).is_ok_and(|m| !m.is_dir()) {
-                let (p, a) = (self.path.display(), a.display());
+                let (p, q) = (self.path.display(), crate::util::shell_path(a));
+                let a = a.display();
                 bail!(
-                    "{p} cannot be used: {a} is not a directory (a file or FIFO?) — remove it (`rm {a}`)"
+                    "{p} cannot be used: {a} is not a directory (a file or FIFO?) — remove it (`rm {q}`)"
                 );
             }
         }
@@ -298,7 +299,7 @@ impl HookAt {
         use std::io::Read;
         self.judge()?;
         let p = self.path.display();
-        let rm = || crate::util::shell_word(&self.path.to_string_lossy());
+        let rm = || crate::util::shell_path(&self.path);
         let cannot = |e: std::io::Error| {
             format!("cannot read {p}: {e} — 5w leaves it as it is; make it readable, or remove it")
         };
@@ -410,7 +411,7 @@ impl HookAt {
             let p = self.path.display().to_string();
             let mode = fs::metadata(self.real())
                 .map_or(0o755, |m| Self::with_execute(m.permissions().mode() & 0o7777));
-            let fix = crate::writable::command_line("chmod", &[format!("{mode:o}"), p.clone()]);
+            let fix = format!("chmod {mode:o} {}", crate::util::shell_path(&self.path));
             format!(
                 "cannot make {p} executable, and git ignores it for whoever cannot run it: {e}; its owner runs `{fix}` where it can be changed"
             )
@@ -523,17 +524,17 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
             ));
         }
     }
-    // Only the hook 5w installs here: pre-commit in a checkout, pre-receive in
-    // a bare repository.
-    let here = if repo.bare {
-        "pre-receive"
-    } else {
-        "pre-commit"
-    };
-    if let Some((_, hook)) = hooks.iter().find(|(k, _)| *k == here)
-        && let Some(n) = hook.skipped(here)
-    {
-        out.push(n);
+    // Only the hooks that run here: pre-commit where commits are made (a
+    // checkout, or a bare repository's worktrees), pre-receive in a bare one.
+    let commits = !repo.bare || git::has_linked_worktree(&repo.primary)?;
+    for (kind, hook) in &hooks {
+        let here = match *kind {
+            "pre-receive" => repo.bare,
+            _ => commits,
+        };
+        if here && let Some(n) = hook.skipped(kind) {
+            out.push(n);
+        }
     }
     Ok(out)
 }
@@ -644,8 +645,8 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
         .collect();
     // It writes into this worktree: the rerun goes there first.
     let rerun = format!(
-        "{} && {}",
-        crate::writable::command_line("cd", &[top.display().to_string()]),
+        "cd {} && {}",
+        crate::util::shell_path(top),
         crate::writable::command_line(&format!("{} update-files", repo.cfg.cmd_tasks), args)
     );
     crate::writable::require(repo, &parts, &rerun)?;
@@ -760,8 +761,16 @@ fn releases_url() -> String {
         .unwrap_or_else(|| RELEASES.to_string())
 }
 
+/// How an asset's name ends, after the architecture: the systems a release is for.
+const LINUX: &str = "-unknown-linux-musl";
+const MACOS: &str = "-apple-darwin";
+
 fn asset_name(version: &str) -> String {
-    format!("5w-{version}-{}-unknown-linux-musl", std::env::consts::ARCH)
+    let system = match cfg!(target_os = "macos") {
+        true => MACOS,
+        false => LINUX,
+    };
+    format!("5w-{version}-{}{system}", std::env::consts::ARCH)
 }
 
 /// Fail with one line if a tool is not on PATH.
@@ -852,10 +861,11 @@ impl Drop for Scratch {
 }
 
 /// SHA256SUMS exactly as ci/release.sh writes it: one or more lines of
-/// `<64 lowercase hex>  5w-<x.y.z>-<arch>-unknown-linux-musl`, each ending in a
-/// newline, one version throughout, no name twice. Anything else — a blank
-/// line, another kind of line, a path — refuses the whole file, so a signed
-/// text that merely contains such a line (a commit, say) is not a release.
+/// `<64 lowercase hex>  5w-<x.y.z>-<arch>-unknown-linux-musl`, or
+/// `-apple-darwin` for macOS, each ending in a newline, one version throughout,
+/// no name twice. Anything else — a blank line, another kind of line, a path —
+/// refuses the whole file, so a signed text that merely contains such a line (a
+/// commit, say) is not a release.
 /// Returns the version and the (name, hash) pairs.
 fn parse_sums(text: &str) -> Option<(String, Vec<(String, String)>)> {
     let body = text.strip_suffix('\n')?;
@@ -870,7 +880,9 @@ fn parse_sums(text: &str) -> Option<(String, Vec<(String, String)>)> {
         let (v, target) = rest.split_once('-')?;
         let canonical =
             v.bytes().all(|b| b.is_ascii_digit() || b == b'.') && parse_version(v).is_some();
-        let arch = target.strip_suffix("-unknown-linux-musl")?;
+        let arch = [LINUX, MACOS]
+            .into_iter()
+            .find_map(|s| target.strip_suffix(s))?;
         let arch_ok = !arch.is_empty()
             && arch
                 .bytes()
@@ -968,8 +980,8 @@ pub fn self_update(args: &[String]) -> Res<()> {
             a => bail!("unexpected {a:?} (5w self-update --help)"),
         }
     }
-    if std::env::consts::OS != "linux" {
-        bail!("self-update installs Linux binaries; get 5w by hand: {RELEASES}");
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        bail!("self-update installs Linux and macOS binaries; get 5w by hand: {RELEASES}");
     }
     need("curl", "self-update")?;
     need("gpg", "self-update")?;
@@ -1005,7 +1017,10 @@ pub fn self_update(args: &[String]) -> Res<()> {
         v
     };
 
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
+    // macOS names a symlink it was run through: the binary is replaced, not the link.
+    let exe = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("cannot find this binary: {e}"))?;
     let base = format!("{}/download/v{target}", releases_url());
     let asset = asset_name(&target);
     let sums = tmp.0.join("SHA256SUMS");
@@ -1018,7 +1033,9 @@ pub fn self_update(args: &[String]) -> Res<()> {
         bail!("release v{target} has no SHA256SUMS.asc (not signed yet); nothing installed");
     }
     if !fetch(&format!("{base}/{asset}"), &bin, BINARY)? {
-        bail!("release v{target} has no {asset}; nothing installed");
+        bail!(
+            "release v{target} has no {asset}; nothing installed — get or build 5w by hand: {RELEASES}"
+        );
     }
 
     verify_signature(&tmp.0, &trust, &sums, &sig)

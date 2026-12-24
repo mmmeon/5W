@@ -7,7 +7,7 @@
 
 use crate::bail;
 use crate::git;
-use crate::util::Res;
+use crate::util::{Res, shell_word};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -90,7 +90,8 @@ pub fn record_failure(args: &[String], message: &str) {
         return;
     }
     let (_, stamp) = now();
-    let quoted: Vec<String> = args.iter().map(|a| shell_quote(a)).collect();
+    // Each argument on the line, so none of it can end the block it stands in.
+    let quoted: Vec<String> = args.iter().map(|a| shell_word(a)).collect();
     let body = format!(
         "When: {stamp}\n\nCommand:\n\n```\n5w {}\n```\n\nMessage:\n\n```\n{}\n```\n",
         quoted.join(" "),
@@ -110,17 +111,6 @@ pub fn install_panic_hook() {
             "5w crashed — this is a bug. `5w report \"<what you were doing>\"` saves it with the crash attached."
         );
     }));
-}
-
-fn shell_quote(a: &str) -> String {
-    if !a.is_empty()
-        && a.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./:@#=,+".contains(c))
-    {
-        a.to_string()
-    } else {
-        format!("'{}'", a.replace('\'', "'\\''"))
-    }
 }
 
 pub fn reports(d: &Path) -> Vec<PathBuf> {
@@ -194,7 +184,7 @@ pub fn run(args: &[String]) -> Res<()> {
     }
     match sub {
         None => {
-            println!("{USAGE}");
+            print!("{USAGE}\n");
             Ok(())
         }
         Some("list" | "ls") => {

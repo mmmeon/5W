@@ -1,3 +1,6 @@
+#[macro_use]
+mod out;
+
 mod audit;
 mod ci;
 mod commit;
@@ -67,10 +70,11 @@ fn main() {
     let reporting = args.first().is_some_and(|a| a == "report")
         || (args.first().is_some_and(|a| a == "commit") && commit::gate().is_err());
     if let Err(e) = dispatch(args.clone()) {
+        // A refusal is one line, whatever is named in it.
+        let e = out::line(&e);
         if !reporting {
             report::record_failure(&args, &e);
         }
-        debug_assert!(!e.contains('\n'), "a refusal is one line: {e:?}");
         eprintln!("{}", util::Sty::stderr().refusal(&e));
         std::process::exit(1);
     }
@@ -79,8 +83,8 @@ fn main() {
 /// `--no-color` is global: taken out wherever it stands as its own argument,
 /// so every command accepts it, except where it is text — the value of a flag
 /// that takes one (`--body`, `--expected`, `-m`/`--message`, and `ci`'s, whose
-/// branch name is a stranger's), `reject`'s reason
-/// and `report`'s text once they begin, and anything after `--`.
+/// branch name is a stranger's), `reject`'s reason and `report`'s text once
+/// they begin, and anything after `--`.
 fn take_no_color(args: Vec<String>) -> (Vec<String>, bool) {
     let mut out: Vec<String> = Vec::with_capacity(args.len());
     let (mut found, mut text, mut value) = (false, false, false);
@@ -114,9 +118,9 @@ fn take_no_color(args: Vec<String>) -> (Vec<String>, bool) {
 }
 
 /// The help of a command that keeps its own, when `rest` asks for it: `help` or
-/// a help flag first. After that only where no argument is a value or text:
-/// `ci --branch --help` judges a branch somebody named that, and `ci` and
-/// `audit` find a help flag among their own.
+/// a help flag first. A help flag later counts only where it is no value or
+/// text: `ci --branch --help` judges a branch somebody named that, so `ci`
+/// takes none later, and `audit` none right after `--since`.
 fn own_help(cmd: &str, rest: &[String]) -> Option<&'static str> {
     let flag = |a: &String| a == "-h" || a == "--help";
     let first = rest.first()?;
@@ -125,7 +129,10 @@ fn own_help(cmd: &str, rest: &[String]) -> Option<&'static str> {
         "wt" => (wt::USAGE, later),
         "lint" => (lint::USAGE, later),
         "ci" => (ci::USAGE, false),
-        "audit" => (audit::USAGE, false),
+        "audit" => (
+            audit::USAGE,
+            rest.windows(2).any(|w| w[0] != "--since" && flag(&w[1])),
+        ),
         "report" => (
             report::USAGE,
             later && matches!(first.as_str(), "list" | "ls" | "show" | "rm" | "send"),
@@ -139,7 +146,7 @@ fn dispatch(args: Vec<String>) -> Res<()> {
     let cmd = args.first().cloned().unwrap_or_else(|| "ready".into());
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
     if matches!(cmd.as_str(), "help" | "-h" | "--help") {
-        println!("{}", tasks::USAGE);
+        print!("{}\n", tasks::USAGE);
         return Ok(());
     }
     if cmd == "--version" || cmd == "-V" {
@@ -156,8 +163,8 @@ fn dispatch(args: Vec<String>) -> Res<()> {
         && cmd != "audit"
         && cmd != "commit"
     {
-        println!(
-            "{}",
+        print!(
+            "{}\n",
             if cmd == "ship" {
                 ship::USAGE.to_string()
             } else {
@@ -168,7 +175,7 @@ fn dispatch(args: Vec<String>) -> Res<()> {
     }
     // The commands with help of their own, here so that no repository is needed.
     if let Some(usage) = own_help(&cmd, rest) {
-        println!("{usage}");
+        print!("{usage}\n");
         return Ok(());
     }
     if cmd == "report" {
@@ -258,7 +265,7 @@ fn init(repo: &Repo) -> Res<()> {
         && git::config(&repo.primary, "5w.trunk").as_deref() != Some(trunk.as_str())
     {
         git::config_set(&repo.primary, "5w.trunk", &trunk)?;
-        println!("init: git config 5w.trunk {trunk}");
+        println!("init: git config 5w.trunk {}", util::shell_word(&trunk));
     }
     // A clone that does not fetch `refs/5w/*` reads every submitted task as
     // open, because a review lives on a ref and nothing else (`review`). Set it
@@ -266,7 +273,8 @@ fn init(repo: &Repo) -> Res<()> {
     // still needs it, and `init` is idempotent.
     for r in review::fetch_reviews(repo) {
         println!(
-            "init: git config --add remote.{r}.fetch {}",
+            "init: git config --add {} {}",
+            util::shell_word(&format!("remote.{r}.fetch")),
             review::FETCH_REFSPEC
         );
     }
@@ -354,7 +362,9 @@ fn init_trunk(repo: &Repo) -> Res<String> {
         (Some(here), Some((there, from))) => {
             if git::worktree_of(p, &there)?.is_none() {
                 return Err(format!(
-                    "{here} is not the trunk ({from} names {there}) — `git switch {there}`, then `5w init`; or `git config 5w.trunk {here}`"
+                    "{here} is not the trunk ({from} names {there}) — `git switch {}`, then `5w init`; or `git config 5w.trunk {}`",
+                    util::shell_word(&there),
+                    util::shell_word(&here)
                 ));
             }
             there

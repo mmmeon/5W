@@ -138,6 +138,22 @@ fn a_flag_wt_report_init_lint_ship_ci_or_update_files_does_not_take_is_refused()
 }
 
 #[test]
+fn a_refusal_prints_an_argument_escaped_on_one_line() {
+    let r = Repo::new("escaped-argument");
+    let err = r.refuses(
+        &r.main,
+        &["wt", "new", "x\n\x1b[2K\x1b[1A\u{9b}2K\u{202e}y"],
+    );
+    assert_eq!(
+        err,
+        "5w: not a valid branch name: x\\n\\x1b[2K\\x1b[1A\\x9b2K\\u{202e}y\n"
+    );
+    // A backslash and what is only not ASCII read as they are.
+    let err = r.refuses(&r.main, &["wt", "new", r"é a\b"]);
+    assert_eq!(err, "5w: not a valid branch name: é a\\b\n");
+}
+
+#[test]
 fn a_refusal_that_once_appended_a_usage_block_is_one_line() {
     let r = Repo::new("one-line-refusals");
     r.ok(&r.main, &["add", "x"]);
@@ -372,9 +388,14 @@ fn every_command_prints_its_help_outside_a_repository() {
         &["report", "show", "--help"],
         &["wt", "help"],
         &["lint", "help"],
+        &["audit", "--json", "--help"],
+        &["audit", "--full", "-h"],
     ] {
         assert!(r.ok(&out, args).contains(args[0]), "{args:?}");
     }
+    // `--since` takes a value, so what follows it is that value.
+    let err = r.refuses(&r.main, &["audit", "--since", "--help"]);
+    assert!(err.contains("--since --help: not a commit"), "{err}");
 }
 
 /// A pull request's author picks its branch's name, and CI hands it to `ci`: one
@@ -397,8 +418,21 @@ fn ci_judges_a_branch_named_like_a_help_flag() {
     }
     let err = r.refuses(&r.main, &["ci", "--head", "c/x", "--branch"]);
     assert!(err.contains("--branch needs a value"), "{err}");
-    let help = r.ok(&r.main, &["ci", "--base", &base, "--help"]);
-    assert_eq!(help, r.ok(&r.main, &["ci", "--help"]));
+    // An unquoted empty `$B`: `--base` takes `--branch`, and the name stands
+    // where a flag belongs. Refused, not answered with the usage and a pass.
+    for name in ["help", "--help", "-h"] {
+        let args = ["ci", "--head", "c/x", "--base", "--branch", name];
+        let err = r.refuses(&r.main, &args);
+        assert!(err.contains("(5w ci --help)"), "{name}: {err}");
+        let err = r.refuses(&r.main, &["ci", "--head", "c/x", name]);
+        assert!(!err.contains("usage"), "{name}: {err}");
+    }
+    // Two of them empty: `--branch` would take `--trunk`, a branch no task names.
+    let args = [
+        "ci", "--base", &base, "--head", "main", "--branch", "--trunk",
+    ];
+    let err = r.refuses(&r.main, &args);
+    assert!(err.contains("--branch needs a value"), "{err}");
 }
 
 #[test]

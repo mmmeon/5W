@@ -3,7 +3,7 @@ use crate::git;
 use crate::queue::{self, Kind, State, Task};
 use crate::review;
 use crate::store::{self, Repo};
-use crate::util::{Res, Sty, parse_id, short, truncate};
+use crate::util::{Res, Sty, parse_id, shell_word, short, truncate};
 use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Read};
 use std::path::Path;
@@ -487,7 +487,12 @@ pub fn js(s: &str) -> String {
             '\n' => out += "\\n",
             '\r' => out += "\\r",
             '\t' => out += "\\t",
-            c if (c as u32) < 0x20 => out += &format!("\\u{:04x}", c as u32),
+            // What the printer would escape its own way, which is not JSON, too.
+            c if crate::out::hidden(c) => {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    out += &format!("\\u{unit:04x}");
+                }
+            }
             c => out.push(c),
         }
     }
@@ -733,7 +738,11 @@ fn ready(repo: &Repo, args: &[String]) -> Res<()> {
         for t in ready.iter().take(limit) {
             if last != Some(t.level) {
                 let label = t.level.map(|l| format!("!{l}")).unwrap_or("!-".into());
-                println!("\n{}  {}", q.sty.bold(&label), repo.cfg.tier(t.level));
+                print!(
+                    "\n{}  {}\n",
+                    q.sty.bold(&label),
+                    crate::out::line(&repo.cfg.tier(t.level))
+                );
                 last = Some(t.level);
             }
             q.row(t, &note(t), &o);
@@ -766,7 +775,7 @@ fn ready(repo: &Repo, args: &[String]) -> Res<()> {
     if o.compact {
         println!("{line}")
     } else {
-        println!("\n{}", q.sty.dim(&line))
+        print!("\n{}\n", q.sty.dim(&line))
     }
     Ok(())
 }
@@ -984,10 +993,9 @@ pub fn suggested_branch(t: &Task) -> String {
 fn branch(repo: &Repo, id: &str) -> Res<()> {
     let q = Q::load(repo)?;
     let t = q.get(parse_id(id)?)?;
-    println!(
-        "{}",
-        t.branch.clone().unwrap_or_else(|| suggested_branch(t))
-    );
+    let b = t.branch.clone().unwrap_or_else(|| suggested_branch(t));
+    let what = format!("#{}'s branch name", t.id);
+    println!("{}", crate::out::exact(&what, Some(&b), &shell_word(&b))?);
     Ok(())
 }
 
@@ -1105,7 +1113,7 @@ fn delegate(repo: &Repo, args: &[String]) -> Res<()> {
 /// root) cites for a task in `area`. A file entry is itself; a directory entry
 /// (ending `/`) is `<dir>/<area>.md` where that exists, else the directory's
 /// `README.md` or `index.md`, else nothing — never the directory.
-fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
+fn resolve_doc(at: &Docs, path: &str, area: Option<&str>) -> Option<String> {
     // Before any stat: a path outside the checkout is not looked at.
     if !crate::config::doc_path_ok(path) {
         return None;
@@ -1118,7 +1126,7 @@ fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
         .map(String::as_str)
         .chain(["README.md", "index.md"])
         .map(|f| format!("{dir}/{f}"))
-        .find(|f| inside(root, f) && root.join(f).is_file())
+        .find(|f| at.is_file(f))
 }
 
 /// Whether a brief may cite `rel` in `root`: a path inside it by its text and,
@@ -1136,14 +1144,86 @@ fn inside(root: &Path, rel: &str) -> bool {
             })
 }
 
-/// The docs a brief for a task in `area` cites whole, resolved against `root`:
+/// Where the docs that briefs cite are read.
+enum Docs<'a> {
+    /// A checkout's working copy.
+    Checkout(&'a Path),
+    /// The tree of the trunk's tip: a bare repository has no checkout of its
+    /// own, and its trunk need not have a worktree. None: there is no trunk.
+    Trunk(&'a Path, Option<String>),
+}
+
+impl<'a> Docs<'a> {
+    fn of(repo: &'a Repo) -> Docs<'a> {
+        match repo.bare {
+            true => Docs::Trunk(
+                &repo.primary,
+                crate::lint::trunk_tip(&repo.primary, &repo.trunk),
+            ),
+            false => Docs::Checkout(&repo.primary),
+        }
+    }
+
+    /// What `rel` names in the trunk's tree (`git::object_in`).
+    fn object(dir: &Path, tip: Option<&str>, rel: &str) -> Option<(String, String, u64)> {
+        if !crate::config::doc_path_ok(rel) {
+            return None;
+        }
+        // git takes a tree path as written: no `./`, no doubled `/`.
+        let parts: Vec<&str> = rel
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect();
+        git::object_in(dir, tip?, &parts.join("/"))
+    }
+
+    fn is_file(&self, rel: &str) -> bool {
+        match self {
+            Docs::Checkout(root) => inside(root, rel) && root.join(rel).is_file(),
+            Docs::Trunk(dir, tip) => {
+                Self::object(dir, tip.as_deref(), rel).is_some_and(|o| o.0 == "blob")
+            }
+        }
+    }
+
+    fn is_dir(&self, rel: &str) -> bool {
+        match self {
+            Docs::Checkout(root) => inside(root, rel) && root.join(rel).is_dir(),
+            Docs::Trunk(dir, tip) => {
+                Self::object(dir, tip.as_deref(), rel).is_some_and(|o| o.0 == "tree")
+            }
+        }
+    }
+
+    /// The size of the file `rel`, one `is_file` answered for.
+    fn size(&self, rel: &str) -> Option<u64> {
+        match self {
+            Docs::Checkout(root) => std::fs::metadata(root.join(rel)).ok().map(|m| m.len()),
+            Docs::Trunk(dir, tip) => Self::object(dir, tip.as_deref(), rel).map(|o| o.2),
+        }
+    }
+
+    /// The headings of the doc `rel`; none when it cannot be read.
+    fn headings(&self, rel: &str) -> Vec<crate::sections::Heading> {
+        match self {
+            Docs::Checkout(root) => crate::sections::load(root, rel).unwrap_or_default(),
+            Docs::Trunk(dir, tip) => Self::object(dir, tip.as_deref(), rel)
+                .filter(|o| o.0 == "blob" && o.2 <= crate::util::QUEUE_CAP)
+                .and_then(|o| git::show_raw(dir, &o.1, &[]).ok().filter(|o| o.ok))
+                .map(|o| crate::sections::headings(&o.stdout))
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// The docs a brief for a task in `area` cites whole, resolved against `at`:
 /// `delegate.context`, then the area's `area_docs` that exist.
-fn cited_docs(root: &Path, cfg: &crate::config::Config, area: Option<&str>) -> Vec<String> {
+fn cited_docs(at: &Docs, cfg: &crate::config::Config, area: Option<&str>) -> Vec<String> {
     let mut docs: Vec<String> = cfg
         .context_docs
         .iter()
-        .filter_map(|d| resolve_doc(root, d, area))
-        .filter(|f| inside(root, f) && root.join(f).is_file())
+        .filter_map(|d| resolve_doc(at, d, area))
+        .filter(|f| at.is_file(f))
         .collect();
     if let Some(a) = area {
         // The entry itself is judged: joined to the area, `/x` reads as inside.
@@ -1152,8 +1232,8 @@ fn cited_docs(root: &Path, cfg: &crate::config::Config, area: Option<&str>) -> V
             .iter()
             .filter(|d| crate::config::doc_path_ok(d))
         {
-            if let Some(f) = resolve_doc(root, &format!("{a}/{d}"), area)
-                .filter(|f| inside(root, f) && root.join(f).is_file() && !docs.contains(f))
+            if let Some(f) = resolve_doc(at, &format!("{a}/{d}"), area)
+                .filter(|f| at.is_file(f) && !docs.contains(f))
             {
                 docs.push(f);
             }
@@ -1162,9 +1242,9 @@ fn cited_docs(root: &Path, cfg: &crate::config::Config, area: Option<&str>) -> V
     docs
 }
 
-/// The citations in a task's `text` (see `refs`) of files in the checkout, a
+/// The citations in a task's `text` (see `refs`) of files `at` holds, a
 /// file named bare that lives in a directory entry placed there.
-fn task_refs(repo: &Repo, area: Option<&str>, text: &str) -> Vec<String> {
+fn task_refs(repo: &Repo, at: &Docs, area: Option<&str>, text: &str) -> Vec<String> {
     let cfg = &repo.cfg;
     let dirs: Vec<String> = cfg
         .context_docs
@@ -1182,14 +1262,11 @@ fn task_refs(repo: &Repo, area: Option<&str>, text: &str) -> Vec<String> {
         .into_iter()
         .filter_map(|r| {
             let file = r.split(' ').next().unwrap_or_default();
-            if inside(&repo.primary, file) && repo.primary.join(file).is_file() {
+            if at.is_file(file) {
                 return Some(r);
             }
             dirs.iter()
-                .find(|d| {
-                    let f = format!("{d}{file}");
-                    inside(&repo.primary, &f) && repo.primary.join(f).is_file()
-                })
+                .find(|d| at.is_file(&format!("{d}{file}")))
                 .map(|d| format!("{d}{r}"))
         })
         .collect()
@@ -1198,9 +1275,10 @@ fn task_refs(repo: &Repo, area: Option<&str>, text: &str) -> Vec<String> {
 /// One stderr line per section `text` cites that no heading has. A task may
 /// cite one it is about to write, so this warns and never refuses.
 fn warn_unresolved(repo: &Repo, area: Option<&str>, text: &str) {
-    for r in task_refs(repo, area, text) {
+    let at = Docs::of(repo);
+    for r in task_refs(repo, &at, area, text) {
         let file = r.split(' ').next().unwrap_or_default();
-        for s in crate::sections::unresolved(&repo.primary, &r) {
+        for s in crate::sections::unresolved(&at.headings(file), &r) {
             eprintln!("warning: {file} {s} — no such section (written anyway)");
         }
     }
@@ -1216,25 +1294,25 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
     let lane_name = q.lane(t);
     let lane = cfg.lane(lane_name);
     let branch = t.branch.clone().unwrap_or_else(|| suggested_branch(t));
+    let branch_w = shell_word(&branch);
     let setup = if !exists {
-        format!("{} new {branch}", cfg.cmd_wt)
+        format!("{} new {branch_w}", cfg.cmd_wt)
     } else if wt.is_some() {
-        format!("# {branch} and its worktree exist — the last attempt is there")
+        format!("# {branch_w} and its worktree exist — the last attempt is there")
     } else {
-        format!("{} add {branch}", cfg.cmd_wt)
+        format!("{} add {branch_w}", cfg.cmd_wt)
     };
     let area = t.area.as_deref();
-    let docs = cited_docs(&repo.primary, cfg, area);
-    let refs = task_refs(repo, area, &format!("{} {}", t.text, t.body.join(" ")));
+    let at = Docs::of(repo);
+    let docs = cited_docs(&at, cfg, area);
+    let refs = task_refs(repo, &at, area, &format!("{} {}", t.text, t.body.join(" ")));
     // A branch cut before a doc was split or added lacks what the brief cites.
     let missing: Vec<&str> = wt
         .map(|w| {
             docs.iter()
                 .map(String::as_str)
                 .chain(refs.iter().filter_map(|r| r.split(' ').next()))
-                .filter(|f| {
-                    repo.primary.join(f).is_file() && !(inside(w, f) && w.join(f).is_file())
-                })
+                .filter(|f| at.is_file(f) && !Docs::Checkout(w).is_file(f))
                 .collect()
         })
         .unwrap_or_default();
@@ -1251,21 +1329,26 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         let _ = writeln!(out, "  {l}");
     }
     if let Some(r) = &t.rework {
-        let _ = writeln!(out, "REWORK (last attempt sent back): {r}");
+        let _ = writeln!(
+            out,
+            "REWORK (last attempt sent back): {}",
+            crate::out::line(r)
+        );
     }
     if let Some(n) = lane.and_then(|l| l.note.as_ref()) {
         let _ = writeln!(out, "lane: {n}");
     }
     if !refs.is_empty() {
-        // Read where the work happens: the worktree's copy, else the checkout's.
+        // Read where the work happens: the worktree's copy, else `at`'s.
         let shown: Vec<String> = refs
             .iter()
             .map(|r| {
                 let file = r.split(' ').next().unwrap_or_default();
-                let root = wt
-                    .filter(|w| inside(w, file) && w.join(file).is_file())
-                    .unwrap_or(&repo.primary);
-                crate::sections::describe(root, r)
+                let own = wt
+                    .map(Docs::Checkout)
+                    .filter(|d| d.is_file(file))
+                    .map(|d| d.headings(file));
+                crate::sections::describe(&own.unwrap_or_else(|| at.headings(file)), r)
             })
             .collect();
         let _ = writeln!(
@@ -1283,7 +1366,7 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
             out,
             "rebase: {branch} lacks {} — git rebase {} in its worktree first",
             crate::git::esc_text(&missing.join(", ")),
-            repo.trunk
+            shell_word(&repo.trunk)
         );
     }
     if !cfg.conventions.is_empty() {
@@ -1319,14 +1402,40 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
          a refusal that itself looks wrong: 5w report \"<what happened>\".\n"
             .replace("{fallback}", fallback)
     });
-    out += &footer
-        .replace("{setup}", &setup)
-        .replace("{tasks}", &cfg.cmd_tasks)
-        .replace("{ship}", &cfg.cmd_ship)
-        .replace("{wt}", &cfg.cmd_wt)
-        .replace("{id}", &t.id.to_string())
-        .replace("{branch}", &branch);
+    out += &filled(
+        &footer,
+        &[
+            ("{setup}", &setup),
+            ("{tasks}", &cfg.cmd_tasks),
+            ("{ship}", &cfg.cmd_ship),
+            ("{wt}", &cfg.cmd_wt),
+            ("{id}", &t.id.to_string()),
+            ("{branch}", &branch_w),
+        ],
+    );
     out
+}
+
+/// `template` with each placeholder replaced, in one pass: what is put in is not
+/// looked at again, so a branch named `x{branch}` stays inside its quotes.
+fn filled(template: &str, with: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        match with.iter().find(|(key, _)| rest.starts_with(key)) {
+            Some((key, value)) => {
+                out.push_str(value);
+                rest = &rest[key.len()..];
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out + rest
 }
 
 /// What each open delegable task's brief costs a reader: `(id, bytes, estimated
@@ -1385,30 +1494,33 @@ fn doctor(repo: &Repo) -> Res<()> {
 }
 
 /// One note per `delegate.context` entry that names no file (an entry ending
-/// `/`: no directory) in the checkout, which briefs leave out. Missing and
-/// leading out of the checkout read alike (`inside`), so the note
+/// `/`: no directory) where briefs read it (`Docs`), which leave it out. Missing
+/// and leading out of the checkout read alike (`inside`), so the note
 /// never tells whether a path outside exists. An entry that is outside by its
-/// text is `skipped_doc_notes`'s. None in a bare repository, which has no
-/// checkout.
+/// text is `skipped_doc_notes`'s.
 fn missing_context_notes(repo: &Repo) -> Vec<String> {
-    if repo.bare {
-        return vec![];
-    }
+    let at = Docs::of(repo);
+    let place = match repo.bare {
+        true => format!("{}'s commit", crate::git::esc_text(&repo.trunk)),
+        false => "the checkout".to_string(),
+    };
     repo.cfg
         .context_docs
         .iter()
         .filter(|d| crate::config::doc_path_ok(d))
         .filter(|d| {
-            let dir = d.ends_with('/');
             let rel = d.trim_end_matches('/');
-            let p = repo.primary.join(rel);
-            !(inside(&repo.primary, rel) && if dir { p.is_dir() } else { p.is_file() })
+            !if d.ends_with('/') {
+                at.is_dir(rel)
+            } else {
+                at.is_file(rel)
+            }
         })
         .map(|d| {
             let what = if d.ends_with('/') { "directory" } else { "file" };
             let d = crate::util::shown(d, 120);
             format!(
-                "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it or into .git), so briefs leave it out — fix the path or drop it"
+                "delegate.context lists {d}, which is no {what} in {place} (missing, or a link out of it or into .git), so briefs leave it out — fix the path or drop it"
             )
         })
         .collect()
@@ -1450,18 +1562,19 @@ fn heavy_doc_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
         .collect();
     areas.sort();
     areas.dedup();
+    let at = Docs::of(repo);
     let docs: Vec<String> = areas
         .into_iter()
-        .flat_map(|a| cited_docs(&repo.primary, cfg, a))
+        .flat_map(|a| cited_docs(&at, cfg, a))
         .collect();
     let mut seen = std::collections::BTreeSet::new();
     let mut notes = vec![];
     for d in docs {
-        let Ok(m) = std::fs::metadata(repo.primary.join(&d)) else {
+        let Some(len) = at.size(&d) else {
             continue;
         };
-        let kb = m.len() / 1024;
-        if m.is_file() && kb > cfg.doc_max_kb as u64 && seen.insert(d.clone()) {
+        let kb = len / 1024;
+        if kb > cfg.doc_max_kb as u64 && seen.insert(d.clone()) {
             notes.push(format!(
                 "{} is {kb} KB and every brief cites it whole (limit {} KB, delegate.doc_max_kb) — cut it down, split it into a directory (an entry ending / cites <dir>/<area>.md, else its README.md or index.md), or drop it from delegate.context/area_docs",
                 crate::git::esc_text(&d),
@@ -1472,7 +1585,7 @@ fn heavy_doc_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
     notes
 }
 
-/// What the section citations of open tasks resolve to in the checkout: one note
+/// What the section citations of open tasks resolve to where briefs read them (`Docs`): one note
 /// per cited section that no heading has, or that several share (a brief takes
 /// the first); one per doc cited by section with no id-shaped heading at all, in
 /// place of a note per citation. Ids nothing cites may repeat freely — a doc may
@@ -1482,14 +1595,15 @@ fn section_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
     let mut docs: BTreeMap<String, Vec<crate::sections::Heading>> = BTreeMap::new();
     let mut idless = std::collections::BTreeSet::new();
     let mut notes = vec![];
+    let at = Docs::of(repo);
     for t in tasks.iter().filter(|t| t.state != State::Done) {
         let text = format!("{} {}", t.text, t.body.join(" "));
-        for r in task_refs(repo, t.area.as_deref(), &text) {
+        for r in task_refs(repo, &at, t.area.as_deref(), &text) {
             let mut words = r.split(' ');
             let file = words.next().unwrap_or_default().to_string();
             let hs = docs
                 .entry(file.clone())
-                .or_insert_with(|| crate::sections::load(&repo.primary, &file).unwrap_or_default());
+                .or_insert_with(|| at.headings(&file));
             let secs: Vec<&str> = words.collect();
             if secs.is_empty() {
                 continue;
@@ -1716,7 +1830,8 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     }
     for remote in review::unfetched_remotes(repo) {
         notes.push(format!(
-            "{remote} is not fetched for review refs, so submitted work reads open here — `git config --add remote.{remote}.fetch \"+refs/5w/*:refs/5w/*\"`"
+            "{remote} is not fetched for review refs, so submitted work reads open here — `git config --add {} \"+refs/5w/*:refs/5w/*\"`",
+            shell_word(&format!("remote.{remote}.fetch"))
         ));
     }
     notes.extend(behind_note);
@@ -1741,9 +1856,12 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::git::inner_entry_notes(&repo.wt_root_named().0));
     notes.extend(crate::writable::open_worktree_notes(&repo.common));
     notes.extend(skipped_doc_notes(&repo.cfg));
-    notes.extend(heavy_doc_notes(repo, &tasks));
-    notes.extend(missing_context_notes(repo));
-    notes.extend(section_notes(repo, &tasks));
+    // Nobody is briefed from a server, a bare repository with no worktree.
+    if !repo.bare || git::has_linked_worktree(&repo.primary).unwrap_or(false) {
+        notes.extend(heavy_doc_notes(repo, &tasks));
+        notes.extend(missing_context_notes(repo));
+        notes.extend(section_notes(repo, &tasks));
+    }
     if long > 0 {
         notes.push(format!(
             "{long} open titles over {} chars — `5w split`",
@@ -1841,15 +1959,6 @@ fn normalise_field(a: &str) -> String {
     }
 }
 
-/// The first word of `text` that a task line would read as a field.
-fn field_word(text: &str) -> Option<&str> {
-    queue::tokenize(text)
-        .into_iter()
-        .map(|t| (t.kind, &text[t.start..t.end]))
-        .find(|&(kind, w)| kind != Kind::Text || queue::branch_lookalike(w))
-        .map(|(_, w)| w)
-}
-
 fn add(repo: &Repo, args: &[String]) -> Res<()> {
     let usage =
         "usage: 5w add <text> [@area] [!n] [>lane] [needs:#1,#2] [from:#n] [--body <text>|-]";
@@ -1901,7 +2010,7 @@ fn add(repo: &Repo, args: &[String]) -> Res<()> {
             lane = f[1..].to_string();
         }
     }
-    if let Some(w) = field_word(&text) {
+    if let Some(w) = queue::field_word(&text, &[]) {
         bail!(
             "text contains {w:?}, which reads as a field — pass fields as separate arguments, or reword it"
         );
@@ -1910,7 +2019,7 @@ fn add(repo: &Repo, args: &[String]) -> Res<()> {
     if let Some((title, rest)) = queue::split_title(&text, repo.cfg.title_max) {
         // The cut drops punctuation, so `needs:#9;` in prose would end the
         // title as `needs:#9`, a field nobody checked.
-        if let Some(w) = field_word(&title) {
+        if let Some(w) = queue::field_word(&title, &[]) {
             bail!("splitting the title would leave {w:?}, which reads as a field — reword it");
         }
         println!(
@@ -2102,8 +2211,9 @@ fn submit(repo: &Repo, args: &[String]) -> Res<()> {
             && reaccept_allowed(repo, &q, t).is_ok()
         {
             bail!(
-                "#{id} is closed: accepted, not landed yet — if {b} changed since, the reviewer reads it again and runs `{} accept {id} --at {b}`",
-                repo.cfg.cmd_tasks
+                "#{id} is closed: accepted, not landed yet — if {b} changed since, the reviewer reads it again and runs `{} accept {id} --at {}`",
+                repo.cfg.cmd_tasks,
+                shell_word(b)
             );
         }
         bail!("#{id} is closed");
@@ -2179,7 +2289,8 @@ pub fn submit_at(
         .any(|r| git::rev(&repo.primary, r).as_deref() == Some(tip))
     {
         bail!(
-            "{branch} is at #{id}'s review ref, not at work of its own; put it back on your commits (`git branch -f {branch} <commit>`), then submit"
+            "{branch} is at #{id}'s review ref, not at work of its own; put it back on your commits (`git branch -f {} <commit>`), then submit",
+            shell_word(&branch)
         );
     }
     let prev = review::last(repo, id);
@@ -2313,8 +2424,9 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
                 _ => String::new(),
             };
             println!(
-                "    {} · git diff {range}{behind}{}",
+                "    {} · git diff {}{behind}{}",
                 stat.as_deref().unwrap_or_default().trim(),
+                shell_word(&range),
                 dotted(&q.worker(t))
             );
         } else {
@@ -2333,7 +2445,7 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
             repo.cfg.cmd_tasks
         ),
         // Ship is the one step: it verifies, lands and closes the row.
-        Some((_, Some(b))) => println!("→ {} {b}", repo.cfg.cmd_ship),
+        Some((_, Some(b))) => println!("→ {} {}", repo.cfg.cmd_ship, shell_word(b)),
         Some((id, None)) => println!("→ {} accept {id}", repo.cfg.cmd_tasks),
         None => println!("(nothing submitted)"),
     }
@@ -2342,7 +2454,7 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
         if o.flags.iter().any(|f| f == "--checklist") || (!o.compact && found.is_some()) {
             println!("checklist:");
             for (i, c) in checklist.iter().enumerate() {
-                println!("  {}. {c}", i + 1);
+                print!("  {}. {c}\n", i + 1);
             }
         } else if found.is_some() {
             println!("(checklist: 5w review --checklist)");
@@ -2499,8 +2611,11 @@ pub fn accept_one(
                             None
                         }
                         git::Recorded::Commit(c) if !git::is_ancestor(p, &c, &tip) => bail!(
-                            "{b} is not the change submitted at {} (`git range-diff {trunk}...{sub} {trunk}...{b}`); once read, `{tasks} accept {id} --at {b}`",
-                            short(sub)
+                            "{b} is not the change submitted at {} (`git range-diff {} {}`); once read, `{tasks} accept {id} --at {}`",
+                            short(sub),
+                            shell_word(&format!("{trunk}...{sub}")),
+                            shell_word(&format!("{trunk}...{b}")),
+                            shell_word(b)
                         ),
                         git::Recorded::Commit(c) => Some(
                             git::count_opt(&repo.primary, &format!("{c}..{tip}"))
@@ -2518,8 +2633,9 @@ pub fn accept_one(
                     };
                     if let Some(n) = n {
                         bail!(
-                            "{b} gained {n} commit(s) after it was submitted at {}: `git log {sub}..{b}`; once reviewed, `{tasks} accept {id} --at {}`",
+                            "{b} gained {n} commit(s) after it was submitted at {}: `git log {}`; once reviewed, `{tasks} accept {id} --at {}`",
                             short(sub),
+                            shell_word(&format!("{sub}..{b}")),
                             short(&tip)
                         );
                     }
@@ -3020,7 +3136,8 @@ fn archive(repo: &Repo) -> Res<()> {
     Ok(())
 }
 
-/// Shorten over-long titles into title + body, in one commit.
+/// Shorten over-long titles into title + body, in one commit: every one of them
+/// or, when a title cannot be split without making a field of its prose, none.
 fn split(repo: &Repo, args: &[String]) -> Res<()> {
     let all = args.iter().any(|a| a == "--all");
     let max = repo.cfg.title_max;
@@ -3052,7 +3169,20 @@ fn split(repo: &Repo, args: &[String]) -> Res<()> {
             for &id in &ids {
                 // A copy that lacks the task (not yet committed) is left alone.
                 if f.queue.block(id).is_some() {
-                    f.queue.split_title(id, max)?;
+                    f.queue.split_title(id, max, |state, w| {
+                        // A closed row is not reworded: opening it again would
+                        // drop how it was closed.
+                        let fix = match state {
+                            State::Done => format!(
+                                "it is closed, so leave it: `{} split` without --all",
+                                repo.cfg.cmd_tasks
+                            ),
+                            _ => format!("reword it in {} and commit", repo.cfg.file),
+                        };
+                        format!(
+                            "splitting #{id} would leave {w:?} in its title, which reads as a field — {fix}; nothing split"
+                        )
+                    })?;
                 }
             }
             Ok(())

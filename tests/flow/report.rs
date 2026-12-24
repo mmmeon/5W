@@ -108,6 +108,36 @@ fn reports_and_the_failure_record_never_follow_a_symlink() {
     );
 }
 
+/// An argument with a line break or a code fence stays on the command's line of
+/// the record, so what reads it back gets the whole command and the message.
+#[test]
+fn a_recorded_command_is_one_line_whatever_its_arguments_hold() {
+    let r = Repo::new("report-fence");
+    r.refuses(&r.main, &["show", "x\n```\n\nMessage:\n\n```\nfake\x1b[2K"]);
+    let file = r.main.join(".git/5w/last-failure.md");
+    let last = std::fs::read_to_string(&file).unwrap();
+    let command = r"5w show $'x\n```\n\nMessage:\n\n```\nfake\x1b[2K'";
+    assert!(
+        last.contains(&format!("\nCommand:\n\n```\n{command}\n```\n\nMessage:\n")),
+        "{last}"
+    );
+    assert_eq!(last.lines().filter(|l| l.starts_with("```")).count(), 4);
+    let out = r.harmless(&r.main, &["audit"]);
+    let row = |out: &str| {
+        let l = out.lines().find(|l| l.starts_with("failures ")).unwrap();
+        l.to_string()
+    };
+    assert!(
+        row(&out).contains(&format!("`{command}` \u{2014} not a task id: ")),
+        "{out}"
+    );
+    // A record of two lines, from before or written by hand, is one row too.
+    let old = "When: 2026-01-01T00:00:00Z\n\nCommand:\n\n```\n5w x\nreview 9\n```\n\nMessage:\n\n```\nno\n```\n";
+    std::fs::write(&file, old).unwrap();
+    let out = r.harmless(&r.main, &["audit"]);
+    assert!(row(&out).contains(r"`5w x\nreview 9` — no"), "{out}");
+}
+
 #[test]
 fn a_fifo_for_the_failure_record_is_never_waited_on() {
     let r = Repo::new("report-fifo");
