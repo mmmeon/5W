@@ -371,6 +371,57 @@ struct Entry {
 ///
 /// No process runs: all of it is read from the filesystem.
 fn listed(file: &Path) -> Res<Listed> {
+    let found = entries(file)?;
+    let terr: Vec<Territory> = found.iter().map(territory).collect();
+    let mut out = Listed {
+        admitted: Vec::new(),
+        inner: Vec::new(),
+        ambiguous: Vec::new(),
+    };
+    for e in &found {
+        if e.ambiguous {
+            out.ambiguous
+                .push((e.root.clone().unwrap_or_default(), e.entry.clone()));
+        }
+        let Some(g) = &e.g else {
+            continue;
+        };
+        // Inside one entry and through another: inside is the plainer reason.
+        let (mut inside, mut through_it, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
+        for (o, t) in found.iter().zip(&terr).filter(|(o, _)| !same(o, e)) {
+            let (to, why) = if t.paths.iter().any(|t| under(e, t)) {
+                (&mut inside, Why::Inside)
+            } else if t.paths.iter().any(|t| through(e, t)) {
+                (&mut through_it, Why::Through)
+            } else if let Some(what) = &t.unknown {
+                (&mut unknown, Why::Unknown(what.clone()))
+            } else {
+                continue;
+            };
+            to.push(Inner {
+                g: g.clone(),
+                entry: e.entry.clone(),
+                outer: o.written.clone(),
+                outer_root: o.root.clone().unwrap_or(o.written.clone()),
+                why,
+            });
+        }
+        if inside.is_empty() && through_it.is_empty() && unknown.is_empty() {
+            out.admitted.push(Admitted {
+                g: g.clone(),
+                entry: e.entry.clone(),
+                steps: e.steps.clone(),
+            });
+        }
+        out.inner.extend(inside);
+        out.inner.extend(through_it);
+        out.inner.extend(unknown);
+    }
+    Ok(out)
+}
+
+/// The allowlist's lines, read; each judged against the others by `listed`.
+fn entries(file: &Path) -> Res<Vec<Entry>> {
     let text = std::fs::read_to_string(file)
         .map_err(|e| format!("{}: {e}", esc_text(&file.display().to_string())))?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -425,52 +476,7 @@ fn listed(file: &Path) -> Res<Listed> {
             ambiguous,
         });
     }
-    let terr: Vec<Territory> = found.iter().map(territory).collect();
-    let mut out = Listed {
-        admitted: Vec::new(),
-        inner: Vec::new(),
-        ambiguous: Vec::new(),
-    };
-    for e in &found {
-        if e.ambiguous {
-            out.ambiguous
-                .push((e.root.clone().unwrap_or_default(), e.entry.clone()));
-        }
-        let Some(g) = &e.g else {
-            continue;
-        };
-        // Inside one entry and through another: inside is the plainer reason.
-        let (mut inside, mut through_it, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
-        for (o, t) in found.iter().zip(&terr).filter(|(o, _)| !same(o, e)) {
-            let (to, why) = if t.paths.iter().any(|t| under(e, t)) {
-                (&mut inside, Why::Inside)
-            } else if t.paths.iter().any(|t| through(e, t)) {
-                (&mut through_it, Why::Through)
-            } else if let Some(what) = &t.unknown {
-                (&mut unknown, Why::Unknown(what.clone()))
-            } else {
-                continue;
-            };
-            to.push(Inner {
-                g: g.clone(),
-                entry: e.entry.clone(),
-                outer: o.written.clone(),
-                outer_root: o.root.clone().unwrap_or(o.written.clone()),
-                why,
-            });
-        }
-        if inside.is_empty() && through_it.is_empty() && unknown.is_empty() {
-            out.admitted.push(Admitted {
-                g: g.clone(),
-                entry: e.entry.clone(),
-                steps: e.steps.clone(),
-            });
-        }
-        out.inner.extend(inside);
-        out.inner.extend(through_it);
-        out.inner.extend(unknown);
-    }
-    Ok(out)
+    Ok(found)
 }
 
 /// Whether two entries name one repository: the same root as written, or
@@ -487,6 +493,55 @@ fn under(e: &Entry, t: &Path) -> bool {
 /// Whether a step entry `e` takes to its real path lies under `t`.
 fn through(e: &Entry, t: &Path) -> bool {
     e.steps.iter().any(|s| s.starts_with(t))
+}
+
+/// Why `p`, a path of the owner's, cannot be taken to name `to`, the real path it was
+/// seen to lead to, and what the owner does about it: while it is followed (`walk`), a
+/// step lies in what a listed repository's sessions write, so one could have swapped it
+/// for a symlink; or that cannot be told, or it leads elsewhere by now. `None` when
+/// neither. A listed root is no such step for its own sake, nor its `.git` (a repository
+/// with no checkout is named by it): who writes in the root cannot replace it, and a
+/// `.git` that is a link is none of an entry's (`Entry::g`). A recorded worktree or a
+/// worktree root is one: who writes beside it can.
+pub fn swappable(p: &Path, to: &Path) -> Res<Option<String>> {
+    let Some(file) = hardened() else {
+        return Ok(None);
+    };
+    let shown = |p: &Path| esc_text(&p.display().to_string());
+    let (steps, end) = walk(p);
+    if end.as_deref() != Some(to) {
+        return Ok(Some(format!(
+            "{} does not lead to {} now, as it did a moment ago; the owner checks which repository was meant",
+            shown(p),
+            shown(to)
+        )));
+    }
+    let mut unknown = None;
+    for e in entries(&file)? {
+        let terr = territory(&e);
+        let own = |t: &PathBuf| *t == e.written || Some(t) == e.root.as_ref();
+        // Only where the walk ended in it: passed through, it was a link then.
+        let git = e.g.as_ref().filter(|g| Some(*g) == end.as_ref());
+        let inside = |s: &PathBuf| {
+            terr.paths
+                .iter()
+                .any(|t| s.starts_with(t) && !(own(t) && (s == t || Some(s) == git)))
+        };
+        let outer = shown(&e.written);
+        if steps.iter().any(inside) {
+            return Ok(Some(format!(
+                "{} runs through {outer}, a listed repository's checkout or worktrees, where a session can swap it for a link to another; the owner checks which repository was meant, and names it by a path outside those",
+                shown(p)
+            )));
+        }
+        if let Some(what) = terr.unknown {
+            unknown.get_or_insert(format!(
+                "5w cannot tell whether {} runs through the worktrees of {outer}: it cannot read {what}; the owner makes that readable",
+                shown(p)
+            ));
+        }
+    }
+    Ok(unknown)
 }
 
 /// Every path passed through in following the absolute `p`, a component at a

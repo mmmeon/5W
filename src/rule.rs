@@ -176,12 +176,13 @@ fn parse(text: &str) -> Res<Vec<Grant>> {
     Ok(out)
 }
 
-/// The grant of `all` for `repo`, by real path.
-fn of(all: Vec<Grant>, repo: &Repo) -> Res<Option<Grant>> {
+/// The grants of `all` whose path leads to `repo` now.
+fn of(all: Vec<Grant>, repo: &Repo) -> Res<Vec<Grant>> {
     let here = std::fs::canonicalize(&repo.primary).map_err(|e| e.to_string())?;
     Ok(all
         .into_iter()
-        .find(|g| std::fs::canonicalize(&g.path).is_ok_and(|p| p == here)))
+        .filter(|g| std::fs::canonicalize(&g.path).is_ok_and(|p| p == here))
+        .collect())
 }
 
 /// Whether the grant file names `repo`, whoever owns the file: what decides
@@ -189,25 +190,28 @@ fn of(all: Vec<Grant>, repo: &Repo) -> Res<Option<Grant>> {
 fn named(repo: &Repo) -> Res<bool> {
     let file = place().0;
     match crate::util::read_capped(&file, crate::util::SMALL_CAP) {
-        Ok(t) => Ok(of(parse(&t)?, repo)?.is_some()),
+        Ok(t) => Ok(!of(parse(&t)?, repo)?.is_empty()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => bail!("{}: {e}", file.display()),
     }
 }
 
-/// The grant covering `repo`, held to what a grant rests on.
-fn covering(repo: &Repo) -> Res<Option<Grant>> {
+/// The grants whose path leads to `repo` now, held to what a grant rests on. Their paths
+/// are not judged (`judged` is what a landing asks): what is recorded goes under each, so
+/// that no session, making one look unsound or lead elsewhere for a while, has a submit
+/// or a rejection missed where the landing looks.
+fn covering(repo: &Repo) -> Res<Vec<Grant>> {
     if matches!(named(repo), Ok(false)) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let Some(all) = grants()? else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let here = &repo.primary;
     let found = of(all, repo)?;
     // Unhardened, the trunk's `.5w.toml` picks where 5w makes worktrees: a
     // session could have it write files of a branch over the records.
-    if found.is_some() && git::hardened().is_none() {
+    if !found.is_empty() && git::hardened().is_none() {
         bail!(
             "a grant counts only with the repository allowlist; the owner lists {} in ~/.config/5w/repos (README: Setup)",
             here.display()
@@ -216,8 +220,31 @@ fn covering(repo: &Repo) -> Res<Option<Grant>> {
     Ok(found)
 }
 
+/// The grant for `repo`: the first covering it whose path no session could have led here
+/// (`git::swappable`). A refusal where there are only others, as the owner may have
+/// granted those to another repository.
+fn judged(repo: &Repo) -> Res<Option<Grant>> {
+    let found = covering(repo)?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let here = std::fs::canonicalize(&repo.primary).map_err(|e| e.to_string())?;
+    let mut refused = None;
+    for g in found {
+        let Some(why) = git::swappable(&g.path, &here)? else {
+            return Ok(Some(g));
+        };
+        let why = format!("the grant repos.{} counts for nothing here: {why}", g.name);
+        // Said of the one that names this repository itself, if any does.
+        if refused.is_none() || g.path == here {
+            refused = Some(why);
+        }
+    }
+    refused.map_or(Ok(None), Err)
+}
+
 fn needed(repo: &Repo) -> Res<Grant> {
-    covering(repo)?.ok_or_else(|| {
+    judged(repo)?.ok_or_else(|| {
         let at = place().0;
         let here = shell_path(&repo.primary);
         match at.exists() {
@@ -361,7 +388,12 @@ struct Record {
 }
 
 fn note(repo: &Repo, id: u64, what: &str, at: &str) -> Res<()> {
-    covering(repo)?.map_or(Ok(()), |g| g.write(id, what, at))
+    // Each is tried, whatever became of the one before.
+    let done: Vec<Res<()>> = covering(repo)?
+        .iter()
+        .map(|g| g.write(id, what, at))
+        .collect();
+    done.into_iter().collect()
 }
 
 /// `id` was submitted at `at` by this session. Best effort: without the record
@@ -386,14 +418,14 @@ pub fn rejected(repo: &Repo, id: u64, at: &str) -> Res<()> {
 
 /// Whether a grant covers `repo` and holds no session for `id`'s submit at `at`.
 pub fn unrecorded(repo: &Repo, id: u64, at: &str) -> bool {
-    let Ok(Some(g)) = covering(repo) else {
-        return false;
+    let missing = |g: &Grant| {
+        g.session().is_some()
+            && g.read(id).is_ok_and(|v| {
+                !v.iter()
+                    .any(|r| r.what == "submit" && r.at == at && r.session.is_some())
+            })
     };
-    g.session().is_some()
-        && g.read(id).is_ok_and(|v| {
-            !v.iter()
-                .any(|r| r.what == "submit" && r.at == at && r.session.is_some())
-        })
+    covering(repo).is_ok_and(|v| v.iter().any(missing))
 }
 
 fn rows(repo: &Repo) -> Res<Vec<Task>> {
@@ -882,7 +914,7 @@ pub fn pending_here(repo: &Repo) -> Res<()> {
         .filter(|t| t.state == State::Done)
         .map(|t| t.id)
         .collect();
-    let g = covering(repo);
+    let g = judged(repo);
     let title = |t: &Task| crate::util::shown(&t.text, 80);
     let mut lines = Vec::new();
     for t in &tasks {

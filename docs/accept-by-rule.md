@@ -20,7 +20,7 @@ or `TASKS.md` field. And in the second case nothing owned by the user is evidenc
 
 | Claim | Proved by | Sandboxed session can forge | Unsandboxed session can forge |
 |---|---|---|---|
-| The owner granted this | `/etc/5w/grants`, a regular file owned by root in directories owned by root, none writable by group or others. The path is fixed: no variable moves it | no | no, short of `sudo` |
+| The owner granted this | `/etc/5w/grants`, a regular file owned by root in directories owned by root, none writable by group or others. The path is fixed: no variable moves it. The `path` in it passes through nothing a listed repository's sessions write, as far as 5w knows | no | no, short of `sudo` |
 | The commit is what was submitted | the branch's tip is the submitted commit, exactly; 5w reads both now | no: a new tip refuses | no |
 | Someone reviewed this commit and accepts it | a line `5w reviewed` wrote in the grant's `records` directory, naming the full commit | no: it cannot write there, only through 5w | yes: it can write the file |
 | The reviewer is not the author | the session id in 5w's own environment at submit and at review, both in the records. Every session that ever submitted the task counts as an author | only by using a second session (below) | yes |
@@ -47,6 +47,11 @@ into the records. 5w cannot tell a jail from another program: the owner chooses 
 A grant counts only while `~/.config/5w/repos` exists. Without it the trunk's `.5w.toml`, which a
 session writes, picks where 5w makes worktrees, and 5w could be made to check out forged records
 over the real ones.
+
+The allowlist also says whose sessions write where. A grant whose `path` runs through a listed
+repository's checkout or worktrees lands nothing: a session there could swap a directory on it for a
+symlink, and hand the grant to the repository that leads to. Submits and rejections are recorded
+under every grant that leads here, sound or not, so that toggling such a link hides neither.
 
 ## What stays forgeable even when sandboxed
 

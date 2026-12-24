@@ -493,18 +493,21 @@ An accept is the owner's word. The owner can instead grant one rule, once, and l
 ```
 
 **5w takes nobody's word for it.** The grant is `/etc/5w/grants`, which counts only while root owns
-it and nobody else can write it; no variable moves it. 5w prints it and never installs it: root
-should not run a binary your sessions may be able to replace. Which session submitted and which
-reviewed comes from the environment variable `session_env` names, written by 5w to the directory
-`records` names (and only while the allowlist, `~/.config/5w/repos`, lists the repository), never
-from the review refs or the queue, which any session can write. Every session that ever submitted
-the task counts as its author. A rejected commit never lands by rule, nor does a branch that moved
-after its submit, nor one that holds commits submitted for another task: that task lands first. Run
-`5w reject` as a bare call too: a sandbox that hides the grant loses the record. A review is good
-for one landing, so what the owner undid stays undone: it takes a new commit, or a new task, and a
-new review. 5w then merges the branch into the trunk, checks the merge out under `records`, runs
-`check` there (`{dir}` is its path), and lands only the files that passed: new code on the trunk
-meanwhile refuses, queue commits do not.
+it and nobody else can write it; no variable moves it. Its `path` counts only where no session could
+have led it: not through a listed repository's checkout, its recorded worktrees or `../<repo>-wt`,
+whose sessions could swap a directory there for a symlink to another repository (a worktree root set
+elsewhere is not seen: keep the path out of it). 5w prints it and never installs it: root should not
+run a binary your sessions may be able to replace. Which session submitted and which reviewed comes
+from the environment variable `session_env` names, written by 5w to the directory `records` names
+(and only while the allowlist, `~/.config/5w/repos`, lists the repository), never from the review
+refs or the queue, which any session can write. Every session that ever submitted the task counts as
+its author. A rejected commit never lands by rule, nor does a branch that moved after its submit,
+nor one that holds commits submitted for another task: that task lands first. Run `5w reject` as a
+bare call too: a sandbox that hides the grant loses the record. A review is good for one landing, so
+what the owner undid stays undone: it takes a new commit, or a new task, and a new review. 5w then
+merges the branch into the trunk, checks the merge out under `records`, runs `check` there (`{dir}`
+is its path), and lands only the files that passed: new code on the trunk meanwhile refuses, queue
+commits do not.
 
 **Three assumptions carry it.** Sessions run in a sandbox that cannot write `records`, and 5w runs
 outside it as a bare call, so its environment is the harness's. Without a sandbox a session can

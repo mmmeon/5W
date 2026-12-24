@@ -451,6 +451,125 @@ fn a_grant_needs_the_allowlist() {
     no(&r, "x", BY_RULE, "only with the repository allowlist");
 }
 
+/// #235: a path the owner granted, a directory in a checkout, swapped by a session there
+/// for a symlink to this repository.
+#[test]
+fn a_grant_whose_path_a_session_can_swap_lands_nothing() {
+    if !testable() {
+        return;
+    }
+    let (r, _) = submitted("rule-path", PASS, "");
+    let other = r.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    r.git(&other, &["init", "-q", "-b", "main"]);
+    let main = r.main.to_str().unwrap();
+    let list = || allowlist(&r, &[main, other.to_str().unwrap()]);
+    let granted_at = |p: &Path| {
+        let text = std::fs::read_to_string(grant_file(&r)).unwrap();
+        let line = format!("path = \"{main}\"");
+        assert!(text.contains(&line));
+        let text = text.replace(&line, &format!("path = \"{}\"", p.display()));
+        std::fs::write(grant_file(&r), text).unwrap();
+    };
+    ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
+    let before = trunk(&r);
+    std::os::unix::fs::symlink(&r.main, other.join("app")).unwrap();
+    list();
+    granted_at(&other.join("app"));
+    no(
+        &r,
+        "x",
+        BY_RULE,
+        "the grant repos.r counts for nothing here: ",
+    );
+    // From this one's own checkout as well.
+    std::os::unix::fs::symlink(&r.main, r.main.join("self")).unwrap();
+    grant(&r, PASS, "");
+    list();
+    granted_at(&r.main.join("self"));
+    no(&r, "x", BY_RULE, "where a session can swap it");
+    std::fs::remove_file(r.main.join("self")).unwrap();
+    // A recorded worktree, which whoever writes beside it can replace.
+    let away = r.root.join("away");
+    std::fs::create_dir(&away).unwrap();
+    let foo = away.join("foo");
+    r.git(
+        &r.main,
+        &["worktree", "add", "-q", "--detach", foo.to_str().unwrap()],
+    );
+    std::fs::remove_dir_all(&foo).unwrap();
+    std::os::unix::fs::symlink(&r.main, &foo).unwrap();
+    grant(&r, PASS, "");
+    list();
+    granted_at(&foo);
+    no(&r, "x", BY_RULE, "counts for nothing here");
+    std::fs::remove_file(&foo).unwrap();
+    r.git(&r.main, &["worktree", "prune"]);
+    // What cannot be read is not taken for sound: a worktree that is a link to itself.
+    let lost = away.join("lost");
+    r.git(
+        &r.main,
+        &["worktree", "add", "-q", "--detach", lost.to_str().unwrap()],
+    );
+    std::fs::remove_dir_all(&lost).unwrap();
+    std::os::unix::fs::symlink(&lost, &lost).unwrap();
+    grant(&r, PASS, "");
+    list();
+    no(&r, "x", BY_RULE, "the owner makes that readable");
+    std::fs::remove_file(&lost).unwrap();
+    r.git(&r.main, &["worktree", "prune"]);
+    assert_eq!(trunk(&r), before);
+    // A link of the owner's, where no session writes, is the owner's word.
+    std::os::unix::fs::symlink(&r.main, r.root.join("owners")).unwrap();
+    grant(&r, PASS, "");
+    list();
+    granted_at(&r.root.join("owners"));
+    ok(&r, "x", BY_RULE);
+    assert_ne!(trunk(&r), before);
+}
+
+/// #235: with two grants leading here, one by a link a session can take away, a rejection
+/// is on record where the landing looks once it is gone.
+#[test]
+fn a_rejection_is_recorded_under_every_grant_that_leads_here() {
+    if !testable() {
+        return;
+    }
+    let (r, _) = submitted("rule-two", PASS, "");
+    let at = tip(&r);
+    let sub = r.main.join("sub");
+    let text = std::fs::read_to_string(grant_file(&r)).unwrap();
+    let table = text.find("[repos.r]").unwrap();
+    let (head, own) = text.split_at(table);
+    let other = own
+        .replace("[repos.r]", "[repos.sub]")
+        .replace(r.main.to_str().unwrap(), sub.to_str().unwrap());
+    std::fs::write(grant_file(&r), format!("{head}{other}{own}")).unwrap();
+    ok(&r, "y", &["reviewed", "1", "--at", &at]);
+    std::os::unix::fs::symlink(&r.main, &sub).unwrap();
+    // Neither can be told sound meanwhile: a worktree is a link to itself.
+    let lost = r.root.join("lost");
+    r.git(
+        &r.main,
+        &["worktree", "add", "-q", "--detach", lost.to_str().unwrap()],
+    );
+    std::fs::remove_dir_all(&lost).unwrap();
+    std::os::unix::fs::symlink(&lost, &lost).unwrap();
+    // Said of the grant that names this repository, not of the link's.
+    no(
+        &r,
+        "x",
+        BY_RULE,
+        "the grant repos.r counts for nothing here: 5w cannot tell",
+    );
+    ok(&r, "z", &["reject", "1", "no"]);
+    std::fs::remove_file(&lost).unwrap();
+    r.git(&r.main, &["worktree", "prune"]);
+    std::fs::remove_file(&sub).unwrap();
+    ok(&r, "author", &["submit", "1", "f/x"]);
+    no(&r, "x", BY_RULE, "was rejected at");
+}
+
 #[test]
 fn a_reject_that_cannot_be_recorded_is_refused() {
     if !testable() {
