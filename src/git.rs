@@ -622,6 +622,8 @@ fn territory(e: &Entry) -> Territory {
     for c in claims {
         match real(&c) {
             Ok(at) => t.extend(at),
+            // Below what is now a file there is nothing, as below nothing.
+            Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {}
             Err(err) => fail(&c, err),
         }
         t.push(lexical(&c));
@@ -645,6 +647,10 @@ fn worktree_record(gd: &Path) -> std::io::Result<Option<PathBuf>> {
     };
     while s.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
         s.pop();
+    }
+    // Empty or cut short, which git skips: where the worktree is, nothing says.
+    if !s.ends_with(b"/.git") {
+        return Err(std::io::Error::other("names no worktree"));
     }
     let link = gd.join(std::ffi::OsStr::from_bytes(&s));
     Ok(link.parent().map(Path::to_path_buf))
