@@ -1258,17 +1258,13 @@ fn queue_commits_are_signed_when_the_repository_signs() {
             .output()
             .unwrap()
     };
-    assert!(
-        gpg(&[
-            "--quick-generate-key",
-            "t <t@example.com>",
-            "ed25519",
-            "sign",
-            "never"
-        ])
-        .status
-        .success()
-    );
+    gpg_worked(&gpg(&[
+        "--quick-generate-key",
+        "t <t@example.com>",
+        "ed25519",
+        "sign",
+        "never",
+    ]));
     let fpr = String::from_utf8_lossy(&gpg(&["--with-colons", "--list-secret-keys"]).stdout)
         .lines()
         .find_map(|l| {
