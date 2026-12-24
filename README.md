@@ -62,15 +62,15 @@ fetched fail until you fetch them (`git backfill`, or `git fetch --refetch` with
 and `audit`. `git worktree remove` is always given `--force` — without it git checks the worktree is
 clean by running `git status` through the worktree's `.git` — after 5w's own checks (below).
 A main git directory holding a `commondir` file, which has git read another repository's config, is
-refused, and so is a checkout whose git directory is not its own `.git` (`--separate-git-dir`, or
-a submodule's checkout): git takes the main work tree to be that directory's parent. Where 5w runs
-for a caller you do not trust with your account (an agent let out of its
-sandbox for this one command), keep an allowlist in `~/.config/5w/repos` (`$XDG_CONFIG_HOME/5w/repos`
-where that is set): one repository a line, absolute or under `~/` (`~` alone is the home
-directory), `#` for comments. While the file exists 5w runs only in the repositories it names, and refuses
-any other in one line naming the file — so a `.git` planted in a directory the caller runs it from,
-or a gitfile naming one, is refused rather than used. Without the file every repository is allowed,
-as before. Write it by hand: no 5w command writes it, `init` included.
+refused, and so is a checkout whose git directory is not its own `.git` (`--separate-git-dir`, or a
+submodule's checkout): git takes the main work tree to be that directory's parent. Where 5w runs for
+a caller you do not trust with your account (an agent let out of its sandbox for this one command),
+keep an allowlist in `~/.config/5w/repos` (`$XDG_CONFIG_HOME/5w/repos` where that is set): one
+repository a line, absolute or under `~/` (`~` alone is the home directory), `#` for comments. While
+the file exists 5w runs only in the repositories it names, and refuses any other in one line naming
+the file — so a `.git` planted in a directory the caller runs it from, or a gitfile naming one, is
+refused rather than used. Without the file every repository is allowed, as before. Write it by hand:
+no 5w command writes it, `init` included.
 
 An entry is a checkout's root directory (`<root>/.git` is read as `<root>`, so older lists that
 name the git directory keep working), and it admits that checkout's `.git` only while `.git` is a
@@ -104,14 +104,20 @@ repository of theirs, or write its `.git/config` directly. Such an entry admits 
 it says it "lies inside" the other, and `doctor` in the outer repository notes it. Keep such a
 repository outside, and list it there. An entry's territory is its root (as written and as real
 path), each worktree its `.git` records, `$FIVEW_WT_ROOT` and the default `../<repo>-wt`. Every
-entry claims its territory, whether or not it admits anything itself, so nothing the caller writes
-takes an entry out of another's: what decides is the allowlist, the entries' real paths and what a
-listed `.git` records. A root set with `git config 5w.worktreeRoot` is not part of it: 5w cannot
-see it without reading every listed repository's config on every run. So a repository kept inside
-another repository's configured worktree root must not be listed: `doctor` in the outer repository
-flags it ("lies inside this repository's worktree root"), but unless that root is the default, 5w
-admits it (only a repository inside one of the worktrees there is refused). A worktree you add by hand elsewhere (`git worktree add
-~/src/x`) is territory itself, but the directory it is in is not: do not keep a listed repository inside a directory the caller writes.
+entry claims its territory, whether or not it admits anything itself. One written inside another's
+checkout is reached through directories the caller writes, so a caller who swaps it for a symlink
+can have your other entries refused wherever it leads: list that repository's real path instead, if
+that is outside every listed checkout. Removing the line, or the caller removing what it names,
+drops its claim too, and an entry inside where it led is then admitted: take such an entry off the
+list with it. **Listing `~`** (a dotfiles repository) makes everything under your home directory its
+territory, so every other entry there is refused: leave `~` out, or keep that repository's checkout
+in a directory of its own. A root set with `git config 5w.worktreeRoot` is not part of an entry's
+territory: 5w cannot see it without reading every listed repository's config on every run. So a
+repository kept inside another repository's configured worktree root must not be listed: `doctor` in
+the outer repository flags it ("lies inside this repository's worktree root"), but unless that root
+is the default, 5w admits it (only a repository inside one of the worktrees there is refused). A
+worktree you add by hand elsewhere (`git worktree add ~/src/x`) is territory itself, but the
+directory it is in is not: do not keep a listed repository inside a directory the caller writes.
 
 Refused as well, while the file exists: a checkout whose git directory is kept elsewhere — `.git`
 a symlink, or a gitfile as `git init --separate-git-dir` leaves (move the git directory into the
@@ -125,9 +131,9 @@ without git reading it, so any content refuses it, unread. An empty regular file
 sandbox that protects the path (as it should) mounts an empty read-only stub over it, which leaves
 an empty file behind. The check is made once, when 5w starts: it catches a file already there, not
 one created during the run, so the sandbox must protect the path. Hardened mode does not support
-settings in the main git directory's `config.worktree`: move them into `.git/config` and empty or remove the file, and use sparse
-checkouts in linked worktrees, whose `.git/worktrees/<id>/config.worktree` is under the protected
-`.git`.
+settings in the main git directory's `config.worktree`: move them into `.git/config` and empty or
+remove the file, and use sparse checkouts in linked worktrees, whose
+`.git/worktrees/<id>/config.worktree` is under the protected `.git`.
 
 While the file exists 5w is also *hardened*: the worktree settings that pick where it writes and
 what it runs are read only from git config (the repository's own `.git/config`, which the owner
@@ -1053,24 +1059,25 @@ The queue is read by agents, so every read is priced in tokens.
   their `branch:` and `reviewed:`. `5w` edits no archived row — not even where the checkout's
   `TASKS.md` still holds it; a reopen or edit of one says to move its block back by hand.
 - **Titles are short; detail is body.** Text over `title_max` (120) is split at the first sentence
-  into a title and an indented body, by `add` and, for existing rows, by `5w split`. Lists print
-  titles; `show`, `next` and `delegate` print bodies. `5w set <id> body <text|->` rewrites one whole
-  — `-` reads stdin as `add --body` does — in a commit like any other re-field, refusing a closed
-  row. `5w set <id> body --append <text|->` adds lines after the body the row has, so adding a
-  sentence needs no read of it first: an agent that read a body with `show --json`, rebuilt it in
-  the shell and wrote it back once got an empty value from a failed read and wiped the text. It is
-  a spelling of `set` rather than a separate `note` command because it is the same edit of the same
-  field — the same commit, the same refusals, the same place in `batch` — and one more verb would be
-  one more thing to learn. For the same reason an empty or whitespace-only body, inline or from
-  stdin, is refused and names `5w set <id> body --clear`, the one way to empty a body; `--clear` on
-  a row with none commits nothing, as setting any field to what it already says does. A body whose
-  whole text is `--clear` or `--append` comes from stdin, and a word past a form's one value is
-  refused rather than dropped: quote a value that has spaces. Inside `5w
-  batch`, which is itself reading stdin, every `-` spelling (`add --body -`, `set <id> body -`,
-  `set <id> body --append -`) is refused while the batch is still being read: give the text inline
-  there. While a title is still over `title_max` it refuses and names
-  `split`, whose job the tail of that title is: otherwise the two would disagree about where the
-  title ends, and `split` would prepend the old tail to the body that replaced it.
+  into a title and an indented body, by `add` and, for existing rows, by `5w split`. `add` refuses a
+  text whose split would leave a word in the title that reads as a field (`needs:#9;` cut at its
+  `;`). Lists print titles; `show`, `next` and `delegate` print bodies. `5w set <id> body <text|->`
+  rewrites one whole — `-` reads stdin as `add --body` does — in a commit like any other re-field,
+  refusing a closed row. `5w set <id> body --append <text|->` adds lines after the body the row has,
+  so adding a sentence needs no read of it first: an agent that read a body with `show --json`,
+  rebuilt it in the shell and wrote it back once got an empty value from a failed read and wiped the
+  text. It is a spelling of `set` rather than a separate `note` command because it is the same edit
+  of the same field — the same commit, the same refusals, the same place in `batch` — and one more
+  verb would be one more thing to learn. For the same reason an empty or whitespace-only body,
+  inline or from stdin, is refused and names `5w set <id> body --clear`, the one way to empty a
+  body; `--clear` on a row with none commits nothing, as setting any field to what it already says
+  does. A body whose whole text is `--clear` or `--append` comes from stdin, and a word past a
+  form's one value is refused rather than dropped: quote a value that has spaces. Inside `5w batch`,
+  which is itself reading stdin, every `-` spelling (`add --body -`, `set <id> body -`, `set <id>
+  body --append -`) is refused while the batch is still being read: give the text inline there.
+  While a title is still over `title_max` it refuses and names `split`, whose job the tail of that
+  title is: otherwise the two would disagree about where the title ends, and `split` would prepend
+  the old tail to the body that replaced it.
 - **Output is compact off a terminal**, or with `FIVEW_AGENT=1`: one line per task
   (`#14 !3 @faces title + [branch] >lane — note`, `+` marking a body; a title still over `title_max`
   ends `…(+53 chars: 5w show 14)`), no headers, one-line
