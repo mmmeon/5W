@@ -297,6 +297,16 @@ pub fn write_options() -> std::fs::OpenOptions {
     o
 }
 
+/// `path` open for reading, a symlink in its place refused and a FIFO not
+/// waited on: what it is, the caller asks of the handle.
+pub fn open_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+}
+
 /// What is at `path`, judged by `lstat` before anything opens it: true for a
 /// regular file, false for nothing. Anything else is refused in one line: a
 /// symlink would be followed, and a FIFO or device would block the open (a
@@ -369,7 +379,6 @@ pub fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<String> 
 /// judge the open handle — a regular file of at most `cap` bytes — and read it.
 fn read_open(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
     let p = path.display();
     let refuse = |why: String| Err(std::io::Error::other(why));
     let too_big = || {
@@ -378,10 +387,7 @@ fn read_open(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
             cap >> 20
         ))
     };
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(path)?;
+    let f = open_nofollow(path)?;
     let m = f.metadata()?;
     if !m.is_file() {
         let q = shell_word(&path.to_string_lossy());

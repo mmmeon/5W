@@ -1810,21 +1810,32 @@ fn broken_note(repo: &Repo, trunk: &str) {
 /// The server's trunk, pinned when `5w.trunk` is unset or empty (on every install, so a
 /// removed pin comes back): from `FIVEW_TRUNK`, which outranks it, else from HEAD — a
 /// guess that finds no such branch judges no push as landing on it. Returns the trunk
-/// the hook judges.
-fn pin_trunk(repo: &Repo, kind: &str) -> Res<String> {
+/// the hook judges. `rerun` is the command as run.
+fn pin_trunk(repo: &Repo, kind: &str, rerun: &str) -> Res<String> {
+    if let Some((b, from)) = pending_pin(repo, kind) {
+        git::config_set(&repo.primary, "5w.trunk", &b)
+            .map_err(|e| format!("{e}; run `{rerun}` once git can write 5w.trunk there"))?;
+        println!("hook: 5w.trunk = {b} (the trunk pushes are judged against; from {from})");
+        return Ok(b);
+    }
+    Ok(repo.trunk.clone())
+}
+
+/// The trunk `pin_trunk` would write, and where it comes from: None when nothing is
+/// to be pinned. Asked before the hook is touched, so a config that cannot be
+/// written is refused with nothing changed.
+fn pending_pin(repo: &Repo, kind: &str) -> Option<(String, &'static str)> {
     if kind == "pre-receive"
         && repo.bare
         && git::config(&repo.primary, "5w.trunk").is_none_or(|s| s.is_empty())
     {
         let env = std::env::var("FIVEW_TRUNK").ok().filter(|s| !s.is_empty());
         let from = if env.is_some() { "FIVEW_TRUNK" } else { "HEAD" };
-        if let Some(b) = env.or_else(|| crate::store::head_branch(&repo.primary)) {
-            git::config_set(&repo.primary, "5w.trunk", &b)?;
-            println!("hook: 5w.trunk = {b} (the trunk pushes are judged against; from {from})");
-            return Ok(b);
-        }
+        return env
+            .or_else(|| crate::store::head_branch(&repo.primary))
+            .map(|b| (b, from));
     }
-    Ok(repo.trunk.clone())
+    None
 }
 
 pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
@@ -1856,9 +1867,26 @@ pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
     match args.first().map(|s| s.as_str()) {
         Some("install") => {
             let script = hook_script(repo, kind);
+            // Git ignores a hook that is not executable: repaired first, so no
+            // later refusal leaves the gate off.
+            if ours == Some(true) && !hook.is_executable() {
+                hook.make_executable()?;
+                println!(
+                    "hook: {} was not executable for everyone who can read it, now is",
+                    path.display()
+                );
+            }
+            // A server's pin is a write to the git config: asked about, then
+            // written, before the hook, so that a config git will not write
+            // leaves no half-install. A pin whose hook then fails to be written
+            // stays, and judges nothing until one is.
+            let pin = pending_pin(repo, kind).map(|_| Part::Config);
             match ours {
                 Some(true) if text.as_deref() == Some(script.as_str()) => {
-                    let trunk = pin_trunk(repo, kind)?;
+                    if let Some(config) = pin {
+                        require(repo, &[config], &rerun("install"))?;
+                    }
+                    let trunk = pin_trunk(repo, kind, &rerun("install"))?;
                     broken_note(repo, &trunk);
                     println!("hook: already installed at {}", path.display());
                     return Ok(());
@@ -1870,9 +1898,11 @@ pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
                 ),
                 None => {}
             }
-            require(repo, &[Part::Path(path.clone())], &rerun("install"))?;
+            let mut parts = vec![Part::Path(path.clone())];
+            parts.extend(pin);
+            require(repo, &parts, &rerun("install"))?;
+            let trunk = pin_trunk(repo, kind, &rerun("install"))?;
             hook.write(&script)?;
-            let trunk = pin_trunk(repo, kind)?;
             // Named by the trunk the hook judges: the pin just written wins over
             // what the broken config says.
             broken_note(repo, &trunk);
