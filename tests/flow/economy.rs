@@ -411,6 +411,140 @@ fn doctor_in_a_bare_repository_notes_no_missing_context_doc() {
     assert!(!out.contains("delegate.context lists"), "{out}");
 }
 
+/// #229: a linked worktree of a bare repository has no primary checkout, and the
+/// docs were looked for in the bare directory: briefs cite them as the trunk
+/// commits them, whether or not it has a worktree.
+#[test]
+fn a_brief_in_a_worktree_of_a_bare_repository_cites_the_docs_the_trunk_commits() {
+    let r = Repo::new("context-hub");
+    let before = r.git(&r.main, &["rev-parse", "HEAD"]).trim().to_string();
+    std::fs::create_dir_all(r.main.join("docs")).unwrap();
+    std::fs::write(r.main.join("docs/README.md"), "# area\n").unwrap();
+    let long = format!("# 1 here\n\n{}\n", "word ".repeat(500));
+    std::fs::write(r.main.join("README.md"), long).unwrap();
+    std::fs::write(r.root.join("outside.md"), "# 1 SECRET\n").unwrap();
+    std::os::unix::fs::symlink("README.md", r.main.join("alias.md")).unwrap();
+    std::os::unix::fs::symlink("../outside.md", r.main.join("out.md")).unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        &cfg.replace(
+            "context = []",
+            "context = [\"alias.md\", \"out.md\", \"./docs/\", \"nope.md\"]\ndoc_max_kb = 1",
+        ),
+    );
+    r.ok(
+        &r.main,
+        &[
+            "add",
+            "fix it",
+            "--body",
+            "See README.md #1, README.md #9 and out.md #1.",
+        ],
+    );
+    let hub = r.root.join("hub.git");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            r.main.to_str().unwrap(),
+            hub.to_str().unwrap(),
+        ],
+    );
+    // A server briefs nobody: the clones' doctor says it.
+    let server = r.ok(&hub, &["doctor"]);
+    for note in ["delegate.context lists", "KB and every brief", "#1 cites"] {
+        assert!(!server.contains(note), "{server}");
+    }
+
+    // No worktree has the trunk.
+    let work = r.root.join("work");
+    r.git(
+        &hub,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "s/p",
+            work.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    let brief = r.ok(&work, &["delegate", "1"]);
+    assert!(
+        brief.contains("docs: alias.md, ./docs/README.md\n"),
+        "{brief}"
+    );
+    assert!(brief.contains("README.md #1 \"1 here\""), "{brief}");
+    assert!(brief.contains("#9 — no such section"), "{brief}");
+    assert!(!brief.contains("SECRET"), "{brief}");
+
+    let doctor = r.ok(&work, &["doctor"]);
+    for gone in ["out.md", "nope.md"] {
+        let want = format!("delegate.context lists {gone}, which is no file in main's commit");
+        assert!(doctor.contains(&want), "{doctor}");
+    }
+    assert!(
+        !doctor.contains("delegate.context lists alias.md"),
+        "{doctor}"
+    );
+    assert!(
+        !doctor.contains("delegate.context lists ./docs"),
+        "{doctor}"
+    );
+    assert!(doctor.contains("alias.md is 2 KB"), "{doctor}");
+    assert!(
+        doctor.contains("#1 cites README.md #9, which no heading has"),
+        "{doctor}"
+    );
+
+    // The trunk's worktree reads the commit too, not its working copy; and the
+    // write that cites a missing section warns.
+    let trunk = r.root.join("trunk");
+    r.git(
+        &hub,
+        &["worktree", "add", "-q", trunk.to_str().unwrap(), "main"],
+    );
+    std::fs::write(trunk.join("nope.md"), "# uncommitted\n").unwrap();
+    let again = r.ok(&trunk, &["delegate", "1"]);
+    assert!(
+        again.contains("docs: alias.md, ./docs/README.md\n"),
+        "{again}"
+    );
+    let added = r.cli(&trunk, &["add", "two", "--body", "See README.md #7."]);
+    let err = String::from_utf8_lossy(&added.stderr);
+    assert!(err.contains("README.md #7 — no such section"), "{err}");
+
+    // A branch cut before the docs is told to rebase.
+    let branch = brief
+        .split_once("wt new ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap();
+    let old = r.root.join("old");
+    r.git(
+        &hub,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            old.to_str().unwrap(),
+            &before,
+        ],
+    );
+    let brief = r.ok(&work, &["delegate", "1"]);
+    let want = format!("rebase: {branch} lacks alias.md, ./docs/README.md, README.md");
+    assert!(brief.contains(&want), "{brief}");
+}
+
 #[test]
 fn a_brief_asks_who_did_the_work_and_carries_what_the_delegator_knows() {
     let r = Repo::new("brief-record");

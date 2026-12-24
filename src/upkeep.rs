@@ -523,17 +523,17 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
             ));
         }
     }
-    // Only the hook 5w installs here: pre-commit in a checkout, pre-receive in
-    // a bare repository.
-    let here = if repo.bare {
-        "pre-receive"
-    } else {
-        "pre-commit"
-    };
-    if let Some((_, hook)) = hooks.iter().find(|(k, _)| *k == here)
-        && let Some(n) = hook.skipped(here)
-    {
-        out.push(n);
+    // Only the hooks that run here: pre-commit where commits are made (a
+    // checkout, or a bare repository's worktrees), pre-receive in a bare one.
+    let commits = !repo.bare || git::has_linked_worktree(&repo.primary)?;
+    for (kind, hook) in &hooks {
+        let here = match *kind {
+            "pre-receive" => repo.bare,
+            _ => commits,
+        };
+        if here && let Some(n) = hook.skipped(kind) {
+            out.push(n);
+        }
     }
     Ok(out)
 }

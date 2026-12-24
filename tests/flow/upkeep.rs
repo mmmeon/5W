@@ -585,6 +585,48 @@ fn doctor_notes_a_skipped_hook_once_and_only_where_5w_installs_one() {
     assert_eq!(skipped(&r), 1);
 }
 
+/// #229: a bare repository with linked worktrees takes commits in them, so a
+/// skipped pre-commit hook is noted there beside pre-receive.
+#[test]
+fn doctor_in_a_worktree_of_a_bare_repository_notes_a_skipped_hook_of_either_kind() {
+    let r = Repo::new("hook-note-hub");
+    let hub = r.root.join("hub.git");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            r.main.to_str().unwrap(),
+            hub.to_str().unwrap(),
+        ],
+    );
+    let hooks = hub.join("shared-hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    for kind in ["pre-commit", "pre-receive"] {
+        std::os::unix::fs::symlink(r.root.join("x"), hooks.join(kind)).unwrap();
+    }
+    r.git(&hub, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    // A server, with no worktree, makes no commits.
+    let doc = r.ok(&hub, &["doctor"]);
+    assert!(doc.contains("the pre-receive hook "), "{doc}");
+    assert!(!doc.contains("the pre-commit hook "), "{doc}");
+
+    let work = r.root.join("work");
+    r.git(
+        &hub,
+        &["worktree", "add", "-q", work.to_str().unwrap(), "main"],
+    );
+    let doc = r.ok(&work, &["doctor"]);
+    assert!(doc.contains("the pre-receive hook "), "{doc}");
+    assert!(doc.contains("the pre-commit hook "), "{doc}");
+
+    // Its record alone is no worktree.
+    std::fs::remove_dir_all(&work).unwrap();
+    let doc = r.ok(&hub, &["doctor"]);
+    assert!(!doc.contains("the pre-commit hook "), "{doc}");
+}
+
 #[test]
 fn a_file_or_fifo_in_place_of_the_hooks_folder_is_refused_naming_the_fix() {
     let r = Repo::new("hook-fifo-folder");
