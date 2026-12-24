@@ -3381,6 +3381,37 @@ fn a_closed_row_is_immutable_but_may_be_reflowed_or_archived() {
     r.lint_history();
 }
 
+/// `split` drops the punctuation it cuts a title at: no rewording of a closed row.
+#[test]
+fn a_closed_row_split_at_any_punctuation_is_reflowed_and_not_changed() {
+    let tail = "and then a good deal more text, long enough to run past the limit a title has in this queue";
+    for (name, sep) in [("semicolon", ";"), ("comma", ","), ("colon", ":")] {
+        let r = Repo::new(&format!("split-closed-{name}"));
+        // No other comma: the last one before the limit is where the cut goes.
+        let text = format!(
+            "- [ ] #1 The first part of a title without a stop{sep} {}",
+            tail.replace(',', "")
+        );
+        r.ok(&r.main, &["add", "short"]);
+        hand_edit(&r, "- [ ] #1 short", &text);
+        r.git(&r.main, &["commit", "-qam", "chore(tasks): set #1 title"]);
+        r.ok(&r.main, &["done", "1", "--self"]);
+        r.ok(&r.main, &["split", "--all"]);
+        assert!(
+            r.tasks()
+                .contains("#1 The first part of a title without a stop via:self"),
+            "{name}: {}",
+            r.tasks()
+        );
+        r.ok(&r.main, &["lint", "HEAD"]);
+
+        // The same punctuation taken from within a title is a change.
+        hand_edit(&r, "The first part", "The first, part");
+        let err = r.fails(&r.main, &["lint"]);
+        assert!(err.contains("a closed row changed"), "{name}: {err}");
+    }
+}
+
 #[test]
 fn the_hook_blocks_a_bad_hand_edit_and_warns_without_the_binary() {
     let r = Repo::new("hook");
