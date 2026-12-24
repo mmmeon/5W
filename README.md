@@ -1519,8 +1519,20 @@ those paths afterwards, by name, so a link put there between the check and git's
 It closes the planted link, not the race; an untrusted caller that can write `.git` while 5w runs
 can still win it.
 
+Every other 5w command that writes `.git` (queue commits, review refs, `ship`, `wt new`, `wt prune`)
+asks the same, hardened, before each git call that writes: a symlink anywhere under `refs`, `logs`
+or `reftable`, in place of `HEAD`, `ORIG_HEAD`, `FETCH_HEAD`, `packed-refs` or `index`, or as
+`objects` or directly in it, is refused in one line naming it. A FIFO, socket or device among the
+refs is refused before the first git call, reads included, since git would wait on it. The reflog
+says `5w`, not the edit's own text. The same race is left, so **the complete fix is a sandbox that
+keeps all of `.git` read-only**. Two smaller things are left as well: a link at one loose object
+(`objects/<xx>/<oid>`) or an `objects/info/alternates` entry can have git refresh the modification
+time of a file elsewhere, never its content; and a FIFO at a loose object makes git wait. After a
+failure 5w writes the command and its message to `.git/5w/last-failure.md`, refusing a link there by
+the same check before the write.
+
 **What a commit can run: git itself, and no signing program.** Every git call it makes in the
-worktree, those of 5w's own pre-commit check included, points hooks at a directory that does not
+worktree from staging on, those of 5w's own pre-commit check included, points hooks at a directory that does not
 exist, switches off each hook event (`hook.<event>.enabled=false`, which also stops hooks git config
 defines), turns `core.fsmonitor` off, and empties every filter driver git config defines
 (`filter.<name>.clean=` and the rest), so a `.gitattributes` written mid-run cannot start one;

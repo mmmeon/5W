@@ -1014,6 +1014,7 @@ fn raw_at(
     env: &[(&str, &str)],
     input: Option<&[u8]>,
 ) -> Res<(bool, Vec<u8>, String)> {
+    planted(writes(args))?;
     let mut c = command_at(at, args, env);
     c.stdin(if input.is_some() {
         Stdio::piped()
@@ -1324,7 +1325,13 @@ pub fn check_env() -> Res<()> {
 /// The index `lint --staged` reads: the one the caller names, which during
 /// `git commit -a` or `git commit <path>` is git's temporary index of what is
 /// being committed.
+///
+/// None once `5w commit` runs that check itself (`Shut::every_call`): what it
+/// commits is the worktree's own index, whatever its caller's environment names.
 pub fn caller_index() -> Option<String> {
+    if EVERY_CALL.get().is_some() {
+        return None;
+    }
     std::env::var("GIT_INDEX_FILE")
         .ok()
         .filter(|s| !s.is_empty())
@@ -3150,8 +3157,11 @@ pub fn tree_of(dir: &Path, rev: &str) -> Res<String> {
 }
 
 /// Move `name` to `new`, but only while it still points at `old`; `reason` goes
-/// in the reflog. An empty `old` asks for a ref that does not exist yet.
+/// in the reflog; hardened, a fixed word does, as `reason` can hold a caller's
+/// text and a reflog swapped for a link after `planted` looked would carry it
+/// outside. An empty `old` asks for a ref that does not exist yet.
 pub fn update_ref(dir: &Path, name: &str, new: &str, old: &str, reason: &str) -> Res<()> {
+    let reason = if hardened().is_some() { "5w" } else { reason };
     git(
         dir,
         &[
@@ -3834,6 +3844,7 @@ pub fn staged_z(dir: &Path, shut: &Shut) -> Res<Vec<u8>> {
 pub fn hash_file(dir: &Path, shut: &Shut, file: std::fs::File) -> Res<String> {
     let at = locate(dir)?;
     let args = ["hash-object", "-w", "--stdin", "--no-filters"];
+    planted(true)?;
     let mut c = command_at(&at, &shut.with(&args), &[]);
     c.stdin(Stdio::from(file));
     let (ok, out, err) = run_at(&at, c, None)?;
@@ -3909,6 +3920,88 @@ pub fn move_branch(
     .map(|_| ())
 }
 
+/// Whether git run with `args` writes a ref, a reflog, an object or the index.
+/// The subcommand is what follows the leading options; one not known to only
+/// read counts as a write.
+fn writes(args: &[&str]) -> bool {
+    let mut it = args.iter();
+    let sub = loop {
+        match it.next() {
+            Some(&"-c") => {
+                it.next();
+            }
+            Some(a) if a.starts_with('-') => {}
+            Some(a) => break *a,
+            None => return false,
+        }
+    };
+    match sub {
+        "hash-object" => args.contains(&"-w"),
+        "worktree" => it.next() != Some(&"list"),
+        "config" | "rev-parse" | "log" | "rev-list" | "cat-file" | "ls-files" | "diff"
+        | "symbolic-ref" | "status" | "merge-base" | "show" | "for-each-ref" | "ls-tree"
+        | "check-ref-format" | "show-ref" | "remote" | "diff-tree" | "diff-index"
+        | "check-ignore" | "check-attr" | "patch-id" | "var" | "version" | "submodule" => false,
+        _ => true,
+    }
+}
+
+/// Hardened, refuse what a caller planted where git reads and writes refs: a
+/// sandbox leaves the common git directory writable but for `config`, `hooks`
+/// and `worktrees`. Before the first git call, anything under `refs`, `logs` or
+/// `reftable`, or a file git keeps beside them, that is a FIFO, socket or
+/// device: git waits on one forever. Before each call that `write`s, a symlink
+/// there too, or as the object store or directly in it: git follows it and
+/// writes outside the repository. Check-then-use, as `refuse_linked_ref`.
+fn planted(write: bool) -> Res<()> {
+    static READ: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if (!write && READ.get().is_some()) || hardened().is_none() {
+        return Ok(());
+    }
+    let common = &ctx()?.common;
+    let mut todo: Vec<PathBuf> = [
+        "HEAD",
+        "ORIG_HEAD",
+        "FETCH_HEAD",
+        "packed-refs",
+        "index",
+        "refs",
+        "logs",
+        "reftable",
+    ]
+    .iter()
+    .map(|n| common.join(n))
+    .collect();
+    while let Some(p) = todo.pop() {
+        // Gone, or never there: git makes it, or another git run took its lock back.
+        let Ok(t) = p.symlink_metadata().map(|m| m.file_type()) else {
+            continue;
+        };
+        if t.is_symlink() {
+            if write {
+                return Err(format!(
+                    "{} is a symlink; 5w writes refs, reflogs and the index only through real files and directories — replace the link with what it points at, then run again",
+                    esc_path(&p)
+                ));
+            }
+        } else if t.is_dir() {
+            if let Ok(dir) = std::fs::read_dir(&p) {
+                todo.extend(dir.flatten().map(|e| e.path()));
+            }
+        } else if !t.is_file() {
+            return Err(format!(
+                "{} is not a regular file (a FIFO, socket or device); remove it, then run again",
+                esc_path(&p)
+            ));
+        }
+    }
+    let _ = READ.set(());
+    if write {
+        refuse_linked_objects(common)?;
+    }
+    Ok(())
+}
+
 /// Refuse a symlink anywhere on the way to the ref `name` (`refs/heads/x`)
 /// under the common git directory `common`, or to its reflog
 /// (`logs/refs/heads/x`), the leaf included: git writes both through any
@@ -3918,7 +4011,8 @@ pub fn move_branch(
 /// too: git would wait on a FIFO forever, with the caller's entries staged. A
 /// missing component ends the walk (git creates it as a directory). Checked
 /// before git writes, so a link put there between the check and the write is
-/// not seen: the README's *Committing from a sandbox* says so. For every ref 5w writes for a caller (#207).
+/// not seen: the README's *Committing from a sandbox* says so. `planted` asks
+/// the same of every ref, before any git call that writes one.
 pub fn refuse_linked_ref(common: &Path, name: &str) -> Res<()> {
     for rel in [name.to_string(), format!("logs/{name}")] {
         let leaf = Path::new(&rel).components().count().saturating_sub(1);
@@ -4006,7 +4100,21 @@ mod tests {
     use super::busy;
     use super::esc_text;
     use super::unrecordable;
+    use super::writes;
     use std::path::Path;
+    #[test]
+    fn a_git_call_that_writes_is_told_past_its_options() {
+        assert!(writes(&["update-ref", "-d", "x"]));
+        assert!(writes(&[
+            "-c",
+            "status=log",
+            "--literal-pathspecs",
+            "commit"
+        ]));
+        assert!(writes(&["hash-object", "-w"]) && !writes(&["hash-object", "--stdin"]));
+        assert!(writes(&["worktree", "add"]) && !writes(&["worktree", "list"]));
+        assert!(!writes(&["-c", "update-ref=x", "status"]) && writes(&["unheard-of"]));
+    }
     #[test]
     fn a_busy_worktree_is_named_in_one_line() {
         let raw =
