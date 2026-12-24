@@ -2378,4 +2378,53 @@ fn ship_names_a_busy_worktree_recorded_by_a_relative_path() {
     let rel = format!("{up}{}/.git\n", at.strip_prefix("/").unwrap().display());
     std::fs::write(admin.join("gitdir"), rel).unwrap();
     busy_refusal(&r, &wt, "rebase", &[&["ship", "s/p"]]);
+/// A rewritten submit keeps one parent and a stale `At:`; where that parent is
+/// an event of the task, the rounds below it are still read.
+#[test]
+fn a_one_parent_submit_on_an_event_keeps_the_rounds_below() {
+    let r = rejected_and_moved_two("lonesubmit", false);
+    let gone = "1234567890".repeat(4);
+    let msg = format!("s\n\nReview: submit\nTask: 2\nBranch: a/other\nAt: {gone}");
+    let name = "refs/5w/review/2";
+    let s = r.git(
+        &r.main,
+        &["commit-tree", "main^{tree}", "-p", name, "-m", &msg],
+    );
+    r.git(&r.main, &["update-ref", name, &s]);
+    let err = r.refuses(&r.main, &["ship", "--sync", "a/x"]);
+    assert!(err.contains("a/x was rejected for #2"), "{err}");
+}
+
+/// One task's cut chain does not make a landed work message count for another.
+#[test]
+fn a_cut_chain_adds_no_event_to_another_task() {
+    let r = rejected_and_moved_two("cutother", false);
+    let forged = "work\n\nReview: reject\nTask: 1\nBranch: a/z\nRework: forged";
+    let w = r.git(
+        &r.main,
+        &["commit-tree", "main^{tree}", "-p", "main", "-m", forged],
+    );
+    let gone = "1234567890".repeat(4);
+    let msg = format!("s\n\nReview: submit\nTask: 1\nBranch: a/y\nAt: {gone}");
+    let o = r.git(
+        &r.main,
+        &["commit-tree", "main^{tree}", "-p", &w, "-m", &msg],
+    );
+    r.git(&r.main, &["update-ref", "refs/5w/log/1", &o]);
+    let land = [
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        "main",
+        "-p",
+        &w,
+        "-p",
+        "refs/5w/review/2",
+        "-m",
+        "land",
+    ];
+    let m = r.git(&r.main, &land);
+    r.git(&r.main, &["update-ref", "refs/heads/main", &m]);
+    let audit = r.ok(&r.main, &["audit"]);
+    assert!(audit.contains("1 rejections on 1 tasks"), "{audit}");
 }
