@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 
+mod status;
+
 pub const USAGE: &str = concat!(
     "\
 usage: 5w <command> [args]
@@ -17,25 +19,30 @@ read
   ready [filters] [out]   unblocked delegable work, easiest first (default)
   next [filters] [out]    the first ready task, with its body
   ls [filters] [out]      open and submitted tasks
+  status [filters] [out]  who each open row waits on, and the state of its branch
   blocked | levels | all  what waits on what · counts · every queued task
-  show <id> [--json]      one task, archived ones included
+  show <id> [--json]      one task, archived ones included; --json: body, needs, unmet are arrays (body: one string per line)
   delegate <id> [--agent <name>] [--param <key>=<value>]...   the brief for whoever does it; flags go in it, nothing is stored
   review [--checklist] [--json|--ids]   submitted work, with drift since submit
+  pending                 what waits for the owner, in every repository the allowlist names
   doctor                  check the file
   audit [--since <rev|date>] [--json]   how this repository has used 5W, from its history
 
 write (a queue edit commits itself to the trunk, and only itself)
   add <text> [fields] [--body <text>|-]   over-long text is split into title + body
   ask <from-id> <text> [--rec <text>]   worker: file an owner question linked to the task that raised it
-  set <id> <area|level|lane|needs|from|branch|body> <value|->   body also --append <text|-> | --clear
+  set <id> <area|level|lane|needs|from|branch|body> <value|->   body also --append <text|-> | --clear; body - reads stdin; other fields: - clears
   submit <id> [branch] [--agent <name>] [--model <id>] [--param <key>=<value>]...   worker: hand it back, saying who did it (writes the review ref, not a commit)
   accept <id>... [--at <rev>] [--force]   several ids: one commit; a refusal accepts none
+  accept --by-rule <id> [--dry-run]   land it if the owner's grant and the evidence say so
+  reviewed <id> --at <commit>   reviewer, in another session than the author's: say that commit is good
   reject <id> <reason>    send it back (writes the review ref, not a commit)
   done <id> --<close> [answer]   close without review; flag per lane (--self, --decided <answer>)
   open <id>
   archive                 move closed tasks to the archive file
   split [--all]           shorten over-long titles into title + body
   batch                   write commands from stdin, one per line: one commit, or none if any refuses
+  grant <repo>... --check <command> [--owner-path <path>]...   print the grant accept --by-rule needs, for the owner to install
 
 protocol (PROTOCOL.md — the rules, for editing without the tool)
   lint [--staged | <rev> | <a>..<b>]   check queue edits follow it
@@ -443,6 +450,9 @@ impl<'a> Q<'a> {
             if let Some(a) = &t.answer {
                 out += &format!(",\"answer\":{}", js(a));
             }
+            if let Some(b) = &t.by {
+                out += &format!(",\"by\":{}", js(b));
+            }
             out += &self.worker_json(t);
         }
         out + "}"
@@ -551,7 +561,7 @@ const OUT: &[&str] = &["--json", "--ids", "--limit", "--full"];
 /// `submit`) or take text that may start with `--` (`reject`, `set`).
 fn flags_of(cmd: &str) -> Option<&'static [&'static str]> {
     Some(match cmd {
-        "ready" | "next" | "ls" | "list" | "blocked" | "all" => OUT,
+        "ready" | "next" | "ls" | "list" | "blocked" | "all" | "status" => OUT,
         "show" => &["--json"],
         "review" => &["--checklist", "--json", "--ids", "--full"],
         "split" => &["--all"],
@@ -594,6 +604,7 @@ pub fn run(repo: &Repo, cmd: &str, args: &[String]) -> Res<()> {
         "ls" | "list" => ls(repo, args),
         "blocked" => blocked(repo, args),
         "levels" => levels(repo),
+        "status" => status::run(repo, args),
         "all" => all(repo, args),
         "show" => show(repo, args),
         "delegate" => delegate(repo, args),
@@ -605,6 +616,8 @@ pub fn run(repo: &Repo, cmd: &str, args: &[String]) -> Res<()> {
         "submit" => submit(repo, args),
         "review" => review(repo, args),
         "accept" => accept(repo, args),
+        "reviewed" => crate::rule::reviewed(repo, args),
+        "pending" => crate::rule::pending_here(repo),
         "reject" => reject(repo, args),
         "done" => done(repo, args),
         "open" | "reopen" => reopen(repo, arg(args, 0, "open <id>")?),
@@ -938,6 +951,9 @@ fn print_task(q: &Q, t: &Task) {
     if let Some(v) = &t.via {
         facts.push(format!("via:{v}"));
     }
+    if let Some(v) = &t.by {
+        facts.push(format!("by:{v}"));
+    }
     if !facts.is_empty() {
         println!("{}", facts.join(" · "));
     }
@@ -1090,6 +1106,10 @@ fn delegate(repo: &Repo, args: &[String]) -> Res<()> {
 /// (ending `/`) is `<dir>/<area>.md` where that exists, else the directory's
 /// `README.md` or `index.md`, else nothing — never the directory.
 fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
+    // Before any stat: a path outside the checkout is not looked at.
+    if !crate::config::doc_path_ok(path) {
+        return None;
+    }
     let Some(dir) = path.strip_suffix('/') else {
         return Some(path.to_string());
     };
@@ -1098,7 +1118,7 @@ fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
         .map(String::as_str)
         .chain(["README.md", "index.md"])
         .map(|f| format!("{dir}/{f}"))
-        .find(|f| root.join(f).is_file())
+        .find(|f| inside(root, f) && root.join(f).is_file())
 }
 
 /// Whether a brief may cite `rel` in `root`: a path inside it by its text and,
@@ -1106,7 +1126,14 @@ fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
 fn inside(root: &Path, rel: &str) -> bool {
     // Not there, or a link to nothing, reads as outside: not cited, so a
     // brief never tells whether a path outside exists.
-    crate::util::resolved_inside(root, rel).is_some()
+    // Judged again where it leads: a link in the checkout can lead into `.git`.
+    crate::config::doc_path_ok(rel)
+        && crate::util::resolved_inside(root, rel)
+            .zip(root.canonicalize().ok())
+            .is_some_and(|(p, r)| {
+                p.strip_prefix(r)
+                    .is_ok_and(|p| crate::config::doc_path_ok(&p.to_string_lossy()))
+            })
 }
 
 /// The docs a brief for a task in `area` cites whole, resolved against `root`:
@@ -1119,7 +1146,12 @@ fn cited_docs(root: &Path, cfg: &crate::config::Config, area: Option<&str>) -> V
         .filter(|f| inside(root, f) && root.join(f).is_file())
         .collect();
     if let Some(a) = area {
-        for d in &cfg.area_docs {
+        // The entry itself is judged: joined to the area, `/x` reads as inside.
+        for d in cfg
+            .area_docs
+            .iter()
+            .filter(|d| crate::config::doc_path_ok(d))
+        {
             if let Some(f) = resolve_doc(root, &format!("{a}/{d}"), area)
                 .filter(|f| inside(root, f) && root.join(f).is_file() && !docs.contains(f))
             {
@@ -1142,7 +1174,7 @@ fn task_refs(repo: &Repo, area: Option<&str>, text: &str) -> Vec<String> {
         .chain(area.into_iter().flat_map(|a| {
             cfg.area_docs
                 .iter()
-                .filter(|d| d.ends_with('/'))
+                .filter(|d| d.ends_with('/') && crate::config::doc_path_ok(d))
                 .map(move |d| format!("{a}/{d}"))
         }))
         .collect();
@@ -1200,7 +1232,9 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
             docs.iter()
                 .map(String::as_str)
                 .chain(refs.iter().filter_map(|r| r.split(' ').next()))
-                .filter(|f| repo.primary.join(f).is_file() && !w.join(f).is_file())
+                .filter(|f| {
+                    repo.primary.join(f).is_file() && !(inside(w, f) && w.join(f).is_file())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1237,17 +1271,18 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         let _ = writeln!(
             out,
             "refs: {} — read these sections, not whole files",
-            shown.join(", ")
+            crate::git::esc_text(&shown.join(", "))
         );
     }
     if !docs.is_empty() {
-        let _ = writeln!(out, "docs: {}", docs.join(", "));
+        let shown: Vec<String> = docs.iter().map(|d| crate::git::esc_text(d)).collect();
+        let _ = writeln!(out, "docs: {}", shown.join(", "));
     }
     if !missing.is_empty() {
         let _ = writeln!(
             out,
             "rebase: {branch} lacks {} — git rebase {} in its worktree first",
-            missing.join(", "),
+            crate::git::esc_text(&missing.join(", ")),
             repo.trunk
         );
     }
@@ -1351,9 +1386,10 @@ fn doctor(repo: &Repo) -> Res<()> {
 
 /// One note per `delegate.context` entry that names no file (an entry ending
 /// `/`: no directory) in the checkout, which briefs leave out. Missing and
-/// leading out of the checkout read alike (`util::resolved_inside`), so the note
-/// never tells whether a path outside exists. None in a bare repository, which
-/// has no checkout.
+/// leading out of the checkout read alike (`inside`), so the note
+/// never tells whether a path outside exists. An entry that is outside by its
+/// text is `skipped_doc_notes`'s. None in a bare repository, which has no
+/// checkout.
 fn missing_context_notes(repo: &Repo) -> Vec<String> {
     if repo.bare {
         return vec![];
@@ -1361,18 +1397,41 @@ fn missing_context_notes(repo: &Repo) -> Vec<String> {
     repo.cfg
         .context_docs
         .iter()
+        .filter(|d| crate::config::doc_path_ok(d))
         .filter(|d| {
             let dir = d.ends_with('/');
-            !crate::util::resolved_inside(&repo.primary, d.trim_end_matches('/'))
-                .is_some_and(|p| if dir { p.is_dir() } else { p.is_file() })
+            let rel = d.trim_end_matches('/');
+            let p = repo.primary.join(rel);
+            !(inside(&repo.primary, rel) && if dir { p.is_dir() } else { p.is_file() })
         })
         .map(|d| {
             let what = if d.ends_with('/') { "directory" } else { "file" };
+            let d = crate::util::shown(d, 120);
             format!(
-                "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it), so briefs leave it out — fix the path or drop it"
+                "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it or into .git), so briefs leave it out — fix the path or drop it"
             )
         })
         .collect()
+}
+
+/// One note per `delegate.context` or `area_docs` entry that no brief cites: a
+/// path outside the checkout (absolute, with a `..`, or in `.git`), by key and
+/// value. The path itself is never looked at.
+fn skipped_doc_notes(cfg: &crate::config::Config) -> Vec<String> {
+    [
+        ("delegate.context", &cfg.context_docs),
+        ("delegate.area_docs", &cfg.area_docs),
+    ]
+    .into_iter()
+    .flat_map(|(k, v)| v.iter().map(move |d| (k, d)))
+    .filter(|(_, d)| !crate::config::doc_path_ok(d))
+    .map(|(k, d)| {
+        format!(
+            "{k} entry \"{}\" is skipped by every brief: not a relative path inside the checkout free of .., .git and control characters — fix it or drop it",
+            crate::util::shown(d, 120)
+        )
+    })
+    .collect()
 }
 
 /// One note per doc that briefs cite whole (`delegate.context`, and the area docs
@@ -1404,7 +1463,8 @@ fn heavy_doc_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
         let kb = m.len() / 1024;
         if m.is_file() && kb > cfg.doc_max_kb as u64 && seen.insert(d.clone()) {
             notes.push(format!(
-                "{d} is {kb} KB and every brief cites it whole (limit {} KB, delegate.doc_max_kb) — cut it down, split it into a directory (an entry ending / cites <dir>/<area>.md, else its README.md or index.md), or drop it from delegate.context/area_docs",
+                "{} is {kb} KB and every brief cites it whole (limit {} KB, delegate.doc_max_kb) — cut it down, split it into a directory (an entry ending / cites <dir>/<area>.md, else its README.md or index.md), or drop it from delegate.context/area_docs",
+                crate::git::esc_text(&d),
                 cfg.doc_max_kb
             ));
         }
@@ -1647,6 +1707,13 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
             review::ref_name(id)
         ));
     }
+    let open = |id: &u64| tasks.iter().any(|t| t.id == *id && t.state != State::Done);
+    for id in review::silent(repo).into_iter().filter(open) {
+        notes.push(format!(
+            "{} holds no review event, so #{id} reads open — `git log {0}` shows what is on it, and `git update-ref -d {0}` clears it so that the task can be submitted",
+            review::ref_name(id)
+        ));
+    }
     for remote in review::unfetched_remotes(repo) {
         notes.push(format!(
             "{remote} is not fetched for review refs, so submitted work reads open here — `git config --add remote.{remote}.fetch \"+refs/5w/*:refs/5w/*\"`"
@@ -1671,6 +1738,8 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::wt::stack_notes(repo));
     notes.extend(crate::wt::moved_note(repo));
     notes.extend(crate::git::inner_entry_notes(&repo.wt_root_named().0));
+    notes.extend(crate::writable::open_worktree_notes(&repo.common));
+    notes.extend(skipped_doc_notes(&repo.cfg));
     notes.extend(heavy_doc_notes(repo, &tasks));
     notes.extend(missing_context_notes(repo));
     notes.extend(section_notes(repo, &tasks));
@@ -1771,6 +1840,15 @@ fn normalise_field(a: &str) -> String {
     }
 }
 
+/// The first word of `text` that a task line would read as a field.
+fn field_word(text: &str) -> Option<&str> {
+    queue::tokenize(text)
+        .into_iter()
+        .map(|t| (t.kind, &text[t.start..t.end]))
+        .find(|&(kind, w)| kind != Kind::Text || queue::branch_lookalike(w))
+        .map(|(_, w)| w)
+}
+
 fn add(repo: &Repo, args: &[String]) -> Res<()> {
     let usage =
         "usage: 5w add <text> [@area] [!n] [>lane] [needs:#1,#2] [from:#n] [--body <text>|-]";
@@ -1822,16 +1900,18 @@ fn add(repo: &Repo, args: &[String]) -> Res<()> {
             lane = f[1..].to_string();
         }
     }
-    for tok in queue::tokenize(&text) {
-        let w = &text[tok.start..tok.end];
-        if tok.kind != Kind::Text || queue::branch_lookalike(w) {
-            bail!(
-                "text contains {w:?}, which reads as a field — pass fields as separate arguments, or reword it"
-            );
-        }
+    if let Some(w) = field_word(&text) {
+        bail!(
+            "text contains {w:?}, which reads as a field — pass fields as separate arguments, or reword it"
+        );
     }
     let mut body_lines = Vec::new();
     if let Some((title, rest)) = queue::split_title(&text, repo.cfg.title_max) {
+        // The cut drops punctuation, so `needs:#9;` in prose would end the
+        // title as `needs:#9`, a field nobody checked.
+        if let Some(w) = field_word(&title) {
+            bail!("splitting the title would leave {w:?}, which reads as a field — reword it");
+        }
         println!(
             "  (text over {} chars: the rest went to the body)",
             repo.cfg.title_max
@@ -1925,7 +2005,7 @@ fn ask(repo: &Repo, args: &[String]) -> Res<()> {
 }
 
 fn set(repo: &Repo, args: &[String]) -> Res<()> {
-    let usage = "usage: 5w set <id> <area|level|lane|needs|from|branch|body> <value|->, or body --append <text|-> | --clear";
+    let usage = "usage: 5w set <id> <area|level|lane|needs|from|branch|body> <value|->, or body --append <text|-> | --clear; - reads stdin for body, clears the others (5w set --help)";
     let id = parse_id(args.first().ok_or(usage)?)?;
     let field = args.get(1).ok_or(usage)?.as_str();
     let value = args.get(2).ok_or(usage)?.as_str();
@@ -2091,6 +2171,16 @@ pub fn submit_at(
     {
         bail!("#{id} names branch {b}, not {branch}");
     }
+    // Its own review's last commit is no work, and submitted would read as the
+    // one the review opened on: every round below it would be lost.
+    if [review::ref_name(id), review::log_ref_name(id)]
+        .iter()
+        .any(|r| git::rev(&repo.primary, r).as_deref() == Some(tip))
+    {
+        bail!(
+            "{branch} is at #{id}'s review ref, not at work of its own; put it back on your commits (`git branch -f {branch} <commit>`), then submit"
+        );
+    }
     let prev = review::last(repo, id);
     let mut worker = worker.clone();
     if let Some(p) = &prev
@@ -2099,6 +2189,15 @@ pub fn submit_at(
     {
         worker = p.worker.corrected(&worker);
         if worker == p.worker {
+            // The same commit again, only to say which session submits it.
+            if crate::rule::unrecorded(repo, id, tip) {
+                crate::rule::submitted(repo, id, tip);
+                println!(
+                    "  #{id} already submitted at {}; session recorded",
+                    short(tip)
+                );
+                return Ok(());
+            }
             bail!("#{id} is already submitted at {}", short(tip));
         }
         params_fit(&worker)?;
@@ -2120,6 +2219,7 @@ pub fn submit_at(
         },
         prev.as_ref(),
     )?;
+    crate::rule::submitted(repo, id, &sha);
     println!(
         "  #{id} submitted — {branch} at {}{}",
         short(&sha),
@@ -2251,7 +2351,10 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
 }
 
 fn accept(repo: &Repo, args: &[String]) -> Res<()> {
-    let usage = "usage: 5w accept <id>... [--at <rev>] [--force]";
+    if args.iter().any(|a| a == "--by-rule") {
+        return crate::rule::accept(repo, args);
+    }
+    let usage = "usage: 5w accept <id>... [--at <rev>] [--force] | --by-rule <id> [--dry-run]";
     let mut ids = Vec::new();
     let mut at = None;
     let mut force = false;
@@ -2288,7 +2391,7 @@ fn accept(repo: &Repo, args: &[String]) -> Res<()> {
     if ids.len() > 1 && !store::batching() {
         return store::batch(repo, || {
             for &id in &ids {
-                accept_one(repo, id, at.as_deref(), force, None, false)
+                accept_one(repo, id, at.as_deref(), force, None, false, None)
                     .map(|_| ())
                     .map_err(|e| format!("{e}; nothing accepted"))?;
             }
@@ -2296,7 +2399,7 @@ fn accept(repo: &Repo, args: &[String]) -> Res<()> {
         });
     }
     for &id in &ids {
-        accept_one(repo, id, at.as_deref(), force, None, false)?;
+        accept_one(repo, id, at.as_deref(), force, None, false, None)?;
     }
     Ok(())
 }
@@ -2346,6 +2449,7 @@ pub fn accept_one(
     force: bool,
     trailer: Option<&str>,
     fold: bool,
+    by: Option<&str>,
 ) -> Res<Option<(String, String)>> {
     let tasks = &repo.cfg.cmd_tasks;
     let q = Q::load(repo)?;
@@ -2497,6 +2601,7 @@ pub fn accept_one(
                 let l = queue::set_mark(l, State::Done);
                 let l = queue::set_field(&l, Kind::Rework, None);
                 let l = queue::set_field(&l, Kind::Via, Some("review"));
+                let l = queue::set_field(&l, Kind::By, by);
                 // The close is where the review lands in the file: the ref
                 // carried `submitted:` while the row was `[ ]`.
                 let l = queue::set_field(&l, Kind::Submitted, sub.as_deref());
@@ -2622,6 +2727,11 @@ fn reject(repo: &Repo, args: &[String]) -> Res<()> {
             "#{id} was never submitted, so there is nothing to reject — worker: `{tasks} submit {id} <branch>`"
         ),
         State::Review => {}
+    }
+    // First, and a refusal if it fails: a rejection the grant's records miss
+    // would leave the commit free to land by rule once submitted again.
+    if let Some(at) = q.get(id)?.submitted.as_deref() {
+        crate::rule::rejected(repo, id, at)?;
     }
     // A verdict is a review event, not a queue commit: the row never left `[ ]`.
     let prev = review::last(repo, id);
@@ -2770,6 +2880,7 @@ fn reopen(repo: &Repo, id: &str) -> Res<()> {
                 |l| {
                     let l = queue::set_mark(l, State::Open);
                     let l = queue::set_field(&l, Kind::Via, None);
+                    let l = queue::set_field(&l, Kind::By, None);
                     let l = queue::set_field(&l, Kind::Answer, None);
                     let l = queue::set_field(&l, Kind::Reviewed, None);
                     queue::set_field(&l, Kind::Submitted, None)

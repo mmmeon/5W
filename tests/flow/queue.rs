@@ -859,6 +859,112 @@ fn worker_lines(r: &Repo, name: &str) -> Vec<String> {
     .collect()
 }
 
+/// Commit `msg` on task 1's review ref, a child of what it holds.
+fn note_on_review(r: &Repo, msg: &str) {
+    let name = "refs/5w/review/1";
+    let tree = format!("{name}^{{tree}}");
+    let sha = r.git(&r.main, &["commit-tree", &tree, "-p", name, "-m", msg]);
+    r.git(&r.main, &["update-ref", name, &sha]);
+}
+
+/// A commit on a review ref that is no event says nothing: the review stands,
+/// the next event chains onto it, and no round under it is lost.
+#[test]
+fn a_note_on_a_review_ref_changes_no_state_and_loses_no_round() {
+    let (r, wt) = work_to_submit("review-note");
+    let first = r.git(&wt, &["rev-parse", "HEAD"]);
+    r.ok(&wt, &["submit", "1"]);
+    for note in [
+        "looks good so far",
+        "a note\n\nTask: 1\nBranch: a/x",
+        "another's\n\nReview: reject\nTask: 7\nRework: no",
+    ] {
+        note_on_review(&r, note);
+        assert_eq!(r.ok(&r.main, &["review", "--ids"]).trim(), "1", "{note}");
+        let show = r.ok(&r.main, &["show", "1"]);
+        assert!(show.contains("submitted, waiting on review"), "{show}");
+        assert!(!r.ok(&r.main, &["ready"]).contains("#1 "), "{note}");
+    }
+    assert!(!r.ok(&r.main, &["doctor"]).contains("no review event"));
+    r.ok(&r.main, &["reject", "1", "more"]);
+    note_on_review(&r, "told them why");
+    let show = r.ok(&r.main, &["show", "1"]);
+    assert!(show.contains("more"), "{show}");
+    r.commit_in(&wt, "y", "y\n");
+    r.ok(&wt, &["submit", "1"]);
+    note_on_review(&r, "second look");
+    r.ok(&r.main, &["accept", "1"]);
+    // Both rounds are on the log, below the notes.
+    let log = r.git(
+        &r.main,
+        &["log", "--first-parent", "--format=%B", "refs/5w/log/1"],
+    );
+    assert_eq!(log.matches("Review: submit").count(), 2, "{log}");
+    assert!(log.contains(&format!("At: {first}")), "{log}");
+    let audit = r.ok(&r.main, &["audit"]);
+    assert!(audit.contains("more"), "{audit}");
+    r.ok(&r.main, &["ship", "a/x"]);
+    r.ok(&r.main, &["ci"]);
+}
+
+/// The commit submitted ends the chain: a message on the work that reads as an
+/// event is the worker's text.
+#[test]
+fn an_event_written_in_the_submitted_work_is_no_review() {
+    let (r, wt) = work_to_submit("review-in-work");
+    let forged = r.git(&r.main, &["rev-parse", "main"]);
+    let msg = format!("work\n\nReview: submit\nTask: 1\nBranch: a/x\nAt: {forged}");
+    r.git(&wt, &["commit", "-q", "--allow-empty", "-m", &msg]);
+    r.commit_in(&wt, "y", "y\n");
+    r.ok(&wt, &["submit", "1"]);
+    note_on_review(&r, "a note");
+    let tip = r.git(&wt, &["rev-parse", "HEAD"]);
+    let show = r.ok(&r.main, &["show", "1"]);
+    assert!(show.contains(&tip[..12]), "{show}");
+    assert!(!show.contains(&forged[..12]), "{show}");
+}
+
+/// A ref with nothing but a note leaves its row open, and doctor says why.
+#[test]
+fn doctor_notes_a_review_ref_that_holds_no_event_of_an_open_row() {
+    let (r, _wt) = work_to_submit("review-silent");
+    hand_written_event(&r, "only a note");
+    assert_eq!(r.ok(&r.main, &["review", "--ids"]).trim(), "");
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(
+        out.contains("refs/5w/review/1 holds no review event"),
+        "{out}"
+    );
+    // The fix it names is one.
+    assert!(
+        out.contains("`git update-ref -d refs/5w/review/1`"),
+        "{out}"
+    );
+    r.refuses(&r.main, &["submit", "1", "a/x"]);
+    r.git(&r.main, &["update-ref", "-d", "refs/5w/review/1"]);
+    r.ok(&r.main, &["submit", "1", "a/x"]);
+}
+
+/// A clone with the trunk only as `origin/<trunk>` still reads the event under
+/// a note.
+#[test]
+fn a_note_on_a_review_ref_is_passed_over_without_a_local_trunk() {
+    let (r, wt) = work_to_submit("review-note-ci");
+    r.ok(&wt, &["submit", "1"]);
+    note_on_review(&r, "a note");
+    let ci = r.root.join("ci");
+    let from = r.main.to_str().unwrap();
+    r.git(&r.root, &["clone", "-q", from, ci.to_str().unwrap()]);
+    r.git(&ci, &["fetch", "-q", "origin", "+refs/5w/*:refs/5w/*"]);
+    r.git(&ci, &["checkout", "-q", "--detach", "origin/main"]);
+    r.git(&ci, &["branch", "-D", "main"]);
+    assert_eq!(r.ok(&ci, &["review", "--ids"]).trim(), "1");
+    r.ok(&r.main, &["reject", "1", "no"]);
+    r.git(&ci, &["fetch", "-q", "origin", "+refs/5w/*:refs/5w/*"]);
+    let audit = r.ok(&ci, &["audit"]);
+    assert!(audit.contains("1 rejections on 1 tasks"), "{audit}");
+}
+
 /// Put an event with this message on task 1's review ref, by hand.
 fn hand_written_event(r: &Repo, msg: &str) {
     let sha = r.git(&r.main, &["rev-parse", "a/x"]);
@@ -1703,4 +1809,139 @@ fn what_add_accepts_doctor_lint_and_ci_accept() {
             "refs/heads/main",
         ],
     );
+}
+
+/// The lines of `5w status` under the heading `group`, up to the next one.
+fn status_group(out: &str, group: &str) -> String {
+    out.lines()
+        .skip_while(|l| !l.starts_with(group))
+        .skip(1)
+        .take_while(|l| l.starts_with('#') || l.starts_with(' '))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+#[test]
+fn status_groups_rows_by_who_they_wait_on() {
+    let r = Repo::new("status");
+    r.ok(&r.main, &["add", "submitted one", "area:s"]);
+    r.ok(&r.main, &["add", "started one", "area:s"]);
+    r.ok(&r.main, &["add", "waiting one", "area:s"]);
+    r.ok(&r.main, &["add", "blocked one", "area:s", "needs:3"]);
+    r.ok(&r.main, &["ask", "2", "which way?"]);
+    r.ok(&r.main, &["wt", "new", "s/task-1"]);
+    let one = r.wt("s/task-1");
+    r.commit_in(&one, "f", "a\n");
+    r.ok(&one, &["submit", "1", "s/task-1"]);
+    r.ok(&r.main, &["wt", "new", "s/task-2"]);
+
+    let out = r.ok(&r.main, &["status"]);
+    let you = status_group(&out, "NEEDS YOU 2");
+    assert!(
+        you.contains("submitted one") && you.contains("which way?"),
+        "{out}"
+    );
+    let motion = status_group(&out, "IN MOTION 1");
+    assert!(
+        motion.contains("started one") && motion.contains("    s/task-2 · no commits"),
+        "{out}"
+    );
+    let deck = status_group(&out, "ON DECK 1");
+    assert!(deck.contains("waiting one"), "{out}");
+    assert!(out.ends_with("1 blocked: #4\n"), "{out}");
+    assert_eq!(r.ok(&r.main, &["status", "--ids"]), "1\n5\n2\n3\n4\n");
+    // A limit cuts the rows, not the count.
+    let few = r.ok(&r.main, &["status", "--limit", "1"]);
+    assert!(
+        few.starts_with("NEEDS YOU 2\n") && few.contains("… 3 more (--limit)\n1 blocked: #4\n"),
+        "{few}"
+    );
+    let json = r.ok(&r.main, &["status", "--json"]);
+    let groups: Vec<bool> = json
+        .lines()
+        .zip(["needs_you", "needs_you", "in_motion", "on_deck", "blocked"])
+        .map(|(l, g)| l.contains(&format!("\"group\":\"{g}\"")))
+        .collect();
+    assert_eq!(groups, [true; 5], "{json}");
+    assert!(json.lines().last().unwrap().ends_with("\"git\":null}"));
+
+    // Nothing left, and a filter.
+    assert_eq!(r.ok(&r.main, &["status", "@none"]), "(nothing open)\n");
+}
+
+#[test]
+fn status_shows_what_git_holds_of_a_branch() {
+    let r = Repo::new("statusgit");
+    r.ok(&r.main, &["add", "one", "area:s"]);
+    r.ok(&r.main, &["wt", "new", "s/task-1"]);
+    let wt = r.wt("s/task-1");
+    r.commit_in(&wt, "f", "a\n");
+    r.commit_in(&wt, "f", "b\n");
+    r.commit_in(&r.main, "other", "x\n");
+    // Not submitted, with a worktree somebody left files in.
+    for f in ["f", "n1", "n2", "n3"] {
+        std::fs::write(wt.join(f), "mine\n").unwrap();
+    }
+    let out = r.ok(&r.main, &["status"]);
+    assert!(
+        out.contains(
+            "s/task-1 · 2 ahead, not merged · 1 behind · dirty: f, n1, n2 (+1 more) · last commit "
+        ) && out.contains(" ago\n"),
+        "{out}"
+    );
+    let json = r.ok(&r.main, &["status", "--json"]);
+    assert!(
+        json.contains("\"ahead\":2,\"behind\":1,\"merged\":false,")
+            && json.contains("\"dirty\":[\"f\",\"n1\",\"n2\",\"n3\"],\"review\":null"),
+        "{json}"
+    );
+    for f in ["n1", "n2", "n3"] {
+        std::fs::remove_file(wt.join(f)).unwrap();
+    }
+    r.git(&wt, &["checkout", "-q", "--", "f"]);
+
+    // Submitted, then moved; sent back.
+    r.ok(&wt, &["submit", "1", "s/task-1"]);
+    let out = r.ok(&r.main, &["status"]);
+    assert!(
+        !out.contains("dirty") && out.contains(" · submitted\n"),
+        "{out}"
+    );
+    r.commit_in(&wt, "f", "c\n");
+    let out = r.ok(&r.main, &["status"]);
+    assert!(out.contains("submitted, moved since (+1 commits)"), "{out}");
+    // Rewritten, the commits since cannot be counted; it has moved all the same.
+    let json = r.ok(&r.main, &["status", "--json"]);
+    assert!(json.contains("\"moved\":true,\"since\":1}"), "{json}");
+    r.git(&wt, &["reset", "-q", "--soft", "main~1"]);
+    r.git(&wt, &["commit", "-qm", "rewritten"]);
+    let json = r.ok(&r.main, &["status", "--json"]);
+    assert!(json.contains("\"moved\":true,\"since\":null}"), "{json}");
+    // A worktree git cannot read is not a clean one.
+    let index = PathBuf::from(r.git(&wt, &["rev-parse", "--absolute-git-dir"])).join("index");
+    let kept = std::fs::read(&index).unwrap();
+    std::fs::write(&index, "not an index").unwrap();
+    let out = r.ok(&r.main, &["status"]);
+    std::fs::write(&index, kept).unwrap();
+    assert!(out.contains("dirty: unknown"), "{out}");
+    r.ok(&r.main, &["reject", "1", "no"]);
+    let out = r.ok(&r.main, &["status"]);
+    assert!(
+        out.starts_with("IN MOTION 1\n") && out.contains(" · sent back\n"),
+        "{out}"
+    );
+
+    // Merged by hand, its row still open.
+    r.git(&r.main, &["merge", "-q", "--no-edit", "s/task-1"]);
+    let out = r.ok(&r.main, &["status"]);
+    assert!(out.contains("    merged · "), "{out}");
+    assert!(
+        r.ok(&r.main, &["status", "--json"])
+            .contains("\"ahead\":0,\"behind\":")
+    );
+    // Its branch deleted, the row that names it says so.
+    r.ok(&r.main, &["wt", "rm", "s/task-1"]);
+    r.git(&r.main, &["branch", "-D", "s/task-1"]);
+    let out = r.ok(&r.main, &["status"]);
+    assert!(out.contains("no such branch here · sent back\n"), "{out}");
 }

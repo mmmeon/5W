@@ -25,7 +25,7 @@ use crate::bail;
 use crate::git;
 use crate::queue::{self, State};
 use crate::store::Repo;
-use crate::util::{Res, short};
+use crate::util::{Res, shell_word, short};
 use crate::wt;
 use std::collections::HashSet;
 
@@ -57,6 +57,34 @@ struct Opts {
     record: bool,
     /// The command as run, for a refusal to name.
     rerun: String,
+    /// Landing by the owner's grant (`rule`): what may land.
+    rule: Option<ByRule>,
+}
+
+/// `Probe` stops before the first write; `Checked` lands only the files of the
+/// commit the grant's check passed on.
+enum ByRule {
+    Probe,
+    Checked(String),
+}
+
+/// Land `branch` for `accept --by-rule`, or with no checked commit only say
+/// whether ship would refuse it: a refusal is cheaper before the check runs.
+pub fn by_rule(repo: &Repo, branch: &str, checked: Option<&str>) -> Res<()> {
+    let o = Opts {
+        sync: true,
+        squash: Some(true),
+        force: false,
+        discard_ignored: false,
+        message: None,
+        record: false,
+        rerun: format!("{} accept --by-rule <id>", repo.cfg.cmd_tasks),
+        rule: Some(match checked {
+            Some(c) => ByRule::Checked(c.to_string()),
+            None => ByRule::Probe,
+        }),
+    };
+    ship(repo, branch, &o)
 }
 
 pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
@@ -70,6 +98,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         message: None,
         record: false,
         rerun: crate::writable::command_line(&repo.cfg.cmd_ship, args),
+        rule: None,
     };
     let (mut squash_flag, mut ff_flag) = (false, false);
     let mut i = 0;
@@ -276,7 +305,9 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         ref message,
         record,
         ref rerun,
+        ref rule,
     } = *o;
+    let by = rule.as_ref().map(|_| "rule");
     let p = &repo.primary;
     let trunk = &repo.trunk;
     let tasks = &repo.cfg.cmd_tasks;
@@ -395,6 +426,19 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // --- preflight ------------------------------------------------------------------
     let branch_wt = git::worktree_of(p, &branch)?;
     if let Some(w) = &branch_wt {
+        // The primary worktree is not ours to remove: the ship would land, then
+        // fail. Refusing here also keeps a rebase from rewriting its checkout.
+        if w == p {
+            // A trunk checked out elsewhere cannot be switched to.
+            let to = match git::worktree_of(p, trunk)? {
+                Some(_) => "--detach",
+                None => trunk,
+            };
+            bail!(
+                "{branch} is checked out in the primary worktree; `git switch {to}` there, `{} add {branch}`, then ship again",
+                repo.cfg.cmd_wt
+            );
+        }
         wt::refuse_locked(w)?;
         let subs = git::submodules(w)?;
         if git::dirty_deep(w, &subs)? {
@@ -486,11 +530,16 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // Eligible: before the first write (a rebase, or the landing), the worktree
     // it removes once landed has to be removable. Under `--accepted` this stops
     // the run here, with every branch before it landed whole.
-    if let Some(w) = branch_wt.as_ref().filter(|w| **w != *p) {
+    if let Some(w) = &branch_wt {
         let removal = [crate::writable::Part::Removal(w.clone())];
         crate::writable::require(repo, &removal, rerun)?;
     }
 
+    if matches!(rule, Some(ByRule::Probe)) {
+        return Ok(());
+    }
+    // What the branch goes back to if what it would land is not what was checked.
+    let mut rebased_from = None;
     if behind && let Some(w) = &branch_wt {
         crate::lint::say_note();
         if queue_ahead {
@@ -517,6 +566,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
                 w.display()
             );
         }
+        rebased_from = Some((w.clone(), before.clone()));
         v.quiet = false;
         v.rebased = true;
         match verify_reviewed(repo, &all, &rows, &branch, &v, &mut notices) {
@@ -583,6 +633,10 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
                 Some(m) => m.clone(),
                 None => compose(p, &trunk_sha, &tip)?,
             };
+            let msg = match by {
+                Some(_) => format!("{}\n\n{}", msg.trim_end(), crate::rule::trailer()),
+                None => msg,
+            };
             let first = git::rev_list_reverse(p, &format!("{trunk_sha}..{tip}"))?;
             let first = first.lines().next().unwrap_or(&tip).to_string();
             let who = git::author_of(p, &first)?;
@@ -598,7 +652,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             if folding && let Some(id) = closing {
                 // No trailer: folding is only for an ungated ship, and the
                 // trailer is the gate's record.
-                let edit = crate::tasks::accept_one(repo, id, Some(&tip), false, None, true)?;
+                let edit = crate::tasks::accept_one(repo, id, Some(&tip), false, None, true, by)?;
                 if let Some((q, a)) = edit {
                     tree = git::tree_with(
                         p,
@@ -621,6 +675,17 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
                 ],
             )?;
         }
+    }
+
+    if let Some(ByRule::Checked(c)) = rule
+        && !crate::rule::same_code(repo, c, &land)?
+    {
+        if let Some((w, before)) = &rebased_from {
+            git::reset_hard(w, before);
+        }
+        bail!(
+            "what would land is not what the check passed on ({trunk} moved?); nothing landed — run it again"
+        );
     }
 
     let trailer = match closing.is_some() && gating {
@@ -690,7 +755,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         // The close goes on top of the code, so the trunk never moved under the
         // branch and what it records as reviewed is on the trunk. Under the gate
         // this very commit is the landing record: one commit, not two.
-        match crate::tasks::accept_one(repo, id, Some(&tip), false, trailer.as_deref(), false) {
+        match crate::tasks::accept_one(repo, id, Some(&tip), false, trailer.as_deref(), false, by) {
             Ok(_) => {
                 landed = git::rev(p, &format!("refs/heads/{trunk}")).unwrap_or(landed);
                 if gating && !git::is_ancestor(p, &tip, &land) {
@@ -737,8 +802,10 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         && let Err(e) = wt::remove(repo, &branch, false)
     {
         bail!(
-            "{branch} landed on {trunk}, but its worktree could not be removed ({e}); `{} rm {branch}` then `git update-ref -d refs/heads/{branch}`",
-            repo.cfg.cmd_wt
+            "{branch} landed on {trunk}, but its worktree could not be removed ({e}); `{} rm {}` then `{}`",
+            repo.cfg.cmd_wt,
+            shell_word(&branch),
+            wt::delete_ref_command(&branch, &tip)
         );
     }
 
@@ -768,7 +835,10 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     }
     // Not `git branch -D`: that also rewrites `.git/config`, which may be read-only.
     git::delete_branch_at(p, &branch, &tip).map_err(|e| {
-        format!("{branch} landed on {trunk}, but its branch was not deleted ({e}); `git update-ref -d refs/heads/{branch}`")
+        format!(
+            "{branch} landed on {trunk}, but its branch was not deleted ({e}); `{}`",
+            wt::delete_ref_command(&branch, &tip)
+        )
     })?;
     git::config_remove_section(p, &format!("git-town-branch.{branch}"));
     println!(

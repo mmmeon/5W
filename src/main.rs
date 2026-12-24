@@ -7,6 +7,7 @@ mod lint;
 mod queue;
 mod report;
 mod review;
+mod rule;
 mod sections;
 mod ship;
 mod store;
@@ -14,6 +15,7 @@ mod tasks;
 mod tokens;
 mod upkeep;
 mod util;
+mod within;
 mod writable;
 mod wt;
 
@@ -76,7 +78,8 @@ fn main() {
 
 /// `--no-color` is global: taken out wherever it stands as its own argument,
 /// so every command accepts it, except where it is text — the value of a flag
-/// that takes one (`--body`, `--expected`, `-m`/`--message`), `reject`'s reason
+/// that takes one (`--body`, `--expected`, `-m`/`--message`, and `ci`'s, whose
+/// branch name is a stranger's), `reject`'s reason
 /// and `report`'s text once they begin, and anything after `--`.
 fn take_no_color(args: Vec<String>) -> (Vec<String>, bool) {
     let mut out: Vec<String> = Vec::with_capacity(args.len());
@@ -103,10 +106,33 @@ fn take_no_color(args: Vec<String>) -> (Vec<String>, bool) {
                 }
                 _ => false,
             };
-        value = matches!(a.as_str(), "--body" | "--expected" | "-m" | "--message");
+        value = matches!(a.as_str(), "--body" | "--expected" | "-m" | "--message")
+            || out.first().is_some_and(|c| c == "ci") && ci::VALUED.contains(&a.as_str());
         out.push(a);
     }
     (out, found)
+}
+
+/// The help of a command that keeps its own, when `rest` asks for it: `help` or
+/// a help flag first. After that only where no argument is a value or text:
+/// `ci --branch --help` judges a branch somebody named that, and `ci` and
+/// `audit` find a help flag among their own.
+fn own_help(cmd: &str, rest: &[String]) -> Option<&'static str> {
+    let flag = |a: &String| a == "-h" || a == "--help";
+    let first = rest.first()?;
+    let later = rest.iter().any(flag);
+    let (usage, later) = match cmd {
+        "wt" => (wt::USAGE, later),
+        "lint" => (lint::USAGE, later),
+        "ci" => (ci::USAGE, false),
+        "audit" => (audit::USAGE, false),
+        "report" => (
+            report::USAGE,
+            later && matches!(first.as_str(), "list" | "ls" | "show" | "rm" | "send"),
+        ),
+        _ => return None,
+    };
+    (first == "help" || flag(first) || later).then_some(usage)
 }
 
 fn dispatch(args: Vec<String>) -> Res<()> {
@@ -140,6 +166,11 @@ fn dispatch(args: Vec<String>) -> Res<()> {
         );
         return Ok(());
     }
+    // The commands with help of their own, here so that no repository is needed.
+    if let Some(usage) = own_help(&cmd, rest) {
+        println!("{usage}");
+        return Ok(());
+    }
     if cmd == "report" {
         return report::run(rest);
     }
@@ -149,6 +180,13 @@ fn dispatch(args: Vec<String>) -> Res<()> {
     }
     if cmd == "self-update" {
         return upkeep::self_update(rest);
+    }
+    // The grant is no repository's; pending starts a 5w in each.
+    if cmd == "grant" {
+        return rule::grant(rest);
+    }
+    if cmd == "pending" && rest != ["--here"] {
+        return rule::pending(rest);
     }
     // Help, or refused unless hardened, before any git runs where the caller stands.
     if cmd == "commit"
@@ -184,7 +222,7 @@ fn dispatch(args: Vec<String>) -> Res<()> {
             "5w: {} on {} is broken ({e}); read as its last config that parses — {}",
             store::CONFIG_FILE,
             repo.trunk,
-            store::repair_fix()
+            store::repair_fix(repo.broken_name)
         );
     }
     res
@@ -243,6 +281,8 @@ fn init(repo: &Repo) -> Res<()> {
     for f in [&cfg, &tf, &proto] {
         util::refuse_link(f)?;
     }
+    // Refused before the files are there: a rerun would not commit them.
+    git::refuse_planted()?;
     if !cfg.exists() {
         util::write_file(
             &cfg,

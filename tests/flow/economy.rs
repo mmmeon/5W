@@ -354,7 +354,7 @@ fn doctor_notes_a_context_doc_briefs_leave_out_alike_whether_missing_or_outside(
     std::os::unix::fs::symlink(&probe, r.main.join("docs/x.md")).unwrap();
     let note = |d: &str, what: &str| {
         format!(
-            "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it), so briefs leave it out"
+            "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it or into .git), so briefs leave it out"
         )
     };
     let absent = r.ok(&r.main, &["doctor"]);
@@ -669,4 +669,37 @@ fn a_brief_says_how_many_headings_share_a_cited_id() {
         "refs: FINDINGS.md §2 \"2. Two\" (lines 3–4; 2 headings share §2) §1 \"1. One\" (lines 2–2; 2 headings share §1) — read these sections, not whole files",
         "{b}"
     );
+}
+
+/// The split drops punctuation, so it can leave prose (`needs:#99;`) as a field
+/// `add` never checked, which `doctor` and `lint` then reject. `add` refuses it.
+#[test]
+fn add_refuses_a_title_split_that_would_make_a_field_of_prose() {
+    let r = Repo::new("splitfield");
+    let tail = "and then enough further words follow to push the whole line well past the title limit of one hundred and twenty characters";
+    let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+    let tasks = r.tasks();
+    for (word, brk) in [
+        ("needs:#99", "; "),
+        ("from:#99", ", "),
+        (">owner", "; "),
+        ("@area", ": "),
+        ("!1", ", "),
+    ] {
+        let text = format!("this one waits on {word}{brk}then {tail}");
+        let err = r.refuses(&r.main, &["add", &text]);
+        assert!(
+            err.contains(&format!("{word:?}")) && err.contains("reword"),
+            "{err}"
+        );
+        assert_eq!(err.trim().lines().count(), 1, "{err}");
+        assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), head);
+        assert_eq!(r.tasks(), tasks);
+    }
+    // Reworded, it goes in.
+    let text = format!("this one waits on `needs:#99`; then {tail}");
+    r.ok(&r.main, &["add", &text]);
+    for cmd in ["doctor", "lint", "ci"] {
+        r.ok(&r.main, &[cmd]);
+    }
 }
