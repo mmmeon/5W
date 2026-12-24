@@ -1017,7 +1017,10 @@ pub fn self_update(args: &[String]) -> Res<()> {
         v
     };
 
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
+    // macOS names a symlink it was run through: the binary is replaced, not the link.
+    let exe = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("cannot find this binary: {e}"))?;
     let base = format!("{}/download/v{target}", releases_url());
     let asset = asset_name(&target);
     let sums = tmp.0.join("SHA256SUMS");
@@ -1030,7 +1033,9 @@ pub fn self_update(args: &[String]) -> Res<()> {
         bail!("release v{target} has no SHA256SUMS.asc (not signed yet); nothing installed");
     }
     if !fetch(&format!("{base}/{asset}"), &bin, BINARY)? {
-        bail!("release v{target} has no {asset}; nothing installed");
+        bail!(
+            "release v{target} has no {asset}; nothing installed — get or build 5w by hand: {RELEASES}"
+        );
     }
 
     verify_signature(&tmp.0, &trust, &sums, &sig)
