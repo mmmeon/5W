@@ -1523,10 +1523,12 @@ Every other 5w command that writes `.git` (queue commits, review refs, `ship`, `
 `wt prune`) asks more, hardened, before each git call that writes: a symlink at anything directly in
 the common git directory (`MERGE_MSG`, where a rebase writes the commit's own message, as much as
 `HEAD` or `index`), anywhere under `refs`, `logs`, `reftable`, `info` (your own link at
-`info/exclude` too), `objects/info` or a rebase's state, or as `objects` or directly in it, is
-refused in one line naming it. Not asked of: `config`, `hooks` and `worktrees`, which the sandbox
-protects; `lfs` and `rr-cache`, which git does not write (hardened, 5w turns rerere off: a conflict
-would be recorded under names the caller can work out); and an editor's lock link, `.#<name>`. A
+`info/exclude` too), `objects/info` or a rebase's state, at the index over all packs
+(`objects/pack/multi-pack-index`), or as `objects` or directly in it, is refused in one line naming
+it. Not asked of: `config`, `hooks` and `worktrees`, which the sandbox protects; `lfs` and
+`rr-cache`, which git does not write (hardened, 5w turns rerere off: a conflict would be recorded
+under names the caller can work out; it turns git's automatic maintenance off too, which would write
+among the packs once 5w is gone: run `git gc` yourself); and an editor's lock link, `.#<name>`. A
 directory there that cannot be listed is refused too. A FIFO at any of those places, or a link there
 to one or to a directory that could hold one, is refused before the first git call, reads included,
 since git would wait on it. Git is told not to refresh the index on a read (`GIT_OPTIONAL_LOCKS=0`).
@@ -1536,7 +1538,9 @@ rebase and merge are git's, and can hold a commit's subject.
 What is left: the same race, so **the complete fix is a sandbox that keeps all of `.git`
 read-only**; a link at one loose object (`objects/<xx>/<oid>`) or an `objects/info/alternates`
 entry, which can have git refresh the modification time of a file elsewhere; a FIFO in place of an
-object or a pack, which makes git wait; a submodule's git directory under `modules`, which is not
+object or a pack, which makes git wait, as does one in the `info` of a store that
+`objects/info/alternates` names, or at a `.gitignore` or `.gitattributes` where a command asks git
+for a status (`doctor`, `audit`, `ship`); a submodule's git directory under `modules`, which is not
 looked through; and `.git/5w/last-failure.md`, where 5w writes the command and its message after a
 failure, refusing a link there by the same kind of check before the write.
 

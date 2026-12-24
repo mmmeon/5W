@@ -967,6 +967,11 @@ fn git_cmd() -> Command {
     // whose names the caller can work out and plant links at.
     if hardened().is_some() {
         c.args(["-c", "rerere.enabled=false"]);
+        // A rebase or merge starts maintenance, in the background: it rewrites
+        // files among the packs, through a link there, after 5w has looked.
+        c.args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"]);
+        // `log` reads `.mailmap` at the top of the checkout, a FIFO included.
+        c.args(["-c", "log.mailmap=false"]);
     }
     for dir in safe_directories() {
         let mut v = std::ffi::OsString::from("safe.directory=");
@@ -3979,7 +3984,8 @@ pub fn refuse_planted() -> Res<()> {
 /// Refuse what a caller planted in the common git directory: a sandbox leaves
 /// it writable but for `config`, `hooks` and `worktrees`. A FIFO directly in
 /// it, or anything but a file or directory under `refs`, `logs`, `reftable`,
-/// `info`, `objects/info` or a rebase's own state: git waits on one forever.
+/// `info`, `objects/info` or a rebase's own state, or as the index over all
+/// packs: git waits on one forever.
 /// So is a link to such a thing, or to a directory in place of a walked one,
 /// where one could be. With `write`, a symlink
 /// at any of those too, or as the object store or directly in it: git follows
@@ -4033,7 +4039,9 @@ fn planted_in(common: &Path, write: bool) -> Res<()> {
         })
         .map(|p| (p, true))
         .collect();
-    todo.push((common.join("objects/info"), false));
+    for p in ["info", "pack/multi-pack-index", "pack/multi-pack-index.d"] {
+        todo.push((common.join("objects").join(p), false));
+    }
     while let Some((p, top)) = todo.pop() {
         // Gone since it was listed: another git run took its lock back.
         let t = match p.symlink_metadata() {

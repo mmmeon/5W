@@ -1239,6 +1239,61 @@ fn hardened_a_rebase_records_no_conflict_through_a_link_in_rr_cache() {
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "owner\n");
 }
 
+/// A rebase and a merge start git's maintenance, which writes among the packs:
+/// hardened, none runs. Nor is the index over the packs written through a link.
+#[test]
+fn hardened_a_ship_starts_no_maintenance_and_no_pack_index_is_a_link() {
+    let r = Repo::new("hard-maintenance");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.commit_in(&r.wt("s/a"), "a", "a\n");
+    r.ok(&r.main, &["submit", "1", "s/a"]);
+    r.commit_in(&r.main, "f", "f\n");
+    // In the foreground, and due: git counts the loose objects in one directory.
+    r.git(&r.main, &["config", "gc.auto", "1"]);
+    let newer = "maintenance.geometric-repack.auto";
+    r.git(&r.main, &["config", newer, "1"]);
+    r.git(&r.main, &["config", "gc.autoDetach", "false"]);
+    r.git(&r.main, &["config", "maintenance.autoDetach", "false"]);
+    let many = r.root.join("many");
+    std::fs::create_dir(&many).unwrap();
+    let files: Vec<String> = (0..1500)
+        .map(|i| {
+            let f = many.join(i.to_string());
+            std::fs::write(&f, format!("{i}\n")).unwrap();
+            f.to_str().unwrap().to_string()
+        })
+        .collect();
+    let mut args = vec!["hash-object", "-w"];
+    args.extend(files.iter().map(String::as_str));
+    r.git(&r.main, &args);
+    harden(&r);
+    let pack = r.main.join(".git/objects/pack");
+    let packs = || std::fs::read_dir(&pack).map_or(0, |d| d.count());
+    let before = packs();
+    r.ok(&r.main, &["ship", "s/a", "--sync", "--force"]);
+    assert_eq!(packs(), before, "maintenance ran");
+    let outside = r.root.join("outside");
+    std::fs::write(&outside, "owner\n").unwrap();
+    std::fs::create_dir_all(&pack).unwrap();
+    std::os::unix::fs::symlink(&outside, pack.join("multi-pack-index")).unwrap();
+    let err = r.refuses(&r.main, &["add", "two"]);
+    assert!(err.contains("multi-pack-index is a symlink"), "{err}");
+}
+
+/// `log` reads `.mailmap` from the checkout by itself, and would wait on it.
+#[test]
+fn hardened_a_fifo_for_a_mailmap_hangs_nothing() {
+    let r = Repo::new("hard-mailmap");
+    r.ok(&r.main, &["add", "one"]);
+    harden(&r);
+    mkfifo(&r.main.join(".mailmap"));
+    for args in [&["ready"][..], &["wt", "ls"], &["show", "1"]] {
+        let o = r.cli_within(10, &r.main, args);
+        assert!(o.status.success(), "{args:?}: {o:?}");
+    }
+}
+
 /// The pre-commit check `5w commit` runs judges the index it commits, not one
 /// its caller's environment names.
 #[test]
