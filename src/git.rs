@@ -3181,8 +3181,23 @@ pub fn review_log(dir: &Path, name: &str, not: &[&str]) -> Res<String> {
     git(dir, &args)
 }
 
-/// Every review event in the repository, oldest first, in `review_log`'s shape:
-/// one walk of both namespaces rather than one git call per task.
+/// The commit each review ref, live and finished, points at: a line each,
+/// `refname sha`, then for a tag the commit it names.
+pub fn review_tips(dir: &Path) -> Res<String> {
+    git(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(*objectname)",
+            "refs/5w/log/",
+            "refs/5w/review/",
+        ],
+    )
+}
+
+/// Every commit on a review ref in the repository, `review_log`'s shape with the
+/// parents after the sha: one walk of both namespaces rather than one git call
+/// per task.
 pub fn review_events(dir: &Path, trunk: &str) -> Res<String> {
     git(
         dir,
@@ -3190,7 +3205,7 @@ pub fn review_events(dir: &Path, trunk: &str) -> Res<String> {
             "log",
             "--reverse",
             "--first-parent",
-            "--format=%H%x00%ct%x00%B%x01",
+            "--format=%H%x00%P%x00%ct%x00%B%x01",
             "--glob=refs/5w/review/",
             "--glob=refs/5w/log/",
             "--end-of-options",
