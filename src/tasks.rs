@@ -3150,25 +3150,23 @@ fn archive(repo: &Repo) -> Res<()> {
                 .join(", ")
         ),
     }
-    let twice: Vec<String> = twice
-        .into_inner()
-        .iter()
-        .map(|id| format!("#{id}"))
-        .collect();
-    if !twice.is_empty() {
-        let at = match repo.trunk_checkout()? {
-            Some(w) => format!("git -C {}", crate::util::shell_path(&w)),
-            None => "git".into(),
-        };
-        println!(
-            "  note: {} already in {} and still closed in the checkout's {}; not archived again — settle by hand, `{at} diff {} -- {} {}` shows both",
-            twice.join(", "),
-            repo.cfg.archive,
-            repo.cfg.file,
-            shell_word(trunk),
-            shell_word(&repo.cfg.file),
-            shell_word(&repo.cfg.archive)
-        );
+    let twice = twice.into_inner();
+    if let Some(w) = repo.trunk_checkout()?.filter(|_| !twice.is_empty()) {
+        let here = queue::parse(&repo.load()?);
+        let (files, staged): (Vec<u64>, Vec<u64>) = twice
+            .into_iter()
+            .partition(|id| here.iter().any(|t| t.id == *id));
+        for (ids, whose, cached) in [(files, "checkout's", false), (staged, "staged", true)] {
+            if !ids.is_empty() {
+                println!(
+                    "  note: {} already in {} and still closed in the {whose} {}; not archived again — {}",
+                    store::rows(&ids),
+                    repo.cfg.archive,
+                    repo.cfg.file,
+                    store::settle(repo, &w, &ids, cached)
+                );
+            }
+        }
     }
     match n {
         0 => println!("  nothing closed on {trunk} to archive"),
