@@ -811,9 +811,10 @@ impl Repo {
         let fix = match (from, hardened) {
             (Some("FIVEW_WT_ROOT"), _) => "unset FIVEW_WT_ROOT, or point it at another directory",
             (Some("worktrees.root"), _) => "point worktrees.root in .5w.toml at another directory",
-            (_, true) => {
-                "name a directory beside the repository with `git config 5w.worktreeRoot <dir>`"
-            }
+            (_, true) => &format!(
+                "name a directory beside the repository: {}",
+                crate::writable::config_fix(self, "git config 5w.worktreeRoot <dir>")
+            ),
             (_, false) => "fix or remove it, or set worktrees.root in .5w.toml",
         };
         bail!(

@@ -203,6 +203,21 @@ pub fn config_lock_note(common: &Path) -> Option<String> {
     Some(format!("{}; {fix}", why.clause()))
 }
 
+/// The git config command `cmd` as a note or a refusal names it for a fix: alone where
+/// it would run here, else with who runs it. A lock another git holds is soon gone.
+pub fn config_fix(repo: &Repo, cmd: &str) -> String {
+    match unwritable(repo, &[Part::Config]) {
+        None | Some(Why::Locked(_)) => format!("`{cmd}`"),
+        // Seen from outside the sandbox, by whoever would run it.
+        Some(Why::Placeholder(_)) => {
+            format!("run `{cmd}` once no sandboxed session runs in this repository")
+        }
+        Some(_) => format!(
+            "the owner runs `{cmd}` outside the sandbox (.git/config cannot be written here)"
+        ),
+    }
+}
+
 /// The one line for a setting `.git/config` did not take: `what` not
 /// recorded, and `cmd`, the command that records it, to run once it can be.
 pub fn config_not_recorded(common: &Path, what: &str, cmd: &str) -> String {
