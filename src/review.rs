@@ -29,7 +29,7 @@ use crate::git;
 use crate::queue::{State, Task};
 use crate::store::Repo;
 use crate::util::Res;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What a review event is. A review in flight is a `Submit`; a `Reject` sends it
 /// back. The verdict that ends it is the accept, and that is a queue commit on
@@ -299,15 +299,21 @@ fn tips(repo: &Repo) -> (HashMap<u64, Event>, Vec<u64>) {
 /// first submit submitted, below which lies the work, whose messages are the
 /// worker's and no events.
 fn chain(text: &str, id: u64) -> Vec<Event> {
+    walk(
+        text.split('\x01').rev().filter_map(|rec| {
+            let mut f = rec.trim_start_matches('\n').splitn(3, '\0');
+            Some((f.next()?, f.next()?, f.next()?))
+        }),
+        id,
+    )
+}
+
+/// `chain` over commits already apart: sha, time and message, newest first.
+fn walk<'a>(commits: impl Iterator<Item = (&'a str, &'a str, &'a str)>, id: u64) -> Vec<Event> {
     let mut out: Vec<Event> = Vec::new();
     let mut tip = None;
-    for rec in text.split('\x01').rev() {
-        let rec = rec.trim_start_matches('\n');
-        let mut f = rec.splitn(3, '\0');
-        let (Some(sha), Some(time), Some(body)) = (f.next(), f.next(), f.next()) else {
-            continue;
-        };
-        let tip: &String = tip.get_or_insert_with(|| sha.to_string());
+    for (sha, time, body) in commits {
+        let tip: &str = tip.get_or_insert(sha);
         let work = out.last().and_then(|e| e.at.as_deref());
         if work.is_some_and(|at| sha.starts_with(&at.to_ascii_lowercase())) {
             break;
@@ -317,7 +323,7 @@ fn chain(text: &str, id: u64) -> Vec<Event> {
         };
         if let Some(mut e) = parse(sha, time, body).filter(|e| e.id == id) {
             if out.is_empty() {
-                e.commit.clone_from(tip);
+                e.commit = tip.to_string();
             }
             out.push(e);
         }
@@ -334,7 +340,11 @@ pub fn log(repo: &Repo, id: u64) -> Vec<Event> {
     }
     let trunk = format!("refs/heads/{}", repo.trunk);
     let done = log_ref_name(id);
-    let mut not: Vec<&str> = vec![&trunk];
+    let mut not: Vec<&str> = Vec::new();
+    // A clone may hold the trunk only as `origin/<trunk>`.
+    if git::rev(&repo.primary, &trunk).is_some() {
+        not.push(&trunk);
+    }
     if git::rev(&repo.primary, &done).is_some() {
         not.push(&done);
     }
@@ -581,30 +591,53 @@ pub fn unfetched_remotes(repo: &Repo) -> Vec<String> {
 }
 
 /// Every task's review events, finished rounds included, by id and oldest
-/// first: one walk of both namespaces, for `audit` and `ship`.
+/// first: one walk of both namespaces, for `audit` and `ship`. Each ref's chain
+/// is read as `log` reads it, so a message on the submitted work is no event.
 pub fn all_logs(repo: &Repo) -> HashMap<u64, Vec<Event>> {
     let trunk = format!("refs/heads/{}", repo.trunk);
     let mut out: HashMap<u64, Vec<Event>> = HashMap::new();
-    let Ok(text) = git::review_events(&repo.primary, &trunk) else {
+    let (Ok(text), Ok(tips)) = (
+        git::review_events(&repo.primary, &trunk),
+        git::review_tips(&repo.primary),
+    ) else {
         return out;
     };
+    let mut commits = HashMap::new();
     for rec in text.split('\x01') {
-        let rec = rec.trim_start_matches('\n');
-        let mut f = rec.splitn(3, '\0');
-        let (Some(sha), Some(time), Some(body)) = (f.next(), f.next(), f.next()) else {
-            continue;
-        };
-        let Ok(time) = time.parse::<i64>() else {
-            continue;
-        };
-        // Commits that are not events are the submitted work the chains hang
-        // from: they say nothing about any task.
-        if let Some(e) = parse(sha, time, body) {
-            out.entry(e.id).or_default().push(e);
+        let mut f = rec.trim_start_matches('\n').splitn(4, '\0');
+        if let (Some(sha), Some(parents), Some(time), Some(body)) =
+            (f.next(), f.next(), f.next(), f.next())
+        {
+            let parent = parents.split(' ').next().unwrap_or("");
+            commits.insert(sha, (parent, time, body));
         }
     }
-    for log in out.values_mut() {
-        log.sort_by_key(|e| e.time);
+    // The finished rounds' refs sort first, and a live one may chain onto them.
+    let mut seen = HashSet::new();
+    for line in tips.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(name), Some(tip)) = (words.next(), words.next_back()) else {
+            continue;
+        };
+        let Some(id) = name
+            .rsplit('/')
+            .next()
+            .and_then(|t| t.parse::<u64>().ok())
+            .filter(|id| name == ref_name(*id) || name == log_ref_name(*id))
+        else {
+            continue;
+        };
+        let mut at = tip;
+        let mut events = walk(
+            std::iter::from_fn(|| {
+                let (sha, (parent, time, body)) = commits.get_key_value(at)?;
+                at = parent;
+                seen.insert(*sha).then_some((*sha, *time, *body))
+            }),
+            id,
+        );
+        events.reverse();
+        out.entry(id).or_default().extend(events);
     }
     out
 }
