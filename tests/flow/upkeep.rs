@@ -1138,10 +1138,14 @@ fn self_update_installs_only_a_signed_matching_release() {
     std::fs::write(&latest, good_latest).unwrap();
     std::fs::write(&asset, &good).unwrap();
     // From here on the release lists binaries for the other systems too.
+    let other_system = match cfg!(target_os = "macos") {
+        true => "unknown-linux-musl",
+        false => "apple-darwin",
+    };
     let others = format!(
         "{good_sums}{}",
-        ["riscv64-unknown-linux-musl", "riscv64-apple-darwin"]
-            .map(|t| format!("{}  5w-{FAKE}-{t}\n", "0".repeat(64)))
+        [std::env::consts::ARCH, "riscv64"]
+            .map(|a| format!("{}  5w-{FAKE}-{a}-{other_system}\n", "0".repeat(64)))
             .concat()
     );
     std::fs::write(&sums, &others).unwrap();
@@ -1157,6 +1161,16 @@ fn self_update_installs_only_a_signed_matching_release() {
     std::fs::write(&asset, evil).unwrap();
     let (ok, out) = rel.run(&rel.root, &path, &["self-update", "--latest"]);
     assert!(!ok && out.contains("does not match SHA256SUMS"), "{out}");
+    untouched(&out);
+
+    // No binary for this system.
+    std::fs::remove_file(&asset).unwrap();
+    let (ok, out) = rel.run(&rel.root, &path, &["self-update", "--latest"]);
+    let none = format!("has no {}; nothing installed", Releases::asset());
+    assert!(
+        !ok && out.contains(&none) && out.contains("by hand"),
+        "{out}"
+    );
     untouched(&out);
     std::fs::write(&asset, good).unwrap();
 
