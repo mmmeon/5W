@@ -301,28 +301,36 @@ fn normalize(p: &Path) -> PathBuf {
 }
 
 /// `p` (already `normalize`d) through every symlink: its longest existing
-/// prefix canonicalized, the rest appended as written. The error when a prefix
-/// is there but cannot be followed: `NotFound` for a symlink to nothing, another
-/// kind for one whose target cannot be reached (a loop, a directory not searchable).
-fn resolve(p: &Path) -> std::io::Result<PathBuf> {
+/// prefix canonicalized, the rest appended as written. `None` when a prefix is
+/// there but cannot be followed: a symlink to nothing (or a loop).
+fn resolve(p: &Path) -> Option<PathBuf> {
     let mut head = p.to_path_buf();
     let mut tail = Vec::new();
     loop {
-        let e = match fs::canonicalize(&head) {
-            Ok(real) => return Ok(tail.iter().rev().fold(real, |acc, n| acc.join(n))),
-            Err(e) => e,
-        };
+        if let Ok(real) = fs::canonicalize(&head) {
+            return Some(tail.iter().rev().fold(real, |acc, n| acc.join(n)));
+        }
         if head.symlink_metadata().is_ok() {
-            return Err(e);
+            return None;
         }
         match (head.file_name().map(|n| n.to_os_string()), head.parent()) {
             (Some(n), Some(up)) => {
                 tail.push(n);
                 head = up.to_path_buf();
             }
-            _ => return Ok(p.to_path_buf()),
+            _ => return Some(p.to_path_buf()),
         }
     }
+}
+
+/// Whether what stops `resolve` on `p` is a symlink to nothing, rather than one
+/// whose target cannot be reached (a loop, a directory not searchable).
+fn dangling(p: &Path) -> bool {
+    p.ancestors()
+        .find(|a| a.symlink_metadata().is_ok())
+        .is_some_and(|a| {
+            fs::canonicalize(a).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
 }
 
 impl Repo {
@@ -759,13 +767,11 @@ impl Repo {
         let hardened = git::hardened().is_some();
         let parent = self.primary.parent().unwrap_or(&self.primary);
         let why = match resolve(&root) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                "leads through a symlink to nothing"
-            }
-            Err(_) => "leads through a symlink that cannot be followed",
-            Ok(real) if real.parent().is_none() => "is the filesystem root",
-            Ok(real) if hardened && real == self.primary => "is the repository itself",
-            Ok(real) if hardened && real.parent() != Some(parent) => {
+            None if dangling(&root) => "leads through a symlink to nothing",
+            None => "leads through a symlink that cannot be followed",
+            Some(real) if real.parent().is_none() => "is the filesystem root",
+            Some(real) if hardened && real == self.primary => "is the repository itself",
+            Some(real) if hardened && real.parent() != Some(parent) => {
                 "is not a directory directly inside the repository's parent directory"
             }
             _ => return Ok(root),
