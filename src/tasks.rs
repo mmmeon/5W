@@ -1650,7 +1650,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     let open = |id: &u64| tasks.iter().any(|t| t.id == *id && t.state != State::Done);
     for id in review::silent(repo).into_iter().filter(open) {
         notes.push(format!(
-            "{} holds no review event, so #{id} reads open — `git log {0}` shows what is on it",
+            "{} holds no review event, so #{id} reads open — `git log {0}` shows what is on it, and `git update-ref -d {0}` clears it so that the task can be submitted",
             review::ref_name(id)
         ));
     }

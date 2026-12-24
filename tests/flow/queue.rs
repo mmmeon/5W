@@ -935,6 +935,30 @@ fn doctor_notes_a_review_ref_that_holds_no_event_of_an_open_row() {
         out.contains("refs/5w/review/1 holds no review event"),
         "{out}"
     );
+    // The fix it names is one.
+    assert!(
+        out.contains("`git update-ref -d refs/5w/review/1`"),
+        "{out}"
+    );
+    r.refuses(&r.main, &["submit", "1", "a/x"]);
+    r.git(&r.main, &["update-ref", "-d", "refs/5w/review/1"]);
+    r.ok(&r.main, &["submit", "1", "a/x"]);
+}
+
+/// A clone with the trunk only as `origin/<trunk>` still reads the event under
+/// a note.
+#[test]
+fn a_note_on_a_review_ref_is_passed_over_without_a_local_trunk() {
+    let (r, wt) = work_to_submit("review-note-ci");
+    r.ok(&wt, &["submit", "1"]);
+    note_on_review(&r, "a note");
+    let ci = r.root.join("ci");
+    let from = r.main.to_str().unwrap();
+    r.git(&r.root, &["clone", "-q", from, ci.to_str().unwrap()]);
+    r.git(&ci, &["fetch", "-q", "origin", "+refs/5w/*:refs/5w/*"]);
+    r.git(&ci, &["checkout", "-q", "--detach", "origin/main"]);
+    r.git(&ci, &["branch", "-D", "main"]);
+    assert_eq!(r.ok(&ci, &["review", "--ids"]).trim(), "1");
 }
 
 /// Put an event with this message on task 1's review ref, by hand.
