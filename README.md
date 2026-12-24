@@ -866,7 +866,7 @@ and `ship` read the newest config on the trunk's first-parent line that 5w accep
 queue file, archive and commit prefix as the server reads them (from the newest config that parses,
 even one 5w rejects; a name it does not give is the default), and `gate_trunk` and `require_task` on
 unless the config says `false`; they note on stderr that the trunk's config is broken — upgrade
-5w (the key may be a newer one's), or ship the repair. So `add`, `wt new`, `submit`, `accept` and
+5w (the key may be a newer one's), or ship the repair; for a name 5w refuses, edit it and ship that. So `add`, `wt new`, `submit`, `accept` and
 `ship` land the reviewed repair with its landing record, and one push of the trunk (with
 `refs/5w/reviewed/<id>` when the server lacks the reviewed commit) takes it. `ship` judges what
 would land — the branch merged onto the trunk — and refuses it unless its `.5w.toml` parses (or is
@@ -1556,7 +1556,7 @@ config that does not parse never hands them a name a parsing one would refuse.
 | `[levels]`                                  | the tier text per complexity                                                          |
 | `[lanes.<name>]`                            | `kind`, `section`; `delegable`, `close`, `note`, `refuse` override the kind            |
 | `[worktrees]`                               | `root`, `links_file` (a relative path inside the checkout, like `file`), `install`, `install_marker`, `disposable`; hardened, only `disposable` is read (the rest from git config: see the allowlist above) |
-| `[delegate]`                                | `context`, `area_docs` (relative paths inside the checkout, no `..` or `.git`; an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
+| `[delegate]`                                | `context`, `area_docs` (relative paths inside the checkout; one that is absolute or holds `..` or `.git` is skipped by every brief and noted by `doctor`, never read; an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
 | `[review]`                                  | `checklist`, printed under `5w review`                                                |
 | `[commands]`                                | how briefs spell the tools: `tasks`, `wt`, `ship`                                     |
 
@@ -1616,12 +1616,15 @@ A project using 5W drifts in three places, and each is covered:
   work, since its own advice must not cause the drift it reports.
 - **Names a config may give.** Releases after 0.1.3 refuse a `.5w.toml` whose `file`, `archive`
   or `worktrees.links_file` is absolute, holds `..` or `.git`, or starts with `-`, whose `file` and
-  `archive` name one file, whose `trunk` is a name `git check-ref-format --branch` refuses or one
-  starting with `-`, or whose `delegate.context` or `area_docs` holds an absolute, `..` or `.git`
-  path, so a repository with one stops loading on upgrade: move the file or doc inside the checkout
-  and commit its relative path under that key, or rename the trunk. On a server gating the trunk
-  (`5w hook install pre-receive`), push that fix before upgrading the server's 5w: the upgraded hook
-  reads such a config as broken and judges pushes by the last one it takes.
+  `archive` name one file, or whose `trunk` is a name `git check-ref-format --branch` refuses or one
+  starting with `-`, so a repository with one stops loading on upgrade: move the file inside the
+  checkout and commit its relative path under that key, or rename the trunk. A `delegate.context`
+  or `area_docs` entry that is absolute, holds `..` or `.git` is not refused: no brief cites it,
+  and `doctor` notes each by key and value (a sibling repository's doc is read there, not through
+  5w). On a server gating the trunk (`5w hook install pre-receive`), push the fix before upgrading
+  the server's 5w: the upgraded hook reads such a config as broken and judges pushes by the last
+  one it takes. A broken config's message says whether upgrading 5w or editing the named value is
+  the fix.
 
 Nothing checks for new releases in the background: agents often run offline, and a private
 repository should not call out on its own. Asking is explicit:

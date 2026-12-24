@@ -82,26 +82,35 @@ pub fn is_param_key(k: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
 }
 
+/// Whether a doc a brief cites may be `p`: a relative path inside the checkout by
+/// its text, outside any `.git` (case aside). Not a parse refusal: a brief skips
+/// a doc that is not (`tasks::inside`) and `doctor` notes it.
+pub fn doc_path_ok(p: &str) -> bool {
+    is_one_line(p)
+        && crate::util::stays_inside(p)
+        && !std::path::Path::new(p)
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+}
+
 /// Whether `value` may stand for `key` (an array key's entries one by one): every
 /// check `from_toml` makes of a string, so a config that does not parse is read
 /// for its names (`store::said`) by the same rules. The queue and archive are
-/// written, and the links file and the docs a brief cites are read: each a
-/// relative path inside the checkout and outside any `.git` (case aside: some
-/// filesystems ignore it), the queue's three never read as an option. The trunk
+/// written, and the links file is read: each a relative path inside the checkout
+/// and outside any `.git` (case aside: some filesystems ignore it), the queue's
+/// three never read as an option. The docs a brief cites are not judged here: a
+/// path outside the checkout is skipped when a brief is built. The trunk
 /// reaches git as a branch name. Err: the refusal, `config: <key> ...`.
 pub fn valid_name(key: &str, value: &str) -> Res<()> {
     let v = value;
     // Quoted, escaped and cut short: the value may be a whole line of a file.
     let q = format!("\"{}\"", crate::util::shown(v, 80));
-    if !is_one_line(v) && !free_text(key) {
+    // A doc entry is judged by `doc_path_ok` where a brief is built, not here.
+    let doc = matches!(key, "delegate.context" | "delegate.area_docs");
+    if !is_one_line(v) && !free_text(key) && !doc {
         bail!("config: {key} must not hold a control character: {q}");
     }
-    let in_checkout = |p: &str| {
-        crate::util::stays_inside(p)
-            && !std::path::Path::new(p)
-                .components()
-                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
-    };
+    let in_checkout = doc_path_ok;
     match key {
         "file" | "archive" | "worktrees.links_file" if v.starts_with('-') || !in_checkout(v) => {
             bail!(
@@ -111,11 +120,31 @@ pub fn valid_name(key: &str, value: &str) -> Res<()> {
         "trunk" if !is_branch_name(v) => bail!(
             "config: trunk must be a branch name git accepts (git check-ref-format --branch), not starting with -: {q}"
         ),
-        "delegate.context" | "delegate.area_docs" if !in_checkout(v) => bail!(
-            "config: {key} must hold relative paths inside the checkout, with no .. or .git: {q}"
-        ),
         _ => Ok(()),
     }
+}
+
+/// Whether `src`, a config text, is refused for a name it gives (`valid_name`, or
+/// `file` and `archive` naming one file) and not for its syntax, a key or a
+/// value's type: the break that upgrading 5w does not mend (`store::repair_fix`).
+pub fn refused_name(src: &str) -> bool {
+    let Ok(kv) = parse_toml(src) else {
+        return false;
+    };
+    let last = |key: &str| {
+        kv.iter().rev().find_map(|(k, v)| match v {
+            Val::Str(s) if k == key => Some(s.clone()),
+            _ => None,
+        })
+    };
+    let bad = kv.iter().any(|(k, v)| match v {
+        Val::Str(s) => valid_name(k, s).is_err(),
+        Val::Arr(a) => a
+            .iter()
+            .any(|x| matches!(x, Val::Str(s) if valid_name(k, s).is_err())),
+        _ => false,
+    });
+    bad || matches!((last("file"), last("archive")), (Some(f), Some(a)) if same_file(&f, &a))
 }
 
 /// Whether the queue and its archive name one file, by their text (`./` and
