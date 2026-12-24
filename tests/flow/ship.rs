@@ -1094,12 +1094,24 @@ fn ship_refuses_a_read_only_subdirectory_before_landing() {
     let ro = ReadOnly::new(wt.join("sub"));
     let err = r.refuses(&r.main, &["ship", "core/thing"]);
     assert!(
-        err.contains("sub") && err.contains("cannot be written"),
+        err.contains("sub") && err.contains("cannot be changed"),
         "{err}"
     );
     nothing_landed(&r, &wt, &trunk, "core/thing", &row);
     assert!(wt.join("top").exists() && wt.join("sub/f").exists());
     drop(ro);
+    // Writable but not to be searched: its entries cannot be removed either.
+    // And one of the worktree's own git directory's.
+    use std::os::unix::fs::PermissionsExt;
+    let own = r.main.join(".git/worktrees/core-thing/logs");
+    for (dir, mode) in [(wt.join("sub"), 0o666), (own, 0o555)] {
+        let set = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        set(mode);
+        let o = r.cli(&r.main, &["ship", "core/thing"]);
+        set(0o755);
+        assert!(!o.status.success(), "{dir:?}: {o:?}");
+        nothing_landed(&r, &wt, &trunk, "core/thing", &row);
+    }
     r.ok(&r.main, &["ship", "core/thing"]);
     assert!(r.main.join("top").exists() && !wt.exists());
 }
@@ -1115,10 +1127,12 @@ fn a_ship_that_cannot_delete_its_branch_suggests_update_ref_quoted() {
     r.commit_in(&wt, "thing.txt", "done\n");
     r.ok(&wt, &["submit", "1"]);
     // The loose ref cannot be deleted from a directory that takes no entries.
+    let tip = r.git(&wt, &["rev-parse", "HEAD"]);
     let ro = ReadOnly::new(r.main.join(".git/refs/heads/core"));
     let err = r.fails(&r.main, &["ship", "core/it$s"]);
     assert!(
-        err.contains("git update-ref -d 'refs/heads/core/it$s'") && !err.contains("branch -D"),
+        err.contains(&format!("git update-ref -d 'refs/heads/core/it$s' {tip}`"))
+            && !err.contains("branch -D"),
         "{err}"
     );
     drop(ro);

@@ -737,10 +737,10 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         && let Err(e) = wt::remove(repo, &branch, false)
     {
         bail!(
-            "{branch} landed on {trunk}, but its worktree could not be removed ({e}); `{} rm {}` then `git update-ref -d {}`",
+            "{branch} landed on {trunk}, but its worktree could not be removed ({e}); `{} rm {}` then `{}`",
             repo.cfg.cmd_wt,
             shell_word(&branch),
-            shell_word(&format!("refs/heads/{branch}"))
+            wt::delete_ref_command(&branch, &tip)
         );
     }
 
@@ -770,7 +770,10 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     }
     // Not `git branch -D`: that also rewrites `.git/config`, which may be read-only.
     git::delete_branch_at(p, &branch, &tip).map_err(|e| {
-        format!("{branch} landed on {trunk}, but its branch was not deleted ({e}); `git update-ref -d {}`", shell_word(&format!("refs/heads/{branch}")))
+        format!(
+            "{branch} landed on {trunk}, but its branch was not deleted ({e}); `{}`",
+            wt::delete_ref_command(&branch, &tip)
+        )
     })?;
     git::config_remove_section(p, &format!("git-town-branch.{branch}"));
     println!(
