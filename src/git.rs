@@ -495,13 +495,14 @@ fn through(e: &Entry, t: &Path) -> bool {
     e.steps.iter().any(|s| s.starts_with(t))
 }
 
-/// Why `p`, a path of the owner's, cannot be taken to name `to`, the real path it was seen
-/// to lead to, and what the owner does about it: while it is followed (`walk`), a step lies in what a listed
-/// repository's sessions write, so one could have swapped it for a symlink; or that cannot
-/// be told, or it leads elsewhere by now. `None` when neither. A listed root is no such step for its own sake, nor its
-/// `.git` (a repository with no checkout is named by it): who writes in the root cannot
-/// replace it, and a `.git` that is a link is none of an entry's (`Entry::g`). A recorded
-/// worktree or a worktree root is one: who writes beside it can.
+/// Why `p`, a path of the owner's, cannot be taken to name `to`, the real path it was
+/// seen to lead to, and what the owner does about it: while it is followed (`walk`), a
+/// step lies in what a listed repository's sessions write, so one could have swapped it
+/// for a symlink; or that cannot be told, or it leads elsewhere by now. `None` when
+/// neither. A listed root is no such step for its own sake, nor its `.git` (a repository
+/// with no checkout is named by it): who writes in the root cannot replace it, and a
+/// `.git` that is a link is none of an entry's (`Entry::g`). A recorded worktree or a
+/// worktree root is one: who writes beside it can.
 pub fn swappable(p: &Path, to: &Path) -> Res<Option<String>> {
     let Some(file) = hardened() else {
         return Ok(None);
