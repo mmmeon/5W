@@ -815,12 +815,18 @@ pub fn pending(args: &[String]) -> Res<()> {
     if let Some(a) = args.first() {
         bail!("pending takes no {a} (5w pending --help)");
     }
-    let roots = match git::allowed_roots()? {
+    let (roots, unknown) = match git::allowed_roots()? {
         Some(r) => r,
-        None => vec![std::env::current_dir().map_err(|e| e.to_string())?],
+        None => {
+            let here = std::env::current_dir().map_err(|e| e.to_string())?;
+            (vec![here], Vec::new())
+        }
     };
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut any = false;
+    let mut any = !unknown.is_empty();
+    for line in unknown {
+        println!("not read: {line}");
+    }
     for r in roots {
         let o = Command::new(&me)
             .args(["pending", "--here"])
