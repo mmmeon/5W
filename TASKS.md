@@ -227,6 +227,12 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   5w checks the evidence itself. The row says it landed by rule. Easy to reverse. No grant: refuse, naming how the owner makes one.
   Design note first (docs/accept-by-rule.md): how each piece of evidence is proved, and what a session could still forge.
   Who may be granted what is the owner's: listed in the note, not settled.
+- [ ] #233 Tests that time out on a FIFO leave 5w's git child behind, and it keeps a cargo slot for hours @tests !2 needs:207
+  2026-12-24: two git children of hard-fifo-HEAD and hard-hidden-fifo-alternates-true (tests/flow/commit.rs on vcs/task-207) sat in open() of a deleted FIFO for four hours, parent 1. Each had inherited fd 10, a lock on /run/user/1000/cargo-slots/1 and /2 from the cargo wrapper, so every cargo on the laptop waited.
+  Cause: Repo::cli_within (tests/flow/common.rs) kills 5w alone when time is up; the git it started lives on. That happens when 5w does hang, so when a test is run against code without its fix. tests/flow/config.rs and wt.rs each hold a copy of the same kill.
+  Fix: start 5w in a process group of its own (CommandExt::process_group(0)) and kill the group, in one helper the three share; a test that a hanging grandchild is gone after the time-out.
+  Until then: do not run these tests on the laptop.
+  Raised by the pud session, relayed by the overseer.
 
 ## Done
 
