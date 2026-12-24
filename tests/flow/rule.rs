@@ -547,7 +547,24 @@ fn a_rejection_is_recorded_under_every_grant_that_leads_here() {
     std::fs::write(grant_file(&r), format!("{head}{other}{own}")).unwrap();
     ok(&r, "y", &["reviewed", "1", "--at", &at]);
     std::os::unix::fs::symlink(&r.main, &sub).unwrap();
+    // Neither can be told sound meanwhile: a worktree is a link to itself.
+    let lost = r.root.join("lost");
+    r.git(
+        &r.main,
+        &["worktree", "add", "-q", "--detach", lost.to_str().unwrap()],
+    );
+    std::fs::remove_dir_all(&lost).unwrap();
+    std::os::unix::fs::symlink(&lost, &lost).unwrap();
+    // Said of the grant that names this repository, not of the link's.
+    no(
+        &r,
+        "x",
+        BY_RULE,
+        "the grant repos.r counts for nothing here: 5w cannot tell",
+    );
     ok(&r, "z", &["reject", "1", "no"]);
+    std::fs::remove_file(&lost).unwrap();
+    r.git(&r.main, &["worktree", "prune"]);
     std::fs::remove_file(&sub).unwrap();
     ok(&r, "author", &["submit", "1", "f/x"]);
     no(&r, "x", BY_RULE, "was rejected at");

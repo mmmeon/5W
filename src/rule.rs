@@ -224,15 +224,21 @@ fn covering(repo: &Repo) -> Res<Vec<Grant>> {
 /// (`git::swappable`). A refusal where there are only others, as the owner may have
 /// granted those to another repository.
 fn judged(repo: &Repo) -> Res<Option<Grant>> {
+    let found = covering(repo)?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let here = std::fs::canonicalize(&repo.primary).map_err(|e| e.to_string())?;
     let mut refused = None;
-    for g in covering(repo)? {
-        let Some(why) = git::swappable(&g.path)? else {
+    for g in found {
+        let Some(why) = git::swappable(&g.path, &here)? else {
             return Ok(Some(g));
         };
-        refused.get_or_insert(format!(
-            "the grant repos.{} counts for nothing here: {why}",
-            g.name
-        ));
+        let why = format!("the grant repos.{} counts for nothing here: {why}", g.name);
+        // Said of the one that names this repository itself, if any does.
+        if refused.is_none() || g.path == here {
+            refused = Some(why);
+        }
     }
     refused.map_or(Ok(None), Err)
 }
@@ -382,9 +388,12 @@ struct Record {
 }
 
 fn note(repo: &Repo, id: u64, what: &str, at: &str) -> Res<()> {
-    covering(repo)?
+    // Each is tried, whatever became of the one before.
+    let done: Vec<Res<()>> = covering(repo)?
         .iter()
-        .try_for_each(|g| g.write(id, what, at))
+        .map(|g| g.write(id, what, at))
+        .collect();
+    done.into_iter().collect()
 }
 
 /// `id` was submitted at `at` by this session. Best effort: without the record

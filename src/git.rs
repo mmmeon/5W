@@ -495,27 +495,36 @@ fn through(e: &Entry, t: &Path) -> bool {
     e.steps.iter().any(|s| s.starts_with(t))
 }
 
-/// Why `p`, a path of the owner's, cannot be taken to name what it leads to, and what the
-/// owner does about it: while it is followed (`walk`), a step lies in what a listed
+/// Why `p`, a path of the owner's, cannot be taken to name `to`, the real path it was seen
+/// to lead to, and what the owner does about it: while it is followed (`walk`), a step lies in what a listed
 /// repository's sessions write, so one could have swapped it for a symlink; or that cannot
-/// be told. `None` when neither. A listed root is no such step for its own sake, nor its
+/// be told, or it leads elsewhere by now. `None` when neither. A listed root is no such step for its own sake, nor its
 /// `.git` (a repository with no checkout is named by it): who writes in the root cannot
 /// replace it, and a `.git` that is a link is none of an entry's (`Entry::g`). A recorded
 /// worktree or a worktree root is one: who writes beside it can.
-pub fn swappable(p: &Path) -> Res<Option<String>> {
+pub fn swappable(p: &Path, to: &Path) -> Res<Option<String>> {
     let Some(file) = hardened() else {
         return Ok(None);
     };
     let shown = |p: &Path| esc_text(&p.display().to_string());
-    let (steps, _) = walk(p);
+    let (steps, end) = walk(p);
+    if end.as_deref() != Some(to) {
+        return Ok(Some(format!(
+            "{} does not lead to {} now, as it did a moment ago; the owner checks which repository was meant",
+            shown(p),
+            shown(to)
+        )));
+    }
     let mut unknown = None;
     for e in entries(&file)? {
         let terr = territory(&e);
         let own = |t: &PathBuf| *t == e.written || Some(t) == e.root.as_ref();
+        // Only where the walk ended in it: passed through, it was a link then.
+        let git = e.g.as_ref().filter(|g| Some(*g) == end.as_ref());
         let inside = |s: &PathBuf| {
             terr.paths
                 .iter()
-                .any(|t| s.starts_with(t) && !(own(t) && (s == t || Some(s) == e.g.as_ref())))
+                .any(|t| s.starts_with(t) && !(own(t) && (s == t || Some(s) == git)))
         };
         let outer = shown(&e.written);
         if steps.iter().any(inside) {
