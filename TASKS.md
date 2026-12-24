@@ -138,6 +138,17 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   Later on 2026-12-24: #237 and #192 are on local main; still to land are #252, which blocks this, and #238. After installing a 5w built from main: run 5w pending once (a line 'not read:' names a listed repository that would stop 5w in all the others) and 5w doctor once in ~/r/sub-android. The owner's first macOS compile and test run may add rows; self-update tests skip silently there without gpg or sha256sum. Open for the owner besides: six questions on the accept-by-rule grant, in #232's design note and report: which repositories get it; whether a review by the author's own subagent counts; which sessions may review; which paths always need the owner; who may run --by-rule; whether 5w starts the reviewer itself. #242 has nothing left to land and can be closed.
 - [ ] #255 a_worktree_swapped_for_a_symlink_mid_link_has_no_link_made_outside fails now and then: no swap was made @test !2 from:#192
   Seen once on 2026-12-24 in a full run on desktop under load (tests/flow/wt.rs, main has the same test), and not in the ten full runs of the same tree beside it. Guess, not checked: swapping_git writes a git script and runs it at once while other test threads fork, so its exec can fail as busy (ETXTBSY) or git is not reached; cli_on drops the output, so the test cannot say. First assert on the command's output, then retry or write the script without an inherited write handle.
+- [ ] #256 Design: accept --by-rule starts the reviewer itself, from a review command in the grant @ship !3
+  From the owner, 2026-12-24, replacing question 6 of docs/accept-by-rule.md. Design only; build nothing until the owner agrees to the note.
+  Why: the owner's usual way is one supervisor session whose subagents do the work and the review. A subagent has its parent's session id, so under the rule as built none of those reviews count, and each task needs a second session. Counting them would make the review claim worth nothing. A reviewer that 5w starts gives one flow for a supervisor with subagents and for separate sessions.
+  Wanted: the grant gets a `review` command next to `check`. `5w accept --by-rule` runs it on the submitted commit, records the verdict in the records, and on accept goes on to the check and the landing. `5w reviewed` from another session stays as a second route.
+  To settle in the note:
+  - The reviewer reads text the author wrote: a strict verdict format, and a prompt that treats the diff as data.
+  - The reviewer must reach the model with the owner's sign-in from a jail that cannot write the records. Not checked whether pud run-jailed can do that.
+  - A reject sends the findings back to the submitting session; a cap on rounds.
+  - Cost: one model run per landing. A cap per day in the grant.
+  - Does it replace the "another session" proof, or sit beside it; what the record says about which route was used.
+  - The supervisor's own review subagent stays its choice, and is not evidence.
 
 ## Done
 
