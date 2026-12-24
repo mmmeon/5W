@@ -429,14 +429,18 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // (#220). A safety check: --force does not skip it.
     if let Some(wt::Busy { dir, admin, op }) = wt::busy_branches(repo)?.get(&branch) {
         let at = git::esc_path(dir);
-        // Nothing can be finished in a directory that is gone, only pruned.
-        if !dir.exists() {
+        // Nothing can be finished in a worktree that lost its directory or its
+        // `.git` file, only pruned.
+        if !dir.join(".git").exists() {
             let unlock = match admin.join("locked").exists() {
-                true => format!("`git worktree unlock {}` then ", shell_word(&at)),
+                true => format!(
+                    "`git worktree unlock {}` then ",
+                    shell_word(&dir.to_string_lossy())
+                ),
                 false => String::new(),
             };
             bail!(
-                "{branch} is mid-{op} in {at}, which is gone; {unlock}`git worktree prune` to drop that {op}, then ship again"
+                "{branch} is mid-{op} in {at}, whose directory or .git file is gone; {unlock}`git worktree prune` to drop that {op}, then ship again"
             );
         }
         let how = match *op {
