@@ -564,7 +564,8 @@ hand.
 
 Until then the checkout's files are behind the trunk, and a marker says so: `5w-behind-<trunk>` in
 the git dir, holding the trunk's tip before the first commit the working files missed and after the
-last. With no marker, a read takes the working file as before and pays one file lookup for the queue and one for the archive, and no git
+last. A write puts both markers down before it moves the trunk and takes them away once the checkout
+has the change, so a run killed between the two leaves them to tell. With no marker, a read takes the working file as before and pays one file lookup for the queue and one for the archive, and no git
 command, to know it. With one, the working files are compared, byte for byte, with the trunk's versions
 from its tip back to that commit and no further, however long the history. Files that are one of those versions
 hold no edit, so every command, reads and edits, takes the trunk's committed copy. With a hand edit in either
@@ -593,7 +594,7 @@ archive, otherwise than the trunk has it. Other staged edits do not matter: a ro
 over a missed archive is still refused. Once the checkout is fixed by hand (the diff applied, or
 the files restored), the marker is left over and a deliberate unarchive staged after passes; its
 limit is a row the missed commits archived themselves, which reads as the miss while the marker
-stands (`5w lint --staged` before staging that unarchive clears it). A write that catches the checkout up or updates its index removes `5w-missed-<trunk>`, and so does the hook
+stands (`5w lint --staged` before staging that unarchive clears it). A write removes `5w-missed-<trunk>` once the staged copy neither lacks nor differs on a missed row, and so does the hook
 (`5w lint --staged`) once it no longer stands; `5w doctor` names what catches it up while it stands and notes
 one left over, removing nothing.
 
@@ -1223,7 +1224,8 @@ The queue is read by agents, so every read is priced in tokens.
   trunk lacks is staged new with just those rows; an untracked one with more than archive's header
   is refused). A row closed on the trunk but open in the checkout (reopened by hand) is not
   archived, and a note names it; one the checkout deleted by hand still lands in its `DONE.md` as the
-  trunk has it. On a 900-task queue that took `TASKS.md` from 649 KB to 52 KB.
+  trunk has it. A closed row that a copy's `DONE.md` has already (reworded in a checkout that missed
+  its archiving) stays where it is and is named, to settle by hand. On a 900-task queue that took `TASKS.md` from 649 KB to 52 KB.
   Archived ids stay taken, still satisfy `needs:`, still show under `5w show`, and ship still reads
   their `branch:` and `reviewed:`. `5w` edits no archived row — not even where the checkout's
   `TASKS.md` still holds it; a reopen or edit of one says to move its block back by hand.
