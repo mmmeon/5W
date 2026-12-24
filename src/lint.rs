@@ -1326,6 +1326,26 @@ fn words(t: &Task) -> Vec<String> {
         .collect()
 }
 
+/// Whether `n` says what `o` does, word for word, however it is broken into title
+/// and body. `5w split` drops the `;`, `:` or `,` it cuts a title at
+/// (`queue::split_title`), so the last word of `n`'s title may lack the one `o` has.
+fn reflowed(o: &Task, n: &Task) -> bool {
+    let (was, is) = (words(o), words(n));
+    let title = |t: &Task| {
+        words(&Task {
+            body: Vec::new(),
+            ..t.clone()
+        })
+        .len()
+    };
+    // Only where text was moved out of the title: nothing else is a cut.
+    let cut = (title(n) < title(o)).then(|| title(n).wrapping_sub(1));
+    was.len() == is.len()
+        && was.iter().zip(&is).enumerate().all(|(i, (a, b))| {
+            a == b || (Some(i) == cut && a.strip_suffix([';', ':', ',']) == Some(b.as_str()))
+        })
+}
+
 /// Every field of a row, as one comparable value.
 fn fields(t: &Task) -> String {
     format!(
@@ -1530,7 +1550,7 @@ fn judge(
         // it last changed, and re-reporting it on every commit buries the news.
         if let Some(o) = old_all.get(&id)
             && o.state == n.state
-            && (queue::identical(o, n) || (words(o) == words(n) && fields(o) == fields(n)))
+            && (queue::identical(o, n) || (reflowed(o, n) && fields(o) == fields(n)))
         {
             continue;
         }
@@ -1668,7 +1688,7 @@ fn judge_row(
         return;
     };
 
-    let same_content = words(o) == words(n) && fields(o) == fields(n);
+    let same_content = reflowed(o, n) && fields(o) == fields(n);
     if o.rework.is_none()
         && n.rework.is_some()
         && n.state != State::Done
