@@ -1873,11 +1873,15 @@ fn the_fix_for_a_staged_edit_names_a_checkout_whose_path_is_not_utf8() {
     let to = r.root.join(std::ffi::OsStr::from_bytes(b"m\xff"));
     std::fs::rename(&r.main, &to).unwrap();
     r.main = to;
-    let t = r.tasks().replace("## Done", "- [ ] #9 by hand\n\n## Done");
-    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    // Only staged: the file is a plain old copy, so the fix names the reset.
+    let old = r.tasks();
+    let edited = old.replace("## Done", "- [ ] #9 by hand\n\n## Done");
+    std::fs::write(r.main.join("TASKS.md"), edited).unwrap();
     r.git(&r.main, &["add", "TASKS.md"]);
+    std::fs::write(r.main.join("TASKS.md"), old).unwrap();
     let err = r.fails(&r.main, &["lint", "--staged"]);
-    let fix = err.split('`').find(|s| s.contains(" reset -q")).unwrap();
+    let fix = err.split('`').find(|s| s.contains(" reset -q"));
+    let fix = fix.unwrap_or_else(|| panic!("{err}"));
     assert!(fix.contains("m\\xff'"), "{err}");
 }
 
