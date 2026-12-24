@@ -236,7 +236,7 @@ struct Inner {
     entry: PathBuf,
     /// The outer entry's root as written: what the owner listed.
     outer: PathBuf,
-    /// The outer entry's real root, unless the caller may have swapped it.
+    /// The outer entry's real root, or its written one where nothing is there.
     outer_root: PathBuf,
 }
 
@@ -278,15 +278,15 @@ struct Entry {
 /// of the entries' roots, the environment, and files under a listed `.git`.
 /// Every entry claims its territory whether or not it admits anything (one
 /// the caller made ambiguous, or one that does not exist, still does, from
-/// its written path). An entry written inside another's checkout or default
-/// worktree root is reached through directories the caller writes: when a
-/// symlink stands there, where it leads is the caller's choice, so it claims
-/// its written paths only (`swapped`), and refuses no entry elsewhere. In its
-/// place it claims its worktree records too, as the README's assumption about
-/// a listed `.git` has it: a caller who breaks that can have other entries
-/// refused, never admitted. Not covered: an entry written outside every
-/// territory that leads into one through a symlink of the owner's; its real
-/// path alone makes it inner, and the caller can move that. Records are read
+/// its written path). An inner entry is reached through directories the caller
+/// writes, so where its real path leads, and the worktree records there, can
+/// be the caller's choice: swapped for a symlink it can have other entries
+/// refused. It keeps those claims all the same, since a symlink of the
+/// owner's looks alike, and dropping what that one leads to would admit
+/// entries inside it. The other way round, a claim the caller can take away
+/// (a real path moved off, an inner entry's records) can admit an entry that
+/// only it made inner; an entry's written path decides without them. Records
+/// are read
 /// only from a `.git` that is a real directory (`<root>/worktrees` only in a
 /// root that holds no `.git`: a bare repository's, all of it the owner's).
 /// No process runs: all of it is read from the filesystem.
@@ -335,11 +335,7 @@ fn listed(file: &Path) -> Res<Listed> {
             ambiguous,
         });
     }
-    let texts: Vec<PathBuf> = found
-        .iter()
-        .flat_map(|e| std::iter::once(e.written.clone()).chain(default_wt_root(&e.written)))
-        .collect();
-    let terr: Vec<(PathBuf, Vec<PathBuf>)> = found.iter().map(|e| territory(e, &texts)).collect();
+    let terr: Vec<Vec<PathBuf>> = found.iter().map(territory).collect();
     let mut out = Listed {
         admitted: Vec::new(),
         inner: Vec::new(),
@@ -356,13 +352,13 @@ fn listed(file: &Path) -> Res<Listed> {
         match found
             .iter()
             .zip(&terr)
-            .find(|(o, (_, t))| !same(o, e) && t.iter().any(|t| under(e, t)))
+            .find(|(o, t)| !same(o, e) && t.iter().any(|t| under(e, t)))
         {
-            Some((o, (base, _))) => out.inner.push(Inner {
+            Some((o, _)) => out.inner.push(Inner {
                 g: g.clone(),
                 entry: e.entry.clone(),
                 outer: o.written.clone(),
-                outer_root: base.clone(),
+                outer_root: o.root.clone().unwrap_or(o.written.clone()),
             }),
             None => out.admitted.push(g.clone()),
         }
@@ -388,32 +384,11 @@ fn default_wt_root(root: &Path) -> Option<PathBuf> {
     Some(root.parent()?.join(n))
 }
 
-/// Whether `p` leads through a symlink below one of `texts`, the entries'
-/// roots and default worktree roots as written: one the caller could have
-/// put there. `texts` come from the allowlist alone, so no caller chooses
-/// which entries this is asked of.
-fn swapped(p: &Path, texts: &[PathBuf]) -> bool {
-    let Ok(real) = std::fs::canonicalize(p) else {
-        return false;
-    };
-    texts.iter().any(|t| {
-        p != t
-            && p.strip_prefix(t)
-                .is_ok_and(|rest| std::fs::canonicalize(t).is_ok_and(|t| t.join(rest) != real))
-    })
-}
-
-/// An entry's root and its territory (`listed`): where whoever writes the
-/// checkout and its worktrees writes. Read from the owner's paths, the
-/// environment and a listed `.git` only; the root is the real one, or the
-/// written one when the caller may have chosen the real one (`swapped`).
-fn territory(e: &Entry, texts: &[PathBuf]) -> (PathBuf, Vec<PathBuf>) {
-    let moved = swapped(&e.written, texts);
-    let base = e
-        .root
-        .clone()
-        .filter(|_| !moved)
-        .unwrap_or(e.written.clone());
+/// An entry's territory (`listed`): where whoever writes the checkout and its
+/// worktrees writes. Read from the entry's paths, the environment and a listed
+/// `.git` only.
+fn territory(e: &Entry) -> Vec<PathBuf> {
+    let base = e.root.clone().unwrap_or(e.written.clone());
     let mut t = vec![e.written.clone(), base.clone()];
     let mut roots = Vec::new();
     for r in [&base, &e.written] {
@@ -425,21 +400,16 @@ fn territory(e: &Entry, texts: &[PathBuf]) -> (PathBuf, Vec<PathBuf>) {
         roots.extend(default_wt_root(r));
     }
     for r in roots {
-        if !swapped(&r, texts)
-            && let Ok(real) = std::fs::canonicalize(&r)
-        {
+        if let Ok(real) = std::fs::canonicalize(&r) {
             t.push(real);
         }
         t.push(r);
     }
-    if moved {
-        return (base, t);
-    }
     let dotgit = base.join(".git");
     let records = match dotgit.symlink_metadata() {
         Ok(m) if m.is_dir() => dotgit,
-        Err(_) if is_git_dir(&base) => base.clone(),
-        _ => return (base, t),
+        Err(_) if is_git_dir(&base) => base,
+        _ => return t,
     };
     for w in std::fs::read_dir(records.join("worktrees"))
         .into_iter()
@@ -452,7 +422,7 @@ fn territory(e: &Entry, texts: &[PathBuf]) -> (PathBuf, Vec<PathBuf>) {
             t.push(top);
         }
     }
-    (base, t)
+    t
 }
 
 /// A `git config --get` run in the admitted repository: its value, `None`
