@@ -167,6 +167,12 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   From the third review of #207, 2026-12-24, reproduced by the reviewer; listed in the README's "What is left" by #207. Denial of service only. (1) objects/info/alternates names a store whose info/alternates or info/commit-graph is a FIFO: every command hangs. (2) A FIFO at .gitignore or .gitattributes in the primary hangs doctor and audit, in a worktree the ship of its branch.
   Fix: hardened, follow alternates and look at each store's info, or refuse entries the owner has not allowed; look at the two names before a status.
   Acceptance: a test for each that ends in a one-line refusal.
+- [ ] #226 Land the 11 reviewed branches of 2026-12-24 in this order @ship !1 >owner
+  For the owner: accept and ship. Each task's body has its review verdicts and its full suite result; nothing was accepted, shipped or pushed.
+  Order: #213, #165, #191, #205, #207, #200, #201, #187, #183, #182, #206. Only the two pairs below need it; the rest can go in any order.
+  Two pairs conflict, one place each, and both sides are kept. #201 after #200: src/tasks.rs doctor_findings, keep both notes.extend lines (open_worktree_notes, skipped_doc_notes). #183 after #187: README, the paragraph on what wt rm and ship refuse, keep both sentences. Expect ship --sync to stop at #201 and at #183: rebase by hand, resolve, submit again.
+  Tested 2026-12-24: all 11 merged in this order with those two resolutions, lint and full suite on desktop, PASS, 550 tests (33 unit, 4 bench, 513 flow).
+  Not reviewed again: the last small fixes on each branch, made after its last review. The ones that change behaviour most are #207 (259426f) and #187 (326b17e).
 
 ## Done
 
