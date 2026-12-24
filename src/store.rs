@@ -1004,6 +1004,8 @@ fn begin(repo: &Repo) -> Res<(Lock, String, Option<PathBuf>, Copies, Copies)> {
             None => bail!("no trunk branch {}", repo.trunk),
         }
     };
+    // Every queue commit moves the trunk; a rebase of it shows its worktree detached.
+    crate::wt::refuse_busy(repo, &repo.trunk, &["rebase"], "repeat the queue edit")?;
     let checkout = repo.trunk_checkout()?;
     if let Some(w) = checkout.as_deref() {
         refuse_unmerged(repo, w)?;

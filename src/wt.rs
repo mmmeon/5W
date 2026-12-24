@@ -956,6 +956,55 @@ pub struct Busy {
     pub op: &'static str,
 }
 
+/// Refuse to go on while one of `ops` (`rebase`, `bisect`) is at work on `branch` in
+/// any worktree: `then` is what to do once it is over. Moving the ref under a rebase
+/// keeps it from finishing (git writes it only where the rebase found it); a bisect
+/// writes none, but deleting the branch takes what it returns to.
+pub fn refuse_busy(repo: &Repo, branch: &str, ops: &[&str], then: &str) -> Res<()> {
+    let busy = busy_branches(repo)?;
+    let Some(Busy { dir, admin, op }) = busy.get(branch).filter(|b| ops.contains(&b.op)) else {
+        return Ok(());
+    };
+    let (name, branch) = (branch, git::esc_text(branch));
+    let at = git::esc_path(dir);
+    // Nothing can be finished in a directory that is gone, only pruned.
+    if !dir.exists() {
+        let unlock = match admin.join("locked").exists() {
+            true => format!("`git worktree unlock {}` then ", shell_path(dir)),
+            false => String::new(),
+        };
+        bail!(
+            "{branch} is mid-{op} in {at}, which is gone (if it was moved, git worktree repair <its new path> keeps the {op}); {unlock}`git worktree prune` to drop that {op}, then {then}"
+        );
+    }
+    // Its `.git` file alone can be written again; a prune would drop the
+    // operation and the commits made in it.
+    let repair = match *dir == repo.primary || dir.join(".git").exists() {
+        true => "",
+        false => "its .git file is gone: `git worktree repair`, then ",
+    };
+    // Its ref moved all the same (by hand, by a 5w before #236, in a race): the
+    // rebase cannot finish, and an abort would put the ref back where it began.
+    let moved = ["rebase-merge", "rebase-apply"].iter().find_map(|d| {
+        let read = |f: &str| crate::util::read_nofollow(&admin.join(d).join(f)).ok();
+        let began = read("orig-head")?.trim().to_string();
+        let own = read("head-name")?.trim() == format!("refs/heads/{name}");
+        let now = git::rev(&repo.primary, &format!("refs/heads/{name}"))?;
+        (own && *op == "rebase" && now != began).then_some(now)
+    });
+    if let Some(now) = moved {
+        bail!(
+            "{branch} is mid-rebase in {at} and has moved since that began, so it cannot finish; {repair}`git rebase --quit` there ends it and leaves {branch} at {} (`--abort` would take it back), then {then}",
+            crate::util::short(&now)
+        );
+    }
+    let how = match *op {
+        "bisect" => "`git bisect reset`",
+        _ => "`git rebase --continue` or `git rebase --abort`",
+    };
+    bail!("{branch} is mid-{op} in {at}; {repair}finish or abort it there ({how}), then {then}");
+}
+
 /// Branches a rebase or bisect in any worktree is working on, those a
 /// `rebase --update-refs` is to rewrite at its end included. Their worktree shows
 /// detached meanwhile, or never held them, so they would otherwise look free.
@@ -965,7 +1014,8 @@ pub fn busy_branches(repo: &Repo) -> Res<std::collections::BTreeMap<String, Busy
     if let Ok(rd) = fs::read_dir(common.join("worktrees")) {
         dirs.extend(rd.flatten().map(|e| e.path()));
     }
-    let mut v = std::collections::BTreeMap::new();
+    use std::collections::btree_map::Entry;
+    let mut v = std::collections::BTreeMap::<String, Busy>::new();
     for d in &dirs {
         // The caller may write the git dir: no link followed, no FIFO waited on.
         let read = |f: &str| crate::util::read_nofollow(&d.join(f)).ok();
@@ -1001,11 +1051,22 @@ pub fn busy_branches(repo: &Repo) -> Res<std::collections::BTreeMap<String, Busy
                     })
                     .unwrap_or_else(|| d.clone()),
             };
-            v.entry(b).or_insert(Busy {
+            let new = Busy {
                 dir,
                 admin: d.clone(),
                 op,
-            });
+            };
+            // A rebase writes the branch where a bisect only returns to it: of the
+            // two, in two worktrees, the rebase is the one to know of.
+            match v.entry(b) {
+                Entry::Occupied(mut e) if e.get().op == "bisect" => {
+                    e.insert(new);
+                }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(e) => {
+                    e.insert(new);
+                }
+            }
         }
     }
     Ok(v)
