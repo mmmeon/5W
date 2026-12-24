@@ -1530,6 +1530,140 @@ fn with_an_allowlist_a_symlinked_inner_entry_still_claims_where_it_leads() {
     assert!(!marker.exists());
 }
 
+/// #217: with `main` and `entry` listed, `entry` leading to the caller's
+/// repository `evil` through a directory of main's: 5w runs in it from
+/// nowhere, main runs, and main's doctor names the entry.
+fn refused_through_main(r: &Repo, entry: &std::path::Path, evil: &std::path::Path) {
+    assert_eq!(
+        std::fs::canonicalize(entry).unwrap(),
+        std::fs::canonicalize(evil).unwrap()
+    );
+    allowlist(r, &[r.main.to_str().unwrap(), entry.to_str().unwrap()]);
+    for dir in [evil, entry] {
+        for args in [&["ready"][..], &["wt", "new", "core/y"]] {
+            let err = refused_before_git(r, dir, args);
+            assert!(
+                err.contains(&format!("{} is in", entry.display()))
+                    && err.contains(&format!("passes through {},", r.main.display())),
+                "{dir:?} {args:?}: {err}"
+            );
+        }
+    }
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(
+        out.contains(&format!("note: {} in", entry.display()))
+            && out.contains("passes through this checkout"),
+        "{out}"
+    );
+}
+
+#[test]
+fn with_an_allowlist_an_owners_symlink_into_a_listed_checkout_cannot_be_swapped() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("swap");
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    let vendor = r.main.join("vendor/n");
+    let vendor_marker = fsmonitor_repo(&r, &vendor);
+    let a = r.root.join("a");
+    symlink(&vendor, &a).unwrap();
+    allowlist(&r, &[r.main.to_str().unwrap(), a.to_str().unwrap()]);
+    for dir in [&vendor, &a] {
+        let err = refused_before_git(&r, dir, &["ready"]);
+        assert!(err.contains("lies inside"), "{err}");
+    }
+    refused_before_git(&r, &evil, &["ready"]);
+    std::fs::rename(&vendor, r.main.join("vendor/n.old")).unwrap();
+    symlink(&evil, &vendor).unwrap();
+    refused_through_main(&r, &a, &evil);
+    assert!(!marker.exists() && !vendor_marker.exists());
+}
+
+/// The same swap under one of main's worktrees, which its records name.
+#[test]
+fn with_an_allowlist_an_owners_symlink_into_a_worktree_cannot_be_swapped() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("swapwt");
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    let tree = r.root.join("trees/x");
+    r.git(
+        &r.main,
+        &["worktree", "add", "-q", "-b", "x", tree.to_str().unwrap()],
+    );
+    symlink(&evil, tree.join("n")).unwrap();
+    let a = r.root.join("a");
+    symlink(tree.join("n"), &a).unwrap();
+    refused_through_main(&r, &a, &evil);
+    assert!(!marker.exists());
+}
+
+#[test]
+fn with_an_allowlist_a_chain_of_symlinks_through_a_listed_checkout_admits_nothing() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("swapchain");
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    std::fs::create_dir_all(r.main.join("vendor")).unwrap();
+    symlink("../../evil", r.main.join("vendor/n")).unwrap();
+    let links = r.root.join("links");
+    std::fs::create_dir_all(&links).unwrap();
+    // A link to a link, relative, then into the checkout.
+    symlink("two", links.join("one")).unwrap();
+    symlink("../repo/vendor/n", links.join("two")).unwrap();
+    refused_through_main(&r, &links.join("one"), &evil);
+    // A directory in the middle of the entry's own path is the link.
+    symlink(r.main.join("vendor"), links.join("dir")).unwrap();
+    refused_through_main(&r, &links.join("dir/n"), &evil);
+    // One in the middle of a link's target.
+    symlink("dir/n", links.join("mid")).unwrap();
+    refused_through_main(&r, &links.join("mid"), &evil);
+    // Through the checkout and out by `..`: where that leads is the caller's.
+    std::fs::create_dir_all(r.root.join("other/z")).unwrap();
+    symlink(r.root.join("other/z"), r.main.join("up")).unwrap();
+    symlink(&evil, r.root.join("other/n")).unwrap();
+    symlink("../repo/up/../n", links.join("back")).unwrap();
+    refused_through_main(&r, &links.join("back"), &evil);
+    assert!(!marker.exists());
+}
+
+/// The control: an owner's symlinks that pass through no listed checkout
+/// admit as ever, and an entry in a loop refuses none beside it.
+#[test]
+fn with_an_allowlist_an_owners_symlink_outside_every_listed_checkout_admits() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("swapcontrol");
+    let ext = r.root.join("ext/n");
+    std::fs::create_dir_all(&ext).unwrap();
+    r.git(&ext, &["init", "-q", "-b", "main"]);
+    r.commit_in(&ext, "f", "1\n");
+    r.ok(&ext, &["init"]);
+    let links = r.root.join("links");
+    std::fs::create_dir_all(&links).unwrap();
+    symlink("two", links.join("one")).unwrap();
+    symlink("../ext/./n", links.join("two")).unwrap();
+    symlink(r.root.join("ext"), links.join("dir")).unwrap();
+    symlink("../links/dir/../ext/n", links.join("back")).unwrap();
+    symlink("loop", links.join("loop")).unwrap();
+    // Main listed twice, by itself and by a link to it: one repository.
+    symlink(&r.main, links.join("main")).unwrap();
+    for name in ["one", "two", "dir/n", "back"] {
+        let entry = links.join(name);
+        allowlist(
+            &r,
+            &[
+                r.main.to_str().unwrap(),
+                links.join("main").to_str().unwrap(),
+                links.join("loop").to_str().unwrap(),
+                entry.to_str().unwrap(),
+            ],
+        );
+        for dir in [&ext, &entry, &r.main] {
+            r.ok(dir, &["ready"]);
+        }
+    }
+}
+
 #[test]
 fn with_an_allowlist_a_refusal_names_the_outer_entry_as_listed_not_where_it_leads() {
     let r = Repo::new("innername");
