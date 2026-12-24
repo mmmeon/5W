@@ -1322,16 +1322,16 @@ otherwise plant on PATH whatever the checkout holds. Unhardened, a worktree made
 root still takes links — the root then comes from the checkout, which proves nothing, and git's
 record is what stops the exploit. A link pattern with a `..` component is refused in one line (by
 `wt new` and `wt add` before the branch is made); a leading `/` anchors a pattern at the checkout's
-top, as in `.gitignore`, so an absolute path never reaches outside it. The worktree's directory is
-opened once, through no symlink, and links are made and removed, and the install started, from that
-open handle: swapping its path for a symlink while 5w runs moves nothing outside (git's own removal
-of the worktree still goes by path). Hardened, a directory in the checkout that resolves outside it
-(a symlink) is not looked into: listing it, an unsandboxed 5w would show the caller names its
-sandbox hides (the link itself would grant nothing: reading through it is still the sandbox's to
-allow). Inside the worktree, the directories above a link are made or passed a component at a time
-without following a symlink: a link whose parent is a symlink or a file is skipped with a note,
-unless it is a link an earlier pattern made to that directory, and anything already at a link's own
-path, a symlink included, is left as it is, never followed.
+top, as in `.gitignore`, so an absolute path never reaches outside it. The directory is opened
+through no symlink, and links are made and removed, and the install started, from the open handle:
+swapping its path for a symlink while 5w runs moves nothing outside (git's own removal of the
+worktree still goes by path). Hardened, a directory in the checkout that resolves outside it (a
+symlink) is not looked into: listing it, an unsandboxed 5w would show the caller names its sandbox
+hides (the link itself would grant nothing: reading through it is still the sandbox's to allow).
+Inside the worktree, the directories above a link are made or passed a component at a time without
+following a symlink: a link whose parent is a symlink or a file is skipped with a note, unless it is
+a link an earlier pattern made to that directory, and anything already at a link's own path, a
+symlink included, is left as it is, never followed.
 
 `wt rm` (and the removal at the end of `ship`, and `wt prune`) takes a worktree holding checked-out submodules, which
 git itself refuses to remove: it checks first, recursively into nested submodules (named `sub/inner`), that each submodule has no uncommitted or untracked

@@ -192,7 +192,7 @@ fn linkable(repo: &Repo, dest: &Path, cmd: &str) -> Res<PathBuf> {
         let under = fs::canonicalize(&root).is_ok_and(|r| real.starts_with(&r) && real != r);
         if !under {
             bail!(
-                "{shown} is not under the worktree root {}; {fix}",
+                "{shown} is not under the worktree root {}; move it there with `git worktree move`, or name another (`{w} ls`)",
                 git::esc_path(&root)
             );
         }
@@ -921,7 +921,7 @@ fn expand(root: &Path, pattern: &str) -> Vec<PathBuf> {
                 && !fs::canonicalize(root.join(rel)).is_ok_and(|r| r.starts_with(real_root))
             {
                 eprintln!(
-                    "wt: not linking through {}: it leads out of the checkout",
+                    "wt: not looking into {}: it leads out of the checkout",
                     git::esc_path(rel)
                 );
                 continue;
@@ -1015,7 +1015,7 @@ fn checked_patterns(repo: &Repo) -> Res<Vec<String>> {
 fn open_worktree(dest: &Path) -> Res<Dir> {
     Dir::open(dest).map_err(|e| {
         format!(
-            "{}: {}; it was a worktree of this repository a moment ago, and 5w follows no symlink there",
+            "{}: {}; 5w goes there through no symlink — run again once it is a real directory",
             git::esc_path(dest),
             git::esc_text(&e.to_string())
         )
@@ -1143,7 +1143,7 @@ fn unlink(repo: &Repo, dest: &Path) -> Res<usize> {
             .any(|t| t.path == real)
     {
         bail!(
-            "{} leads to {}, which is no worktree of this repository; nothing removed",
+            "{} leads to {}, which is no worktree of this repository; nothing removed — take that symlink away, then run again",
             git::esc_path(dest),
             git::esc_path(&real)
         );

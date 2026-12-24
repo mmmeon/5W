@@ -1066,8 +1066,7 @@ fn hardened_wt_link_keeps_to_the_worktree_root_and_out_of_symlinked_sources() {
     for cmd in ["link", "install"] {
         let err = r.refuses(&r.main, &["wt", cmd, "core/h"]);
         assert!(
-            err.contains("is not under the worktree root")
-                && err.contains(&format!("`5w wt {cmd} <branch>`")),
+            err.contains("is not under the worktree root") && err.contains("`git worktree move`"),
             "{err}"
         );
     }
@@ -1080,7 +1079,7 @@ fn hardened_wt_link_keeps_to_the_worktree_root_and_out_of_symlinked_sources() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success(), "{err}");
     assert!(
-        err.contains("not linking through secrets: it leads out of the checkout"),
+        err.contains("not looking into secrets: it leads out of the checkout"),
         "{err}"
     );
     assert!(x.join("tool").symlink_metadata().is_ok());
@@ -2752,5 +2751,48 @@ fn a_worktree_swapped_for_a_symlink_mid_removal_has_no_link_removed_outside() {
     let path = swapping_git(&r, "5w.link", &wt, &victim);
     cli_on(&r, &path, &["wt", "rm", "s/a", "--force"]);
     assert!(wt.is_symlink(), "no swap was made");
+    assert!(victim.join("one").is_symlink(), "removed outside");
+}
+
+/// Two directories to install in, and the first run swaps the second for a
+/// symlink: that one's command runs nowhere rather than outside.
+#[test]
+fn an_install_directory_swapped_by_the_command_before_it_is_not_entered() {
+    let r = Repo::new("swap-marker");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let victim = r.root.join("victim");
+    std::fs::create_dir(&victim).unwrap();
+    let cfg = format!(
+        "{cfg}\n[worktrees]\ninstall = \"touch planted; mv ../b ../b.real; ln -s '{}' ../b\"\ninstall_marker = \"mark\"\n",
+        victim.display()
+    );
+    r.commit_in(&r.main, ".5w.toml", &cfg);
+    for d in ["a", "b"] {
+        std::fs::create_dir(r.main.join(d)).unwrap();
+        r.commit_in(&r.main, &format!("{d}/mark"), "x\n");
+    }
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let wt = r.wt("s/a");
+    let err = r.refuses(&r.main, &["wt", "install", "s/a"]);
+    assert!(err.contains("through no symlink"), "{err}");
+    assert!(wt.join("a/planted").exists() && wt.join("b").is_symlink());
+    assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0);
+}
+
+/// A directory above a link swapped for a symlink since: the link of that name
+/// outside is not the worktree's to remove.
+#[test]
+fn a_link_reached_through_a_symlinked_parent_is_not_removed() {
+    let r = Repo::new("unlinkparent");
+    std::fs::create_dir(r.main.join("d")).unwrap();
+    std::fs::write(r.main.join("d/one"), "x\n").unwrap();
+    std::fs::write(r.main.join(".worktree-links"), "d/one\n").unwrap();
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let wt = r.wt("s/a");
+    assert!(wt.join("d/one").is_symlink());
+    let victim = r.root.join("victim");
+    std::fs::rename(wt.join("d"), &victim).unwrap();
+    std::os::unix::fs::symlink(&victim, wt.join("d")).unwrap();
+    r.ok(&r.main, &["wt", "rm", "s/a", "--force"]);
     assert!(victim.join("one").is_symlink(), "removed outside");
 }
