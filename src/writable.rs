@@ -153,8 +153,11 @@ pub fn config_not_recorded(common: &Path, what: &str, cmd: &str) -> String {
 }
 
 /// Refuse, in one line, when `parts` cannot all be changed: `rerun` is the
-/// command as run, to run again where they can be.
+/// command as run, to run again where they can be. Hardened, a planted link
+/// that would have git's first write refused (`git::refuse_planted`) is refused
+/// here first: a removal takes links and submodules out before git is asked.
 pub fn require(repo: &Repo, parts: &[Part], rerun: &str) -> Res<()> {
+    git::refuse_planted()?;
     match unwritable(repo, parts) {
         None => Ok(()),
         Some(why) => Err(why.refusal(rerun)),

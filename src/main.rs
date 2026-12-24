@@ -243,6 +243,8 @@ fn init(repo: &Repo) -> Res<()> {
     for f in [&cfg, &tf, &proto] {
         util::refuse_link(f)?;
     }
+    // Refused before the files are there: a rerun would not commit them.
+    git::refuse_planted()?;
     if !cfg.exists() {
         util::write_file(
             &cfg,

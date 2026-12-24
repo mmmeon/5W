@@ -952,6 +952,374 @@ fn commit_refuses_a_symlink_on_the_way_to_the_branch_ref_or_its_reflog() {
     assert_eq!(staged(&r, &wt), "");
 }
 
+/// Every file under `dir` with its text: what a write through a link would change.
+fn contents(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.push(p);
+            } else {
+                all.insert(p.clone(), std::fs::read(p).unwrap());
+            }
+        }
+    }
+    all
+}
+
+/// Every command that writes a ref, not `5w commit` alone: queue commits,
+/// review refs, a landing, a branch made or dropped.
+#[test]
+fn hardened_no_command_writes_a_ref_reflog_or_object_through_a_symlink() {
+    for (n, rel) in [
+        "refs/heads",
+        "refs/5w",
+        "logs",
+        "logs/refs/heads",
+        "objects/pack",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Repo::new(&format!("hard-reflink-{n}"));
+        r.ok(&r.main, &["add", "one"]);
+        r.ok(&r.main, &["add", "two"]);
+        r.ok(&r.main, &["wt", "new", "s/a"]);
+        r.ok(&r.main, &["wt", "new", "s/b"]);
+        r.ok(&r.main, &["wt", "new", "s/empty"]);
+        r.commit_in(&r.wt("s/a"), "a", "a\n");
+        r.commit_in(&r.wt("s/b"), "b", "b\n");
+        r.ok(&r.main, &["submit", "1", "s/a"]);
+        let kept = [r.wt("s/a"), r.wt("s/empty")];
+        harden(&r);
+        let outside = r.root.join("outside");
+        link_dir(&r, rel, &outside);
+        let before = contents(&outside);
+        for args in [
+            &["add", "three"][..],
+            &["set", "2", "level", "1"],
+            &["submit", "2", "s/b"],
+            &["reject", "1", "no"],
+            &["accept", "1"],
+            &["ship", "s/a"],
+            &["wt", "new", "s/c"],
+            &["wt", "prune", "--yes"],
+        ] {
+            let err = r.fails(&r.main, args);
+            assert!(
+                err.contains(&format!(".git/{rel} is a symlink")),
+                "{rel} {args:?}: {err}"
+            );
+            assert_eq!(contents(&outside), before, "{rel} {args:?}");
+        }
+        assert!(kept.iter().all(|w| w.exists()));
+        // A read is refused where a FIFO behind the link would hang it; and
+        // unlinked everything works again.
+        if rel.starts_with("objects") {
+            r.ok(&r.main, &["ready"]);
+        } else {
+            let err = r.refuses(&r.main, &["ready"]);
+            assert!(err.contains("is a symlink"), "{err}");
+        }
+        std::fs::remove_file(r.main.join(".git").join(rel)).unwrap();
+        copy_dir(&outside, &r.main.join(".git").join(rel));
+        r.ok(&r.main, &["add", "three"]);
+        r.ok(&r.main, &["ship", "s/a"]);
+        // Hardened, a queue edit's reflog line holds none of the caller's text.
+        let log = std::fs::read_to_string(r.main.join(".git/logs/refs/heads/main")).unwrap();
+        assert!(!log.contains("three"), "{log}");
+    }
+}
+
+/// Files git or 5w writes directly in the git directory: a rebase puts the
+/// commit's message, the caller's text, in MERGE_MSG.
+#[test]
+fn hardened_nothing_directly_in_the_git_dir_is_written_through_a_symlink() {
+    for name in ["MERGE_MSG", "COMMIT_EDITMSG", "index", "5w-tree-index1"] {
+        let r = Repo::new(&format!("hard-toplink-{name}"));
+        r.ok(&r.main, &["add", "one"]);
+        harden(&r);
+        let outside = r.root.join("outside");
+        let at = r.main.join(".git").join(name);
+        if at.exists() {
+            std::fs::rename(&at, &outside).unwrap();
+        } else {
+            std::fs::write(&outside, "theirs\n").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, &at).unwrap();
+        // So that a status would refresh the index.
+        let f = r.main.join("TASKS.md");
+        let text = std::fs::read(&f).unwrap();
+        std::fs::write(&f, text).unwrap();
+        let (was, inode) = (std::fs::read(&outside).unwrap(), inode_of(&outside));
+        r.ok(&r.main, &["ready"]);
+        r.ok(&r.main, &["doctor"]);
+        let err = r.refuses(&r.main, &["add", "two"]);
+        assert!(err.contains(&format!(".git/{name} is a symlink")), "{err}");
+        assert_eq!(std::fs::read(&outside).unwrap(), was, "{name}");
+        assert_eq!(inode_of(&outside), inode, "{name}");
+    }
+}
+
+fn inode_of(p: &Path) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap())
+}
+
+/// Git needs only to search a directory to follow a link in it.
+#[test]
+fn hardened_a_refs_or_logs_directory_that_cannot_be_listed_is_refused() {
+    let r = Repo::new("hard-unlisted");
+    r.ok(&r.main, &["add", "one"]);
+    harden(&r);
+    let outside = r.root.join("outside");
+    link_dir(&r, "logs/refs", &outside);
+    let before = contents(&outside);
+    let logs = r.main.join(".git/logs");
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o333)).unwrap();
+    let o = r.cli(&r.main, &["add", "two"]);
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = refusal(&o, &["add"]);
+    assert!(err.contains("make it readable"), "{err}");
+    assert_eq!(contents(&outside), before);
+}
+
+/// Refused before a removal takes the worktree's links out, or init writes.
+#[test]
+fn hardened_a_planted_link_refuses_a_removal_or_init_before_it_starts() {
+    let r = Repo::new("hard-half");
+    r.commit_in(&r.main, ".gitignore", "cache\n");
+    std::fs::write(r.main.join("cache"), "x\n").unwrap();
+    r.git(&r.main, &["config", "5w.link", "cache"]);
+    harden(&r);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let link = r.wt("s/a").join("cache");
+    assert!(link.is_symlink());
+    let outside = r.root.join("outside");
+    link_dir(&r, "logs", &outside);
+    for args in [&["wt", "rm", "s/a"][..], &["wt", "prune", "--yes"]] {
+        let o = r.cli(&r.main, args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains("is a symlink"), "{err}");
+        assert!(link.is_symlink(), "{args:?} took the link out");
+    }
+    std::fs::remove_file(r.main.join("PROTOCOL.md")).unwrap();
+    r.fails(&r.main, &["init"]);
+    assert!(!r.main.join("PROTOCOL.md").exists());
+}
+
+/// Git waits on a FIFO among the refs forever: hardened, no command starts it.
+#[test]
+fn hardened_a_fifo_among_the_refs_is_refused_not_waited_on() {
+    for rel in [
+        "refs/heads/s/zz",
+        "HEAD",
+        "shallow",
+        "info/exclude",
+        "objects/info/alternates",
+    ] {
+        let (r, _) = with_worktree(&format!("hard-fifo-{}", rel.replace('/', "-")), "s/ff");
+        let fifo = r.main.join(".git").join(rel);
+        std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&fifo);
+        mkfifo(&fifo);
+        for args in [&["ready"][..], &["wt", "ls"], &["add", "x"]] {
+            let o = r.cli_within(10, &r.main, args);
+            let err = String::from_utf8_lossy(&o.stderr).into_owned();
+            assert!(
+                !o.status.success() && err.contains(&format!("{rel} is not a regular file")),
+                "{rel} {args:?}: {err}"
+            );
+        }
+    }
+}
+
+/// A link git reads through hides a FIFO as well as a bare one does, and a
+/// status waits on one in a rebase's state.
+#[test]
+fn hardened_a_fifo_behind_a_link_or_in_a_rebases_state_is_refused() {
+    for (rel, name) in [
+        ("objects/info", "alternates"),
+        ("info", "exclude"),
+        ("rebase-merge", "head-name"),
+    ] {
+        for linked in [true, false] {
+            let r = Repo::new(&format!("hard-hidden-fifo-{name}-{linked}"));
+            harden(&r);
+            let at = r.main.join(".git").join(rel);
+            let dir = if linked {
+                r.root.join("outside")
+            } else {
+                at.clone()
+            };
+            if linked {
+                let _ = std::fs::remove_dir_all(&at);
+                std::fs::create_dir(&dir).unwrap();
+                std::os::unix::fs::symlink(&dir, &at).unwrap();
+            } else {
+                std::fs::create_dir_all(&dir).unwrap();
+            }
+            let _ = std::fs::remove_file(dir.join(name));
+            mkfifo(&dir.join(name));
+            for args in [&["ready"][..], &["doctor"]] {
+                let o = r.cli_within(10, &r.main, args);
+                let err = String::from_utf8_lossy(&o.stderr).into_owned();
+                assert!(
+                    !o.status.success() && err.contains(&format!(".git/{rel}")),
+                    "{rel} {linked} {args:?}: {err}"
+                );
+            }
+        }
+    }
+}
+
+/// An editor's lock link, and an owner's link to a file git only reads.
+#[test]
+fn hardened_a_link_git_does_not_write_through_refuses_nothing_it_need_not() {
+    let r = Repo::new("hard-harmless-link");
+    harden(&r);
+    let git = r.main.join(".git");
+    std::os::unix::fs::symlink("me@host.1:2", git.join(".#COMMIT_EDITMSG")).unwrap();
+    std::os::unix::fs::symlink(r.root.join("shared"), git.join("rr-cache")).unwrap();
+    r.ok(&r.main, &["add", "one"]);
+    let mine = r.root.join("exclude");
+    std::fs::write(&mine, "x\n").unwrap();
+    let _ = std::fs::remove_file(git.join("info/exclude"));
+    std::fs::create_dir_all(git.join("info")).unwrap();
+    std::os::unix::fs::symlink(&mine, git.join("info/exclude")).unwrap();
+    r.ok(&r.main, &["ready"]);
+    let err = r.refuses(&r.main, &["add", "two"]);
+    assert!(err.contains("info/exclude is a symlink"), "{err}");
+}
+
+/// A directory `rr-cache` turns rerere on, and a conflicting rebase writes the
+/// branch's text to a file in it whose name can be worked out beforehand.
+#[test]
+fn hardened_a_rebase_records_no_conflict_through_a_link_in_rr_cache() {
+    let r = Repo::new("hard-rerere");
+    r.commit_in(&r.main, "f", "base\n");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.commit_in(&r.wt("s/a"), "f", "theirs\n");
+    r.ok(&r.main, &["submit", "1", "s/a"]);
+    r.commit_in(&r.main, "f", "mine\n");
+    harden(&r);
+    // The conflict's id, from a clone where rerere records it.
+    let clone = r.root.join("clone");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            r.main.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    r.git(&clone, &["config", "rerere.enabled", "true"]);
+    r.git(&clone, &["checkout", "-q", "s/a"]);
+    let mut c = Command::new("git");
+    c.args(["rebase", "origin/main"]).current_dir(&clone);
+    env(&mut c, &r.root);
+    assert!(!c.output().unwrap().status.success());
+    let known = std::fs::read_dir(clone.join(".git/rr-cache")).unwrap();
+    let known = known.map(|e| e.unwrap().path()).next().unwrap();
+    let ours = r
+        .main
+        .join(".git/rr-cache")
+        .join(known.file_name().unwrap());
+    std::fs::create_dir_all(&ours).unwrap();
+    std::fs::copy(known.join("preimage"), ours.join("preimage")).unwrap();
+    std::fs::write(ours.join("postimage"), "x\n").unwrap();
+    let outside = r.root.join("outside");
+    std::fs::write(&outside, "owner\n").unwrap();
+    std::os::unix::fs::symlink(&outside, ours.join("thisimage")).unwrap();
+    let err = r.fails(&r.main, &["ship", "s/a", "--sync", "--force"]);
+    assert!(err.contains("conflicts"), "{err}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "owner\n");
+}
+
+/// A rebase and a merge start git's maintenance, which writes among the packs:
+/// hardened, none runs. Nor is the index over the packs written through a link.
+#[test]
+fn hardened_a_ship_starts_no_maintenance_and_no_pack_index_is_a_link() {
+    let r = Repo::new("hard-maintenance");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    r.commit_in(&r.wt("s/a"), "a", "a\n");
+    r.ok(&r.main, &["submit", "1", "s/a"]);
+    r.commit_in(&r.main, "f", "f\n");
+    // In the foreground, and due: git counts the loose objects in one directory.
+    r.git(&r.main, &["config", "gc.auto", "1"]);
+    let newer = "maintenance.geometric-repack.auto";
+    r.git(&r.main, &["config", newer, "1"]);
+    r.git(&r.main, &["config", "gc.autoDetach", "false"]);
+    r.git(&r.main, &["config", "maintenance.autoDetach", "false"]);
+    let many = r.root.join("many");
+    std::fs::create_dir(&many).unwrap();
+    let files: Vec<String> = (0..1500)
+        .map(|i| {
+            let f = many.join(i.to_string());
+            std::fs::write(&f, format!("{i}\n")).unwrap();
+            f.to_str().unwrap().to_string()
+        })
+        .collect();
+    let mut args = vec!["hash-object", "-w"];
+    args.extend(files.iter().map(String::as_str));
+    r.git(&r.main, &args);
+    harden(&r);
+    let pack = r.main.join(".git/objects/pack");
+    let packs = || std::fs::read_dir(&pack).map_or(0, |d| d.count());
+    let before = packs();
+    r.ok(&r.main, &["ship", "s/a", "--sync", "--force"]);
+    assert_eq!(packs(), before, "maintenance ran");
+    let outside = r.root.join("outside");
+    std::fs::write(&outside, "owner\n").unwrap();
+    std::fs::create_dir_all(&pack).unwrap();
+    std::os::unix::fs::symlink(&outside, pack.join("multi-pack-index")).unwrap();
+    let err = r.refuses(&r.main, &["add", "two"]);
+    assert!(err.contains("multi-pack-index is a symlink"), "{err}");
+}
+
+/// `log` reads `.mailmap` from the checkout by itself, and would wait on it.
+#[test]
+fn hardened_a_fifo_for_a_mailmap_hangs_nothing() {
+    let r = Repo::new("hard-mailmap");
+    r.ok(&r.main, &["add", "one"]);
+    harden(&r);
+    mkfifo(&r.main.join(".mailmap"));
+    for args in [&["ready"][..], &["wt", "ls"], &["show", "1"]] {
+        let o = r.cli_within(10, &r.main, args);
+        assert!(o.status.success(), "{args:?}: {o:?}");
+    }
+}
+
+/// The pre-commit check `5w commit` runs judges the index it commits, not one
+/// its caller's environment names.
+#[test]
+fn commit_checks_its_own_index_not_one_the_environment_names() {
+    let (r, wt) = with_worktree("commit-env-index", "s/ei");
+    r.ok(&r.main, &["hook", "install"]);
+    let clean = r.root.join("clean-index");
+    std::fs::copy(r.main.join(".git/worktrees/s-ei/index"), &clean).unwrap();
+    write(
+        &wt,
+        "TASKS.md",
+        "# Tasks\n\n## Open\n\n- [ ] no id at all\n\n## Done\n",
+    );
+    let plain = r.fails(&wt, &["commit", "-m", "m", "--all"]);
+    assert!(plain.contains("queue edits go on main"), "{plain}");
+    let start = tip(&r, "s/ei");
+    let mut c = Command::new(bin5w());
+    c.args(["commit", "-m", "m", "--all"]).current_dir(&wt);
+    env(&mut c, &r.root);
+    c.env("GIT_INDEX_FILE", &clean);
+    let o = c.output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{err}\n{plain}");
+    assert_eq!(tip(&r, "s/ei"), start);
+}
+
 #[test]
 fn commit_refuses_a_reflog_that_is_not_a_regular_file() {
     // update-ref would wait on the FIFO forever, the caller's entries staged.
