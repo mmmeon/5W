@@ -3,7 +3,9 @@
 
 pub use std::path::{Path, PathBuf};
 
-pub use std::process::{Command, Output};
+pub use crate::spawn::{Cmd, Command};
+
+pub use std::process::Output;
 
 pub use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -24,14 +26,14 @@ pub struct Repo {
 /// `GIT_CONFIG_NOSYSTEM`: with HOME and XDG_CONFIG_HOME pointing at scratch
 /// directories, nothing of the real user's `~/.gitconfig`, `~/.config/git` or
 /// `~/.config/5w` reaches a test, whichever variable a git call honours.
-fn scratch_home(c: &mut Command, root: &Path) {
+fn scratch_home(c: &mut Cmd, root: &Path) {
     let home = root.join("home");
     let _ = std::fs::create_dir_all(&home);
     c.env("HOME", &home)
         .env("XDG_CONFIG_HOME", root.join("config"));
 }
 
-pub fn env(c: &mut Command, root: &Path) {
+pub fn env(c: &mut Cmd, root: &Path) {
     scratch_home(c, root);
     c.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -48,7 +50,7 @@ pub fn env(c: &mut Command, root: &Path) {
         .env("PATH", path_with_5w());
 }
 
-pub fn env_with_relative_wt_root(c: &mut Command, root: &Path) {
+pub fn env_with_relative_wt_root(c: &mut Cmd, root: &Path) {
     scratch_home(c, root);
     c.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -58,7 +60,6 @@ pub fn env_with_relative_wt_root(c: &mut Command, root: &Path) {
         .env("GIT_COMMITTER_EMAIL", "t@example.com")
         .env("NO_COLOR", "1")
         // Don't set FIVEW_WT_ROOT to test relative path normalization
-        .env_remove("FIVEW_WT_ROOT")
         .env("XDG_CONFIG_HOME", root.join("config"))
         // Hooks call `5w` from PATH: make that the binary under test.
         .env("PATH", path_with_5w());
@@ -206,7 +207,7 @@ impl Repo {
 /// waits for, which can wait on a FIFO for ever, holding every file it
 /// inherited (#233: a lock that kept cargo off a machine for hours).
 /// The cost: Ctrl-C reaches the tests and not a 5w that hangs just then.
-pub fn within(secs: u64, c: &mut Command) -> Option<Output> {
+pub fn within(secs: u64, c: &mut Cmd) -> Option<Output> {
     use std::os::unix::process::CommandExt;
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;

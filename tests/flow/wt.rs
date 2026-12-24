@@ -2105,7 +2105,7 @@ fn a_submodule_whose_path_is_not_utf8_is_still_found_and_its_history_kept() {
     let sha = r.git(&dir, &["rev-parse", "HEAD"]);
     let mut spec = std::ffi::OsString::from(format!("160000,{sha},"));
     spec.push(name.as_os_str());
-    let mut c = std::process::Command::new("git");
+    let mut c = Command::new("git");
     c.arg("update-index")
         .arg("--add")
         .arg("--cacheinfo")
@@ -2240,9 +2240,7 @@ fn a_gitmodules_entry_git_would_ignore_is_skipped_and_harmless() {
 fn a_gitmodules_that_is_not_a_regular_file_is_read_as_absent_and_hangs_nothing() {
     let (r, wt, _) = worktree_with_submodule("fifomodules");
     std::fs::remove_file(wt.join(".gitmodules")).unwrap();
-    let st = std::process::Command::new("mkfifo")
-        .arg(wt.join(".gitmodules"))
-        .status();
+    let st = Command::new("mkfifo").arg(wt.join(".gitmodules")).status();
     if !st.is_ok_and(|s| s.success()) {
         eprintln!("skipped: no mkfifo");
         return;
@@ -2252,7 +2250,7 @@ fn a_gitmodules_that_is_not_a_regular_file_is_read_as_absent_and_hangs_nothing()
         &["wt", "rm", "core/thing", "--force"],
     ] {
         r.ok(&r.main, &["add", "thing"]);
-        let mut c = std::process::Command::new(bin5w());
+        let mut c = Command::new(bin5w());
         c.args(args)
             .current_dir(&r.main)
             .stdout(std::process::Stdio::null())
@@ -2276,7 +2274,7 @@ fn a_conflicted_submodule_is_one_submodule_and_wt_rm_force_removes_it_first_time
     // The trunk and the branch move the submodule to different commits.
     gitlink(&r.main, &"2".repeat(40));
     gitlink(&wt, &"3".repeat(40));
-    let mut c = std::process::Command::new("git");
+    let mut c = Command::new("git");
     c.args(["merge", "main"]).current_dir(&wt);
     env(&mut c, &r.root);
     assert!(!c.output().unwrap().status.success(), "no conflict");
@@ -2316,7 +2314,7 @@ fn ship_sync_takes_an_honest_submodule_at_a_path_that_is_not_utf8() {
     r.commit_in(&up, "f", "1\n");
     let name = raw_path(b"bad\xff");
     let gitos = |dir: &std::path::Path, args: &[OsString]| {
-        let mut c = std::process::Command::new("git");
+        let mut c = Command::new("git");
         c.args(["-c", "protocol.file.allow=always"])
             .args(args)
             .current_dir(dir);

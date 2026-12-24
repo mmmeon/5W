@@ -434,6 +434,39 @@ fn archive_moves_closed_tasks_and_keeps_every_guarantee() {
     r.lint_history();
 }
 
+/// #224: a child gets none of the caller's environment but what `spawn` passes
+/// back, and no test reaches `std`'s `Command`, which would pass it all. (cargo
+/// sets CARGO_* around the suite, so there is something here to drop.)
+#[test]
+fn every_spawn_starts_from_a_cleared_environment() {
+    let o = Command::new("env").output().unwrap();
+    for l in String::from_utf8_lossy(&o.stdout).lines() {
+        let k = l.split('=').next().unwrap();
+        assert!(["PATH", "TMPDIR", "LLVM_PROFILE_FILE"].contains(&k), "{l}");
+    }
+
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    for dir in [tests.join("flow"), tests] {
+        for f in std::fs::read_dir(dir).unwrap() {
+            let f = f.unwrap().path();
+            if f.extension().is_none_or(|e| e != "rs") || f.ends_with("spawn.rs") {
+                continue;
+            }
+            for (n, l) in std::fs::read_to_string(&f).unwrap().lines().enumerate() {
+                // In two halves, so that this line does not match itself.
+                let std_command = l.contains(concat!("process", "::")) && l.contains("Command");
+                let by_type = l.contains(concat!("Cmd", "::new"));
+                assert!(
+                    !by_type && (!std_command || l.contains("CommandExt")),
+                    "{}:{}: use spawn's Command, which clears the environment",
+                    f.display(),
+                    n + 1
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_test_that_times_out_leaves_no_grandchild() {
     let dir = std::env::temp_dir().join(format!("5w-test-group-{}", std::process::id()));

@@ -2,7 +2,6 @@
 
 use crate::common::*;
 use std::path::PathBuf;
-use std::process::Command;
 
 #[test]
 fn init_takes_the_checked_out_branch_as_the_trunk() {
@@ -1918,7 +1917,7 @@ fn config_the_environment_injects_never_runs_in_a_git_call() {
         vec![("GIT_CONFIG_PARAMETERS", quoted.as_str())],
     ];
     for env_vars in &settings {
-        let run = |mut c: Command| {
+        let run = |mut c: Cmd| {
             env(&mut c, &r.root);
             c.current_dir(&r.main).envs(env_vars.iter().copied());
             c.output().unwrap()
@@ -2045,22 +2044,6 @@ fn safe_directory_from_the_environment_still_opens_a_repository_owned_by_another
         let mut c = Command::new(bin5w());
         c.args(["doctor"]).current_dir(&r.main);
         env(&mut c, &r.root);
-        // Only what the case passes: a sandbox running the suite may export
-        // its own `GIT_CONFIG_*` safe.directory.
-        for (k, _) in std::env::vars_os() {
-            let k8 = k.to_string_lossy();
-            if [
-                "GIT_CONFIG_KEY_",
-                "GIT_CONFIG_VALUE_",
-                "GIT_CONFIG_COUNT",
-                "GIT_CONFIG_PARAMETERS",
-            ]
-            .iter()
-            .any(|p| k8.starts_with(p))
-            {
-                c.env_remove(k);
-            }
-        }
         c.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
             .envs(extra.iter().copied());
         c.output().unwrap()
