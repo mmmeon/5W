@@ -79,8 +79,8 @@ fn main() {
 /// `--no-color` is global: taken out wherever it stands as its own argument,
 /// so every command accepts it, except where it is text — the value of a flag
 /// that takes one (`--body`, `--expected`, `-m`/`--message`, and `ci`'s, whose
-/// branch name is a stranger's), `reject`'s reason
-/// and `report`'s text once they begin, and anything after `--`.
+/// branch name is a stranger's), `reject`'s reason and `report`'s text once
+/// they begin, and anything after `--`.
 fn take_no_color(args: Vec<String>) -> (Vec<String>, bool) {
     let mut out: Vec<String> = Vec::with_capacity(args.len());
     let (mut found, mut text, mut value) = (false, false, false);
@@ -114,9 +114,9 @@ fn take_no_color(args: Vec<String>) -> (Vec<String>, bool) {
 }
 
 /// The help of a command that keeps its own, when `rest` asks for it: `help` or
-/// a help flag first. After that only where no argument is a value or text:
-/// `ci --branch --help` judges a branch somebody named that, and `ci` and
-/// `audit` find a help flag among their own.
+/// a help flag first. A help flag later counts only where it is no value or
+/// text: `ci --branch --help` judges a branch somebody named that, so `ci`
+/// takes none later, and `audit` none right after `--since`.
 fn own_help(cmd: &str, rest: &[String]) -> Option<&'static str> {
     let flag = |a: &String| a == "-h" || a == "--help";
     let first = rest.first()?;
@@ -125,7 +125,10 @@ fn own_help(cmd: &str, rest: &[String]) -> Option<&'static str> {
         "wt" => (wt::USAGE, later),
         "lint" => (lint::USAGE, later),
         "ci" => (ci::USAGE, false),
-        "audit" => (audit::USAGE, false),
+        "audit" => (
+            audit::USAGE,
+            rest.windows(2).any(|w| w[0] != "--since" && flag(&w[1])),
+        ),
         "report" => (
             report::USAGE,
             later && matches!(first.as_str(), "list" | "ls" | "show" | "rm" | "send"),
