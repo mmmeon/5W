@@ -1386,10 +1386,26 @@ pub struct ReadOnly(PathBuf, u32);
 
 impl ReadOnly {
     pub fn new(path: PathBuf) -> ReadOnly {
+        let ro = if path.is_dir() { 0o555 } else { 0o444 };
+        ReadOnly::with_mode(path, ro)
+    }
+
+    /// Mode 000. `None`, the mode put back, where it stops nothing: as root,
+    /// which the caller says when it skips.
+    pub fn unreadable(path: PathBuf) -> Option<ReadOnly> {
+        let guard = ReadOnly::with_mode(path, 0o000);
+        let open = if guard.0.is_dir() {
+            std::fs::read_dir(&guard.0).is_ok()
+        } else {
+            std::fs::File::open(&guard.0).is_ok()
+        };
+        (!open).then_some(guard)
+    }
+
+    fn with_mode(path: PathBuf, mode: u32) -> ReadOnly {
         use std::os::unix::fs::PermissionsExt;
         let was = std::fs::metadata(&path).unwrap().permissions().mode();
-        let ro = if path.is_dir() { 0o555 } else { 0o444 };
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(ro)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         ReadOnly(path, was)
     }
 }
