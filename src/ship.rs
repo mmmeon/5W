@@ -613,6 +613,20 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             }
         };
         if !o.ok {
+            // One git refused to begin, as over an untracked file the trunk has
+            // (a sandbox's placeholder, which the check above passes over).
+            let begun = git::worktree_git_dir(w).is_ok_and(|g| {
+                ["rebase-merge", "rebase-apply"]
+                    .iter()
+                    .any(|d| g.join(d).exists())
+            });
+            if !begun {
+                bail!(
+                    "rebase onto {trunk} did not start in {}: {}",
+                    git::esc_path(w),
+                    git::esc_text(&crate::util::one_line(&o.stderr))
+                );
+            }
             git::rebase_abort(w);
             bail!(
                 "rebase onto {trunk} conflicts (aborted); rebase by hand in {}, then re-review",
@@ -985,7 +999,7 @@ pub fn ignored_files(repo: &Repo, w: &std::path::Path) -> Res<Vec<String>> {
         .filter(|f| !repo.cfg.disposable.iter().any(|d| in_disposable(d, f)))
         .filter(|f| {
             let at = w.join(f.trim_end_matches('/'));
-            !at.is_symlink() && git::placeholders_at(&at).is_none()
+            !at.is_symlink() && !git::placeholder(&at)
         })
         .map(String::from)
         .collect())

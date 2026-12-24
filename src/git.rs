@@ -1811,41 +1811,25 @@ pub fn placeholder(path: &Path) -> bool {
             .is_ok_and(|m| m.is_file() && m.len() == 0 && m.permissions().mode() & 0o7777 == 0o444)
 }
 
-/// The placeholders at `path` as git status lists it: itself, or, for a `.claude/`
-/// ignored whole, all in it. `None` where anything else is there but an empty directory.
-pub fn placeholders_at(path: &Path) -> Option<usize> {
-    if placeholder(path) {
-        return Some(1);
-    }
-    let real = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-    if !real || !path.ends_with(".claude") {
-        return None;
-    }
-    let mut n = 0;
-    for e in std::fs::read_dir(path).ok()? {
-        let e = e.ok()?;
-        let hollow = || {
-            e.file_type().is_ok_and(|t| t.is_dir())
-                && std::fs::read_dir(e.path()).is_ok_and(|mut d| d.next().is_none())
-        };
-        if placeholder(&e.path()) {
-            n += 1;
-        } else if !hollow() {
-            return None;
-        }
-    }
-    (n > 0).then_some(n)
-}
-
-/// How many placeholders are untracked or ignored in the worktree at `dir`.
+/// How many placeholders are untracked or ignored in the worktree at `dir`, not those
+/// in its submodules.
 pub fn placeholders(dir: &Path) -> usize {
-    let Ok(out) = status_with_ignored(dir) else {
+    use std::os::unix::ffi::OsStrExt;
+    let args = [
+        "status",
+        "--porcelain",
+        "-z",
+        "--ignored",
+        "--untracked-files=all",
+        no_sub_status(dir),
+    ];
+    let Ok((true, out, _)) = raw_bytes(dir, &args, &[], None) else {
         return 0;
     };
-    out.lines()
-        .filter_map(|l| l.strip_prefix("!! ").or_else(|| l.strip_prefix("?? ")))
-        .filter_map(|f| placeholders_at(&dir.join(f.trim_end_matches('/'))))
-        .sum()
+    out.split(|b| *b == 0)
+        .filter_map(|e| e.strip_prefix(b"!! ").or_else(|| e.strip_prefix(b"?? ")))
+        .filter(|f| placeholder(&dir.join(std::ffi::OsStr::from_bytes(f))))
+        .count()
 }
 
 /// `2 sandbox placeholders`, or nothing for none.
@@ -1855,8 +1839,8 @@ pub fn say_placeholders(n: usize) -> Option<String> {
 }
 
 /// Any change at all, untracked files included, except an untracked path that is a
-/// sandbox's `placeholder` or a device, FIFO or socket: git can never record one. A sandbox mounts `/dev/null`
-/// over stub paths (`.mcp.json`, `.bashrc`, …) for the life of a command; the
+/// sandbox's `placeholder`, or a device, FIFO or socket: git can never record one of
+/// those. A sandbox mounts `/dev/null` over stub paths (`.mcp.json`, `.bashrc`, …) for the life of a command; the
 /// directory lists each as a file, so git reports it untracked. A submodule
 /// counts by the commit it has checked out, not by what is uncommitted in it:
 /// looking inside one has git run itself there, in whatever repository that
@@ -3096,7 +3080,7 @@ fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
 }
 
 /// Whether a submodule has uncommitted or untracked files of its own, other
-/// than an untracked device, FIFO or socket (`dirty`).
+/// than an untracked placeholder, device, FIFO or socket (`dirty`).
 pub fn sub_dirty(sub: &Sub) -> Res<bool> {
     sub_status(sub, true)
 }
