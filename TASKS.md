@@ -120,6 +120,8 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   split --all: one closed row that is refused keeps every other closed row long; skip and name it instead.
   Tests: the comment on the first loop of the ci help test (tests/flow/cli.rs) names a case it no longer reaches. Rewrap the long README lines and the doc comment in tests/flow/queue.rs.
   Acceptance: a test for each of the wt new messages, whose named commands clear the way.
+- [ ] #246 The pre-commit hook writes and clears the behind markers without the queue's lock @queue !3 needs:238 from:#238
+  From the work on #238, 2026-12-24, by reading; the clearing is on main since #230. The hook finds a marker left over, a 5w write then records a new miss, and the hook deletes that fresh marker: until the next miss, reads take the stale file and the hook lets it through; doctor still notes it. The hook can also overwrite an index marker that a write has just extended. No trunk commit or file is damaged directly. Fix: the hook tries the lock without waiting and leaves the markers alone where it is taken. Acceptance: a test that holds the lock and shows the marker unchanged and the commit judged as before; fails without the fix.
 
 ## Done
 
