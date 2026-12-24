@@ -184,7 +184,7 @@ fn dispatch(args: Vec<String>) -> Res<()> {
             "5w: {} on {} is broken ({e}); read as its last config that parses — {}",
             store::CONFIG_FILE,
             repo.trunk,
-            store::repair_fix()
+            store::repair_fix(repo.broken_name)
         );
     }
     res

@@ -439,12 +439,6 @@ fn a_config_value_with_a_control_character_is_a_one_line_refusal_naming_its_key(
             "lanes.restricted.section",
             1,
         ),
-        (
-            "area_docs = [\"README.md\", \"DESIGN.md\"]",
-            "area_docs = [\"READ\\nME.md\"]",
-            "delegate.area_docs",
-            0,
-        ),
     ] {
         std::fs::write(r.main.join(".5w.toml"), cfg.replace(line, bad)).unwrap();
         let want = format!(
@@ -483,11 +477,10 @@ fn a_config_value_with_a_control_character_is_a_one_line_refusal_naming_its_key(
 }
 
 #[test]
-fn a_file_archive_trunk_or_doc_outside_the_checkout_or_read_as_an_option_is_refused() {
+fn a_file_archive_or_trunk_outside_the_checkout_or_read_as_an_option_is_refused() {
     let r = Repo::new("config-names");
     let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
     let at = |line: &str| cfg.lines().position(|l| l == line).unwrap() + 1;
-    let docs = "area_docs = [\"README.md\", \"DESIGN.md\"]";
     for (line, bad, key) in [
         ("file = \"TASKS.md\"", "file = \"/tmp/TASKS.md\"", "file"),
         ("file = \"TASKS.md\"", "file = \"../TASKS.md\"", "file"),
@@ -548,22 +541,6 @@ fn a_file_archive_trunk_or_doc_outside_the_checkout_or_read_as_an_option_is_refu
         ("trunk = \"main\"", "trunk = \"--upload-pack=x\"", "trunk"),
         ("trunk = \"main\"", "trunk = \"ma..in\"", "trunk"),
         ("trunk = \"main\"", "trunk = \"ma in\"", "trunk"),
-        (
-            "context = []",
-            "context = [\"../outside.md\"]",
-            "delegate.context",
-        ),
-        ("context = []", "context = [\"/etc/\"]", "delegate.context"),
-        (
-            "context = []",
-            "context = [\".git/config\"]",
-            "delegate.context",
-        ),
-        (
-            docs,
-            "area_docs = [\"README.md\", \"../x.md\"]",
-            "delegate.area_docs",
-        ),
     ] {
         std::fs::write(r.main.join(".5w.toml"), cfg.replace(line, bad)).unwrap();
         let want = format!("config line {}: {key} must ", at(line));
@@ -751,10 +728,321 @@ fn a_committed_config_value_with_a_control_character_is_read_by_the_last_one_lin
         r.ok(&r.main, &["accept", "1"]);
         let err = r.refuses(&r.main, &["ship", "f/code", "--sync"]);
         assert!(
-            err.contains("upgrade 5w, or ship the repair"),
+            err.contains(
+                "edit the refused name quoted in this line in .5w.toml and ship that repair"
+            ) && err.contains(&format!("{key} must "))
+                && !err.contains("upgrade 5w, or ship the repair"),
             "{bad}: {err}"
         );
     }
+}
+
+/// #201: a doc outside the checkout is skipped by every brief and noted by
+/// `doctor`; nothing refuses, and nothing outside is read or named.
+#[test]
+fn a_doc_outside_the_checkout_is_skipped_and_noted_not_refused() {
+    let r = Repo::new("config-outside-docs");
+    let out = r.root.join("shared");
+    std::fs::create_dir_all(&out).unwrap();
+    for f in ["STYLE.md", "ABS.md", "README.md"] {
+        std::fs::write(out.join(f), "OUTSIDE-SECRET-CONTENT\n").unwrap();
+    }
+    let abs = out.join("ABS.md");
+    let absdir = format!("{}/", out.display());
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let with = |ctx: &str, area: &str| {
+        cfg.replace("context = []", &format!("context = {ctx}"))
+            .replace(
+                "area_docs = [\"README.md\", \"DESIGN.md\"]",
+                &format!("area_docs = {area}"),
+            )
+    };
+    let entries = format!(
+        "[\"../shared/STYLE.md\", \"../shared/\", {abs:?}, {absdir:?}, \".git/config\", \"README.md\"]"
+    );
+    let text = with(
+        &entries,
+        &format!("[\"README.md\", {abs:?}, \"../shared/ABS.md\"]"),
+    );
+    assert_ne!(text, cfg);
+    std::fs::write(r.main.join(".5w.toml"), &text).unwrap();
+    std::fs::write(r.main.join("README.md"), "inside\n").unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs outside"]);
+    let server = server_of(&r);
+
+    r.ok(
+        &r.main,
+        &[
+            "add",
+            "work, see ../shared/STYLE.md",
+            "area:core",
+            "level:2",
+        ],
+    );
+    // The task's own line quotes its text; nothing else may name the outside.
+    let quiet = |name: &str, outp: &str| {
+        let outp = &outp
+            .lines()
+            .filter(|l| !l.contains("work, see"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for bad in ["OUTSIDE-SECRET-CONTENT", "shared", "ABS.md", "STYLE.md"] {
+            assert!(!outp.contains(bad), "{name}: {bad} in {outp}");
+        }
+    };
+    quiet("ready", &r.ok(&r.main, &["ready"]));
+    quiet("ls", &r.ok(&r.main, &["ls"]));
+    quiet("show", &r.ok(&r.main, &["show", "1"]));
+    let brief = r.ok(&r.main, &["delegate", "1"]);
+    quiet("delegate", &brief);
+    assert!(
+        brief.contains("docs: README.md\n") && !brief.contains("refs:"),
+        "{brief}"
+    );
+    quiet("lint", &r.ok(&r.main, &["lint", "HEAD"]));
+
+    // Doctor notes each entry in one line by key and value, and says the same
+    // whether or not the file is there.
+    let doctor = r.ok(&r.main, &["doctor"]);
+    assert!(!doctor.contains("OUTSIDE-SECRET-CONTENT"), "{doctor}");
+    let notes: Vec<&str> = doctor
+        .lines()
+        .filter(|l| l.contains("is skipped by every brief"))
+        .collect();
+    assert_eq!(notes.len(), 7, "{doctor}");
+    for (k, v) in [
+        ("delegate.context", "../shared/STYLE.md".to_string()),
+        ("delegate.context", abs.display().to_string()),
+        ("delegate.context", ".git/config".to_string()),
+        ("delegate.area_docs", "../shared/ABS.md".to_string()),
+    ] {
+        // A long path is cut short in the note.
+        let v: String = v.chars().take(100).collect();
+        let want = format!("{k} entry \"{v}");
+        assert!(notes.iter().any(|l| l.contains(&want)), "{want}: {doctor}");
+    }
+    std::fs::remove_dir_all(&out).unwrap();
+    assert_eq!(r.ok(&r.main, &["doctor"]), doctor);
+
+    // The queue works, a submit lands, and the pre-receive hook takes the push.
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    let (ok, err) = push_to(&r, &["main"]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        r.git(&server, &["rev-parse", "main"]),
+        r.git(&r.main, &["rev-parse", "main"])
+    );
+}
+
+/// #201: the one-line note for a doc path escapes what it prints.
+#[test]
+fn the_skipped_doc_note_escapes_the_value() {
+    let r = Repo::new("config-outside-docs-esc");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace("context = []", "context = [\"../a\\u202eb.md\"]"),
+    )
+    .unwrap();
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(out.contains("../a\\u{202e}b.md"), "{out}");
+    assert!(!out.contains('\u{202e}'), "{out}");
+}
+
+/// #201: only a name 5w refuses is mended by editing, never by upgrading; a newer
+/// 5w's lane kind, a type error and an unknown key keep the old advice.
+#[test]
+fn the_repair_message_says_upgrade_only_for_a_break_a_newer_5w_could_read() {
+    let edit = "edit the refused name quoted in this line in .5w.toml and ship that repair";
+    let old = "upgrade 5w, or ship the repair";
+    let r0 = Repo::new("config-repair-advice-probe");
+    let cfg = std::fs::read_to_string(r0.main.join(".5w.toml")).unwrap();
+    assert!(cfg.contains("kind = \"agent\"") && cfg.contains("title_max = 120"));
+    for (n, (text, want_edit)) in [
+        (
+            cfg.replace("file = \"TASKS.md\"", "file = \"/tmp/TASKS.md\""),
+            true,
+        ),
+        (cfg.replace("trunk = \"main\"", "trunk = \"-main\""), true),
+        (
+            cfg.replace("[sections]\n", "[sections]\nopen = \"## O\\tpen\"\n"),
+            true,
+        ),
+        (
+            cfg.replace("kind = \"agent\"", "kind = \"reviewer\""),
+            false,
+        ),
+        (cfg.replace("title_max = 120", "title_max = \"x\""), false),
+        (cfg.clone() + "future_key = true\n", false),
+        // The advice is for the error quoted, the first one, not for whatever
+        // else is wrong in the file.
+        (
+            cfg.clone() + "[future]\ntext = \"\"\"a\nb\"\"\"\nlist = [\"a\\tb\"]\n",
+            false,
+        ),
+        (
+            "future_key = true\n".to_string()
+                + &cfg.replace("archive = \"DONE.md\"", "archive = \"/tmp/DONE.md\""),
+            false,
+        ),
+        // The archive's default is a name the file may not take either.
+        (
+            cfg.replace("file = \"TASKS.md\"", "file = \"DONE.md\"")
+                .replace("archive = \"DONE.md\"\n", ""),
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Repo::new(&format!("config-repair-advice-{n}"));
+        assert_ne!(text, cfg, "{n}");
+        std::fs::write(r.main.join(".5w.toml"), &text).unwrap();
+        r.git(&r.main, &["commit", "-qam", "break", "--no-verify"]);
+        let out = r.ok(&r.main, &["ready"]);
+        assert!(out.contains("is broken"), "{n}: {out}");
+        assert_eq!(out.contains(edit), want_edit, "{n}: {out}");
+        assert_eq!(out.contains(old), !want_edit, "{n}: {out}");
+        assert!(
+            !(out.contains(edit)
+                && out.contains("upgrading 5w does not help")
+                && out.contains(old))
+        );
+    }
+}
+
+/// #201: a doc entry with a control character is skipped and noted, not a
+/// refusal of the whole config; the same value for `file` still refuses.
+#[test]
+fn a_doc_entry_with_a_control_character_is_skipped_not_refused() {
+    let r = Repo::new("config-doc-control");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let long = "a".repeat(10_000);
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace(
+            "context = []",
+            &format!("context = [\"PLAN\\n.md\", \"../{long}\"]"),
+        )
+        .replace(
+            "area_docs = [\"README.md\", \"DESIGN.md\"]",
+            "area_docs = [\"README.md\", \"X\\u0007.md\"]",
+        ),
+    )
+    .unwrap();
+    r.ok(&r.main, &["add", "w", "area:core"]);
+    r.ok(&r.main, &["ready"]);
+    let brief = r.ok(&r.main, &["delegate", "1"]);
+    assert!(
+        !brief.contains("PLAN") && !brief.contains("X\u{7}"),
+        "{brief}"
+    );
+    let doctor = r.ok(&r.main, &["doctor"]);
+    let notes: Vec<&str> = doctor
+        .lines()
+        .filter(|l| l.contains("is skipped by every brief"))
+        .collect();
+    assert_eq!(notes.len(), 3, "{doctor}");
+    assert!(
+        notes.iter().any(|l| l.contains("\"PLAN\\n.md\"")),
+        "{doctor}"
+    );
+    assert!(notes.iter().any(|l| l.contains("X\\x07.md")), "{doctor}");
+    assert!(notes.iter().all(|l| l.chars().count() < 300), "{doctor}");
+    assert!(!doctor.contains(&long), "{doctor}");
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace("file = \"TASKS.md\"", "file = \"TA\\nSKS.md\""),
+    )
+    .unwrap();
+    r.refuses(&r.main, &["ready"]);
+}
+
+/// #201: an entry `doctor` says no brief cites is cited by none: judged as
+/// written, not once joined to the area. Nor does a link lead a brief to `.git`,
+/// or tell whether a file outside is there.
+#[test]
+fn an_area_doc_is_judged_as_written_and_a_link_by_where_it_leads() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("config-area-docs");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let text = cfg
+        .replace("context = []", "context = [\"gl/config\", \"docs/\"]")
+        .replace(
+            "area_docs = [\"README.md\", \"DESIGN.md\"]",
+            "area_docs = [\"/shared/ABS.md\", \"/\", \"\", \"DESIGN.md\"]",
+        );
+    assert_ne!(text, cfg);
+    std::fs::write(r.main.join(".5w.toml"), text).unwrap();
+    for d in ["core/shared", "docs"] {
+        std::fs::create_dir_all(r.main.join(d)).unwrap();
+    }
+    for f in [
+        "core/shared/ABS.md",
+        "core/README.md",
+        "core/DESIGN.md",
+        "docs/index.md",
+    ] {
+        std::fs::write(r.main.join(f), "x\n").unwrap();
+    }
+    symlink(".git", r.main.join("gl")).unwrap();
+    let outside = r.root.join("outside.md");
+    symlink(&outside, r.main.join("docs/README.md")).unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
+    r.ok(&r.main, &["add", "w", "area:core"]);
+    let brief = r.ok(&r.main, &["delegate", "1"]);
+    assert!(
+        brief.contains("docs: docs/index.md, core/DESIGN.md\n"),
+        "{brief}"
+    );
+    std::fs::write(&outside, "x\n").unwrap();
+    assert_eq!(r.ok(&r.main, &["delegate", "1"]), brief);
+    let doctor = r.ok(&r.main, &["doctor"]);
+    let skipped = doctor.matches("is skipped by every brief").count();
+    assert_eq!(skipped, 3, "{doctor}");
+    assert!(
+        doctor.contains("delegate.context lists gl/config"),
+        "{doctor}"
+    );
+}
+
+/// #201: a brief escapes the doc paths it prints, and a task's body never cites
+/// a path in `.git`, however it is cased.
+#[test]
+fn a_brief_escapes_its_docs_and_never_cites_dot_git_from_a_task_body() {
+    let r = Repo::new("config-brief-docs");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        cfg.replace("context = []", "context = [\"PL\\u202eAN.md\"]"),
+    )
+    .unwrap();
+    std::fs::write(r.main.join("PL\u{202e}AN.md"), "plan\n").unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs", "--no-verify"]);
+    // Git itself refuses to track a .GIT; it is there on disk only.
+    std::fs::create_dir_all(r.main.join(".GIT")).unwrap();
+    std::fs::write(r.main.join(".GIT/x.md"), "# x\n").unwrap();
+    r.ok(
+        &r.main,
+        &["add", "see .GIT/x.md and .git/config and README.md"],
+    );
+    let brief = r.ok(&r.main, &["delegate", "1"]);
+    assert!(
+        brief.contains("PL\\u{202e}AN.md") && !brief.contains('\u{202e}'),
+        "{brief}"
+    );
+    assert!(
+        !brief.contains("refs: .GIT") && !brief.contains("refs: .git"),
+        "{brief}"
+    );
+    let refs = brief.lines().find(|l| l.starts_with("refs:")).unwrap_or("");
+    assert!(!refs.contains(".GIT") && !refs.contains(".git"), "{brief}");
 }
 
 #[test]

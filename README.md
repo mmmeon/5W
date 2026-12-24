@@ -883,32 +883,32 @@ gives (rename in a later commit) — but for a break that renamed the queue or a
 below — and its queue edits are checked as any.
 
 In a checkout, the repair goes through the queue like any change. When the trunk's committed
-`.5w.toml` is what is broken (not an edit in the trunk's working copy), the queue commands, `wt`
-and `ship` read the newest config on the trunk's first-parent line that 5w accepts, with the trunk,
+`.5w.toml` is what is broken (not an edit in the trunk's working copy), the queue commands, `wt` and
+`ship` read the newest config on the trunk's first-parent line that 5w accepts, with the trunk,
 queue file, archive and commit prefix as the server reads them (from the newest config that parses,
 even one 5w rejects; a name it does not give is the default), and `gate_trunk` and `require_task` on
-unless the config says `false`; they note on stderr that the trunk's config is broken — upgrade
-5w (the key may be a newer one's), or ship the repair. So `add`, `wt new`, `submit`, `accept` and
-`ship` land the reviewed repair with its landing record, and one push of the trunk (with
-`refs/5w/reviewed/<id>` when the server lacks the reviewed commit) takes it. `ship` judges what
-would land — the branch merged onto the trunk — and refuses it unless its `.5w.toml` parses (or is
-gone) and keeps the trunk's queue file, archive and commit prefix (rename in a later commit): a
-branch from before the break, which still commits the old config, is not a repair; a repair whose
-merge conflicts with the trunk lands nothing, and is refused naming the rebase onto the trunk. `ship
---accepted` ships the repair first and stops after it, so the trunk is pushed with the repair
-alone. `lint` (but for the repair commit, see `lint --staged`), `audit`, `doctor`, `hook`,
-`update-files` and a `requires` newer than this 5w still refuse on the broken config.
-A break that renames or drops the queue file's name while the file stays put has no such path:
-the server wants the landing record in a file the trunk lacks. Queue commands then refuse naming
-the broken config and both names; the repair is a `.5w.toml` that parses with the old `file`,
+unless the config says `false`; they note on stderr that the trunk's config is broken — upgrade 5w
+(the key may be a newer one's), or ship the repair; for a name 5w refuses, edit it and ship that. So
+`add`, `wt new`, `submit`, `accept` and `ship` land the reviewed repair with its landing record, and
+one push of the trunk (with `refs/5w/reviewed/<id>` when the server lacks the reviewed commit) takes
+it. `ship` judges what would land — the branch merged onto the trunk — and refuses it unless its
+`.5w.toml` parses (or is gone) and keeps the trunk's queue file, archive and commit prefix (rename
+in a later commit): a branch from before the break, which still commits the old config, is not a
+repair; a repair whose merge conflicts with the trunk lands nothing, and is refused naming the
+rebase onto the trunk. `ship --accepted` ships the repair first and stops after it, so the trunk is
+pushed with the repair alone. `lint` (but for the repair commit, see `lint --staged`), `audit`,
+`doctor`, `hook`, `update-files` and a `requires` newer than this 5w still refuse on the broken
+config. A break that renames or drops the queue file's name while the file stays put has no such
+path: the server wants the landing record in a file the trunk lacks. Queue commands then refuse
+naming the broken config and both names; the repair is a `.5w.toml` that parses with the old `file`,
 committed on the trunk and pushed — under the gate by an admin, past the server's hook, which
-refuses that push naming this step, since no landing record can cover it. A break
-that renames the archive while the file stays put is refused the same way, by queue commands, ship,
-the server's landing check and a forge's `5w ci --branch` alike (not blamed on the task), with the
-old `archive` as the repair: read as empty, its closed tasks would drop out, their ids be reused and
-their accepted rows stop authorising a ship. The repair restores, from the trunk's last config that
-parsed, each of `file` and `archive` the trunk's tip holds nothing under by its broken name but holds
-under the old one, and then `commit_prefix` too; a name whose file moved with it stays. The
+refuses that push naming this step, since no landing record can cover it. A break that renames the
+archive while the file stays put is refused the same way, by queue commands, ship, the server's
+landing check and a forge's `5w ci --branch` alike (not blamed on the task), with the old `archive`
+as the repair: read as empty, its closed tasks would drop out, their ids be reused and their
+accepted rows stop authorising a ship. The repair restores, from the trunk's last config that
+parsed, each of `file` and `archive` the trunk's tip holds nothing under by its broken name but
+holds under the old one, and then `commit_prefix` too; a name whose file moved with it stays. The
 refusals, the server's included, name every one of them; the pre-commit hook takes that repair, and
 no other name. One giving back only some of them is refused naming them all, by the hook and `ship`,
 not told to keep the rest; `ship` of a branch holding the whole repair refuses naming the same admin
@@ -1604,7 +1604,7 @@ config that does not parse never hands them a name a parsing one would refuse.
 | `[levels]`                                  | the tier text per complexity                                                          |
 | `[lanes.<name>]`                            | `kind`, `section`; `delegable`, `close`, `note`, `refuse` override the kind            |
 | `[worktrees]`                               | `root`, `links_file` (a relative path inside the checkout, like `file`), `install`, `install_marker`, `disposable`; hardened, only `disposable` is read (the rest from git config: see the allowlist above) |
-| `[delegate]`                                | `context`, `area_docs` (relative paths inside the checkout, no `..` or `.git`; an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
+| `[delegate]`                                | `context`, `area_docs` (relative paths inside the checkout; one that is empty, absolute, or holds `..`, `.git` or a control character is skipped by every brief and noted by `doctor`, never read; an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
 | `[review]`                                  | `checklist`, printed under `5w review`                                                |
 | `[commands]`                                | how briefs spell the tools: `tasks`, `wt`, `ship`                                     |
 
@@ -1662,14 +1662,17 @@ A project using 5W drifts in three places, and each is covered:
   replacement would move (`-12 +3 lines`) and leaves the whole run undone, the pin included.
   `--force` replaces it anyway. `doctor` names `--force` wherever that is the command that would
   work, since its own advice must not cause the drift it reports.
-- **Names a config may give.** Releases after 0.1.3 refuse a `.5w.toml` whose `file`, `archive`
-  or `worktrees.links_file` is absolute, holds `..` or `.git`, or starts with `-`, whose `file` and
-  `archive` name one file, whose `trunk` is a name `git check-ref-format --branch` refuses or one
-  starting with `-`, or whose `delegate.context` or `area_docs` holds an absolute, `..` or `.git`
-  path, so a repository with one stops loading on upgrade: move the file or doc inside the checkout
-  and commit its relative path under that key, or rename the trunk. On a server gating the trunk
-  (`5w hook install pre-receive`), push that fix before upgrading the server's 5w: the upgraded hook
-  reads such a config as broken and judges pushes by the last one it takes.
+- **Names a config may give.** Releases after 0.1.3 refuse a `.5w.toml` whose `file`, `archive` or
+  `worktrees.links_file` is absolute, holds `..` or `.git`, or starts with `-`, whose `file` and
+  `archive` name one file, or whose `trunk` is a name `git check-ref-format --branch` refuses or one
+  starting with `-`, so a repository with one stops loading on upgrade: move the file inside the
+  checkout and commit its relative path under that key, or rename the trunk. A `delegate.context` or
+  `area_docs` entry that is empty, absolute, or holds `..`, `.git` or a control character is not
+  refused: no brief cites it, and `doctor` notes each by key and value (a sibling repository's doc
+  is read there, not through 5w). On a server gating the trunk (`5w hook install pre-receive`), push
+  the fix before upgrading the server's 5w: the upgraded hook reads such a config as broken and
+  judges pushes by the last one it takes. In a checkout, a broken config's message says whether
+  upgrading 5w or editing the named value is the fix.
 
 Nothing checks for new releases in the background: agents often run offline, and a private
 repository should not call out on its own. Asking is explicit:

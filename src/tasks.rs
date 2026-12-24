@@ -1090,6 +1090,10 @@ fn delegate(repo: &Repo, args: &[String]) -> Res<()> {
 /// (ending `/`) is `<dir>/<area>.md` where that exists, else the directory's
 /// `README.md` or `index.md`, else nothing — never the directory.
 fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
+    // Before any stat: a path outside the checkout is not looked at.
+    if !crate::config::doc_path_ok(path) {
+        return None;
+    }
     let Some(dir) = path.strip_suffix('/') else {
         return Some(path.to_string());
     };
@@ -1098,7 +1102,7 @@ fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
         .map(String::as_str)
         .chain(["README.md", "index.md"])
         .map(|f| format!("{dir}/{f}"))
-        .find(|f| root.join(f).is_file())
+        .find(|f| inside(root, f) && root.join(f).is_file())
 }
 
 /// Whether a brief may cite `rel` in `root`: a path inside it by its text and,
@@ -1106,7 +1110,14 @@ fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
 fn inside(root: &Path, rel: &str) -> bool {
     // Not there, or a link to nothing, reads as outside: not cited, so a
     // brief never tells whether a path outside exists.
-    crate::util::resolved_inside(root, rel).is_some()
+    // Judged again where it leads: a link in the checkout can lead into `.git`.
+    crate::config::doc_path_ok(rel)
+        && crate::util::resolved_inside(root, rel)
+            .zip(root.canonicalize().ok())
+            .is_some_and(|(p, r)| {
+                p.strip_prefix(r)
+                    .is_ok_and(|p| crate::config::doc_path_ok(&p.to_string_lossy()))
+            })
 }
 
 /// The docs a brief for a task in `area` cites whole, resolved against `root`:
@@ -1119,7 +1130,12 @@ fn cited_docs(root: &Path, cfg: &crate::config::Config, area: Option<&str>) -> V
         .filter(|f| inside(root, f) && root.join(f).is_file())
         .collect();
     if let Some(a) = area {
-        for d in &cfg.area_docs {
+        // The entry itself is judged: joined to the area, `/x` reads as inside.
+        for d in cfg
+            .area_docs
+            .iter()
+            .filter(|d| crate::config::doc_path_ok(d))
+        {
             if let Some(f) = resolve_doc(root, &format!("{a}/{d}"), area)
                 .filter(|f| inside(root, f) && root.join(f).is_file() && !docs.contains(f))
             {
@@ -1142,7 +1158,7 @@ fn task_refs(repo: &Repo, area: Option<&str>, text: &str) -> Vec<String> {
         .chain(area.into_iter().flat_map(|a| {
             cfg.area_docs
                 .iter()
-                .filter(|d| d.ends_with('/'))
+                .filter(|d| d.ends_with('/') && crate::config::doc_path_ok(d))
                 .map(move |d| format!("{a}/{d}"))
         }))
         .collect();
@@ -1200,7 +1216,9 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
             docs.iter()
                 .map(String::as_str)
                 .chain(refs.iter().filter_map(|r| r.split(' ').next()))
-                .filter(|f| repo.primary.join(f).is_file() && !w.join(f).is_file())
+                .filter(|f| {
+                    repo.primary.join(f).is_file() && !(inside(w, f) && w.join(f).is_file())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1237,17 +1255,18 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         let _ = writeln!(
             out,
             "refs: {} — read these sections, not whole files",
-            shown.join(", ")
+            crate::git::esc_text(&shown.join(", "))
         );
     }
     if !docs.is_empty() {
-        let _ = writeln!(out, "docs: {}", docs.join(", "));
+        let shown: Vec<String> = docs.iter().map(|d| crate::git::esc_text(d)).collect();
+        let _ = writeln!(out, "docs: {}", shown.join(", "));
     }
     if !missing.is_empty() {
         let _ = writeln!(
             out,
             "rebase: {branch} lacks {} — git rebase {} in its worktree first",
-            missing.join(", "),
+            crate::git::esc_text(&missing.join(", ")),
             repo.trunk
         );
     }
@@ -1351,9 +1370,10 @@ fn doctor(repo: &Repo) -> Res<()> {
 
 /// One note per `delegate.context` entry that names no file (an entry ending
 /// `/`: no directory) in the checkout, which briefs leave out. Missing and
-/// leading out of the checkout read alike (`util::resolved_inside`), so the note
-/// never tells whether a path outside exists. None in a bare repository, which
-/// has no checkout.
+/// leading out of the checkout read alike (`inside`), so the note
+/// never tells whether a path outside exists. An entry that is outside by its
+/// text is `skipped_doc_notes`'s. None in a bare repository, which has no
+/// checkout.
 fn missing_context_notes(repo: &Repo) -> Vec<String> {
     if repo.bare {
         return vec![];
@@ -1361,18 +1381,41 @@ fn missing_context_notes(repo: &Repo) -> Vec<String> {
     repo.cfg
         .context_docs
         .iter()
+        .filter(|d| crate::config::doc_path_ok(d))
         .filter(|d| {
             let dir = d.ends_with('/');
-            !crate::util::resolved_inside(&repo.primary, d.trim_end_matches('/'))
-                .is_some_and(|p| if dir { p.is_dir() } else { p.is_file() })
+            let rel = d.trim_end_matches('/');
+            let p = repo.primary.join(rel);
+            !(inside(&repo.primary, rel) && if dir { p.is_dir() } else { p.is_file() })
         })
         .map(|d| {
             let what = if d.ends_with('/') { "directory" } else { "file" };
+            let d = crate::util::shown(d, 120);
             format!(
-                "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it), so briefs leave it out — fix the path or drop it"
+                "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it or into .git), so briefs leave it out — fix the path or drop it"
             )
         })
         .collect()
+}
+
+/// One note per `delegate.context` or `area_docs` entry that no brief cites: a
+/// path outside the checkout (absolute, with a `..`, or in `.git`), by key and
+/// value. The path itself is never looked at.
+fn skipped_doc_notes(cfg: &crate::config::Config) -> Vec<String> {
+    [
+        ("delegate.context", &cfg.context_docs),
+        ("delegate.area_docs", &cfg.area_docs),
+    ]
+    .into_iter()
+    .flat_map(|(k, v)| v.iter().map(move |d| (k, d)))
+    .filter(|(_, d)| !crate::config::doc_path_ok(d))
+    .map(|(k, d)| {
+        format!(
+            "{k} entry \"{}\" is skipped by every brief: not a relative path inside the checkout free of .., .git and control characters — fix it or drop it",
+            crate::util::shown(d, 120)
+        )
+    })
+    .collect()
 }
 
 /// One note per doc that briefs cite whole (`delegate.context`, and the area docs
@@ -1404,7 +1447,8 @@ fn heavy_doc_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
         let kb = m.len() / 1024;
         if m.is_file() && kb > cfg.doc_max_kb as u64 && seen.insert(d.clone()) {
             notes.push(format!(
-                "{d} is {kb} KB and every brief cites it whole (limit {} KB, delegate.doc_max_kb) — cut it down, split it into a directory (an entry ending / cites <dir>/<area>.md, else its README.md or index.md), or drop it from delegate.context/area_docs",
+                "{} is {kb} KB and every brief cites it whole (limit {} KB, delegate.doc_max_kb) — cut it down, split it into a directory (an entry ending / cites <dir>/<area>.md, else its README.md or index.md), or drop it from delegate.context/area_docs",
+                crate::git::esc_text(&d),
                 cfg.doc_max_kb
             ));
         }
@@ -1672,6 +1716,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::wt::moved_note(repo));
     notes.extend(crate::git::inner_entry_notes(&repo.wt_root_named().0));
     notes.extend(crate::writable::open_worktree_notes(&repo.common));
+    notes.extend(skipped_doc_notes(&repo.cfg));
     notes.extend(heavy_doc_notes(repo, &tasks));
     notes.extend(missing_context_notes(repo));
     notes.extend(section_notes(repo, &tasks));

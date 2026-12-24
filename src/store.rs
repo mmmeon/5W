@@ -41,6 +41,9 @@ pub struct Repo {
     /// Opened for `ci` over a trunk config that does not parse: its error. The
     /// config is then the default, and `ci` judges only a push that repairs it.
     pub broken: Option<String>,
+    /// `broken` is a name the config gives that 5w refuses (`config::refused_name`),
+    /// which no newer 5w would take: the fix is the edit, not an upgrade.
+    pub broken_name: bool,
     /// Opened for `ci` over a broken trunk config: the trunk it was read on (the
     /// pinned or guessed one, which may not be the trunk it names) and that trunk's
     /// tip commit, where its names were read (`broken_names`).
@@ -231,9 +234,15 @@ enum Broken {
     Repair,
 }
 
-/// The fix a broken trunk config names in a checkout: its keys may be a newer 5w's.
-pub fn repair_fix() -> &'static str {
-    "upgrade 5w, or ship the repair"
+/// The fix a broken trunk config names in a checkout: a name 5w refuses
+/// (`broken_name`) is fixed only by editing it; any other break may be a newer
+/// 5w's keys.
+pub fn repair_fix(broken_name: bool) -> &'static str {
+    if broken_name {
+        "edit the refused name quoted in this line in .5w.toml and ship that repair; upgrading 5w does not help"
+    } else {
+        "upgrade 5w, or ship the repair"
+    }
 }
 
 /// A checkout's config over a trunk commit whose `.5w.toml` does not parse: the
@@ -413,6 +422,7 @@ impl Repo {
             guess = t;
         }
         let mut broken = None;
+        let mut broken_name = false;
         let mut broken_at = None;
         let in_checkout = checkout.get() && !from_primary;
         let cfg = match src {
@@ -424,12 +434,14 @@ impl Repo {
                 Err(e) if mode == Broken::Repair => match repair_config(&primary, &guess, bare) {
                     Some(c) => {
                         broken = Some(e);
+                        broken_name = crate::config::refused_name(&s);
                         c
                     }
                     None => return Err(e),
                 },
                 Err(e) if mode == Broken::Judge => {
                     broken = Some(e);
+                    broken_name = crate::config::refused_name(&s);
                     let tip = [
                         format!("refs/heads/{guess}"),
                         format!("refs/remotes/origin/{guess}"),
@@ -479,6 +491,7 @@ impl Repo {
             bare,
             pin,
             broken,
+            broken_name,
             broken_at,
             committed_trunk,
         })
@@ -498,7 +511,10 @@ impl Repo {
         if show(&trunk).is_none_or(|text| Config::from_toml(&text).is_ok()) {
             return None;
         }
-        let fix = format!("{CONFIG_FILE} on {t} is broken ({e}) — {}", repair_fix());
+        let fix = format!(
+            "{CONFIG_FILE} on {t} is broken ({e}) — {}",
+            repair_fix(self.broken_name)
+        );
         // A conflicting merge lands nothing: a repair must merge cleanly, so one
         // that conflicts (typically forked before the break) is rebased first.
         let Ok(merged) = git::merge_tree(p, &trunk, tip) else {

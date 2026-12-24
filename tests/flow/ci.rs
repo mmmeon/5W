@@ -488,6 +488,50 @@ fn an_unpinned_gated_server_warns_and_refuses_a_trunk_rename() {
     assert_eq!(r.git(&server, &["rev-parse", "master"]), before);
 }
 
+/// #201: a gated server takes the push that commits a doc path outside the
+/// checkout, and a reviewed landing after it.
+#[test]
+fn a_gated_server_takes_a_config_citing_a_sibling_doc_and_a_reviewed_landing() {
+    let r = Repo::new("gate-outside-doc");
+    let server = server_of(&r);
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let text = cfg
+        .replace("gate_trunk = false", "gate_trunk = true")
+        .replace("context = []", "context = [\"../shared/STYLE.md\"]");
+    assert_ne!(text, cfg);
+    std::fs::write(r.main.join(".5w.toml"), text).unwrap();
+    r.git(
+        &r.main,
+        &["commit", "-qam", "gate the trunk, cite a sibling doc"],
+    );
+    let (ok, err) = push_to(&r, &["main"]);
+    assert!(ok, "{err}");
+
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "f/one"]);
+    r.commit_in(&r.wt("f/one"), "one.txt", "1\n");
+    let (ok, err) = push_to(&r, &["main"]);
+    assert!(ok, "{err}");
+    let (ok, err) = push_to(&r, &["f/one"]);
+    assert!(ok, "{err}");
+    r.ok(&r.main, &["submit", "1", "f/one"]);
+    r.ok(&r.main, &["accept", "1"]);
+    let out = r.ok(&r.main, &["ship", "f/one", "--sync"]);
+    assert!(out.contains("landing of #1 recorded"), "{out}");
+    let reviewed = r
+        .line(1)
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("reviewed:"))
+        .unwrap()
+        .to_string();
+    let (ok, err) = push_to(&r, &["main", &format!("{reviewed}:refs/5w/reviewed/1")]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        r.git(&server, &["rev-parse", "main"]),
+        r.git(&r.main, &["rev-parse", "main"])
+    );
+}
+
 #[test]
 fn a_trunk_push_whose_config_does_not_parse_is_refused_naming_the_line() {
     let r = Repo::new("config-brick");
