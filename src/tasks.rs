@@ -1090,6 +1090,10 @@ fn delegate(repo: &Repo, args: &[String]) -> Res<()> {
 /// (ending `/`) is `<dir>/<area>.md` where that exists, else the directory's
 /// `README.md` or `index.md`, else nothing — never the directory.
 fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
+    // Before any stat: a path outside the checkout is not looked at.
+    if !crate::config::doc_path_ok(path) {
+        return None;
+    }
     let Some(dir) = path.strip_suffix('/') else {
         return Some(path.to_string());
     };
@@ -1106,7 +1110,7 @@ fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
 fn inside(root: &Path, rel: &str) -> bool {
     // Not there, or a link to nothing, reads as outside: not cited, so a
     // brief never tells whether a path outside exists.
-    crate::util::resolved_inside(root, rel).is_some()
+    crate::config::doc_path_ok(rel) && crate::util::resolved_inside(root, rel).is_some()
 }
 
 /// The docs a brief for a task in `area` cites whole, resolved against `root`:
@@ -1237,11 +1241,12 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         let _ = writeln!(
             out,
             "refs: {} — read these sections, not whole files",
-            shown.join(", ")
+            crate::git::esc_text(&shown.join(", "))
         );
     }
     if !docs.is_empty() {
-        let _ = writeln!(out, "docs: {}", docs.join(", "));
+        let shown: Vec<String> = docs.iter().map(|d| crate::git::esc_text(d)).collect();
+        let _ = writeln!(out, "docs: {}", shown.join(", "));
     }
     if !missing.is_empty() {
         let _ = writeln!(
@@ -1352,8 +1357,9 @@ fn doctor(repo: &Repo) -> Res<()> {
 /// One note per `delegate.context` entry that names no file (an entry ending
 /// `/`: no directory) in the checkout, which briefs leave out. Missing and
 /// leading out of the checkout read alike (`util::resolved_inside`), so the note
-/// never tells whether a path outside exists. None in a bare repository, which
-/// has no checkout.
+/// never tells whether a path outside exists. An entry that is outside by its
+/// text is `skipped_doc_notes`'s. None in a bare repository, which has no
+/// checkout.
 fn missing_context_notes(repo: &Repo) -> Vec<String> {
     if repo.bare {
         return vec![];
@@ -1361,6 +1367,7 @@ fn missing_context_notes(repo: &Repo) -> Vec<String> {
     repo.cfg
         .context_docs
         .iter()
+        .filter(|d| crate::config::doc_path_ok(d))
         .filter(|d| {
             let dir = d.ends_with('/');
             !crate::util::resolved_inside(&repo.primary, d.trim_end_matches('/'))
@@ -1368,11 +1375,32 @@ fn missing_context_notes(repo: &Repo) -> Vec<String> {
         })
         .map(|d| {
             let what = if d.ends_with('/') { "directory" } else { "file" };
+            let d = crate::util::shown(d, 120);
             format!(
                 "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it), so briefs leave it out — fix the path or drop it"
             )
         })
         .collect()
+}
+
+/// One note per `delegate.context` or `area_docs` entry that no brief cites: a
+/// path outside the checkout (absolute, with a `..`, or in `.git`), by key and
+/// value. The path itself is never looked at.
+fn skipped_doc_notes(cfg: &crate::config::Config) -> Vec<String> {
+    [
+        ("delegate.context", &cfg.context_docs),
+        ("delegate.area_docs", &cfg.area_docs),
+    ]
+    .into_iter()
+    .flat_map(|(k, v)| v.iter().map(move |d| (k, d)))
+    .filter(|(_, d)| !crate::config::doc_path_ok(d))
+    .map(|(k, d)| {
+        format!(
+            "{k} entry \"{}\" is not a relative path inside the checkout, so no brief cites it — name a path inside it (copy the doc in)",
+            crate::util::shown(d, 120)
+        )
+    })
+    .collect()
 }
 
 /// One note per doc that briefs cite whole (`delegate.context`, and the area docs
@@ -1672,6 +1700,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::wt::moved_note(repo));
     notes.extend(crate::git::inner_entry_notes(&repo.wt_root_named().0));
     notes.extend(crate::writable::open_worktree_notes(&repo.common));
+    notes.extend(skipped_doc_notes(&repo.cfg));
     notes.extend(heavy_doc_notes(repo, &tasks));
     notes.extend(missing_context_notes(repo));
     notes.extend(section_notes(repo, &tasks));
