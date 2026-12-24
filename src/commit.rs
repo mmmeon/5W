@@ -30,7 +30,7 @@ owner keeps ~/.config/5w/repos (hardened).
 
   -m <message>   the message; given again, another paragraph (as git commit -m)
   --all          every change: tracked files, and untracked ones not ignored
-                (a sandbox's empty placeholders are left out, and counted)
+                 (a sandbox's empty placeholders are left out, and counted)
   -- <path>...   only these, relative to where you stand inside the worktree,
                  else to its top; read literally (no globs or pathspec magic)
 

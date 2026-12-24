@@ -3616,15 +3616,20 @@ pub fn rebase_onto(dir: &Path, onto: &str, upstream: &str) -> Res<Out> {
     raw(
         dir,
         &["rebase", "--onto", onto, "--end-of-options", upstream],
-        &[],
+        &[("LC_ALL", "C")],
         None,
     )
 }
 
-/// Replay the checked-out branch onto `onto`.
+/// Replay the checked-out branch onto `onto`; as `rebase_onto`, in git's own English.
 pub fn rebase(dir: &Path, onto: &str) -> Res<Out> {
     subs_kept(&locate(dir)?, &[onto, "HEAD"])?;
-    raw(dir, &["rebase", "--end-of-options", onto], &[], None)
+    raw(
+        dir,
+        &["rebase", "--end-of-options", onto],
+        &[("LC_ALL", "C")],
+        None,
+    )
 }
 
 /// Abandon a rebase in progress, leaving the branch where it started.
