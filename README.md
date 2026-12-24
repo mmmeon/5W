@@ -786,8 +786,8 @@ beside any commit with the right tree. The squash leaves the reviewed commit off
 server's pre-receive (or a clone fetching only the trunk) can check the fold only with that log,
 which carries the reviewed commit too — after a rebase, the rebased commit the close records, on a
 `land` event ship writes before the review ends (#162). `ship` prints the push — `git push <remote>
-refs/5w/log/<id> && git push <remote> <trunk>`, the log first, since a hook sees only refs
-already there — and a push without it is refused naming the ref. `<remote>` is the trunk's
+refs/5w/log/<id> && git push <remote> <trunk>`, with a `--` before a remote whose name starts with
+a dash, the log first, since a hook sees only refs already there — and a push without it is refused naming the ref. `<remote>` is the trunk's
 `branch.<trunk>.remote`, else `remote.pushDefault`, else the only remote with a url (a remote
 without one is never named); with none of those the hint is left out, here and on `submit`. Where `ship` cannot fold a close
 lint could check (a branch that landed under another task's change), it closes after the landing
@@ -1234,11 +1234,13 @@ The queue is read by agents, so every read is priced in tokens.
   `next` does; `--json` and `--ids` carry no hint.
 - **What a terminal acts on is printed escaped.** A path, a branch name, a title or a config value
   may be anyone's, so every message, on stdout and stderr, writes a control character in one as
-  `\n`, `\x1b` or `\x9b` (C0, DEL and C1), and a line separator or bidirectional control as
-  `\u{202e}`; a refusal or a row stays one line whatever it names. Tabs, a body's line breaks and
-  all other text print as they are. In a command to paste, a name that is not plain is quoted as one
-  exact word (`'a b'`, `$'a\x1bb'`: bash, zsh and ksh read the second form, plain `sh` may not). So
-  `wt path` prints a path with a control character in it escaped, which `cd` will not find.
+  `\n`, `\x1b` or `\x9b` (C0, DEL and C1), and a line separator, a bidirectional control or a tag
+  character (U+E0000 to U+E007F, text only an agent sees) as `\u{202e}`; a refusal or a row stays
+  one line whatever it names. Tabs, a body's line breaks and all other text print as they are, the
+  marks U+200E and U+200F and zero-width characters in prose included. In a command to paste, a name
+  that is not plain is quoted as one exact word (`'a b'`, `$'a\x1bb'`: bash, zsh and ksh read the
+  second form, plain `sh` may not). `wt path` and `branch`, whose output a script takes, refuse a
+  value they would have to escape.
   `--json` holds the exact value, those characters as `\u001b` (a worktree's path and its dirty
   files in `status --json` are escaped as text prints them). What a command 5w runs prints itself,
   `worktrees.install` say, is not touched.

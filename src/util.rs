@@ -571,6 +571,19 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_word_is_quoted_for_zsh_unseen_characters_and_raw_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(super::shell_word("=ls"), "'=ls'");
+        assert_eq!(super::shell_word("k=v"), "k=v");
+        assert_eq!(super::shell_word("a\u{200b}b"), r"$'a\xe2\x80\x8bb'");
+        assert_eq!(super::shell_word("a\u{ad}b"), r"$'a\xc2\xadb'");
+        let path = |b: &[u8]| super::shell_path(std::ffi::OsStr::from_bytes(b).as_ref());
+        assert_eq!(path(b"/a/b"), "/a/b");
+        assert_eq!(path(b"/a b"), "'/a b'");
+        assert_eq!(path(b"/a\xffb'\n"), r"$'/a\xffb\'\n'");
+    }
+
+    #[test]
     fn stays_inside_takes_relative_paths_without_dot_dot() {
         for ok in ["TASKS.md", "docs/CLOSED.md", "./a", "docs/"] {
             assert!(super::stays_inside(ok), "{ok}");

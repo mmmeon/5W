@@ -784,8 +784,8 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         // be there before the trunk is.
         if let Some(remote) = git::push_remote(p, trunk) {
             println!(
-                "  push the review first, then {trunk}: git push {0} {1} && git push {0} {2}",
-                shell_word(&remote),
+                "  push the review first, then {trunk}: {0} {1} && {0} {2}",
+                crate::review::push_command(&remote),
                 crate::review::log_ref_name(id),
                 shell_word(trunk)
             );

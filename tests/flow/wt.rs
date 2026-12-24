@@ -781,8 +781,11 @@ fn wt_ls_and_doctor_print_names_escaped_on_one_line() {
             .any(|l| l.starts_with("s/odd ") && l.contains(r"/odd\x1b[2K\x1b[1Ax ")),
         "{out}"
     );
-    let out = r.harmless(&r.main, &["wt", "path", "s/odd"]);
-    assert!(out.ends_with("/odd\\x1b[2K\\x1b[1Ax\n"), "{out}");
+    // A script would take an escaped path for the real one.
+    let o = r.cli(&r.main, &["wt", "path", "s/odd"]);
+    let err = refusal(&o, &["wt", "path", "s/odd"]);
+    assert!(o.stdout.is_empty(), "{o:?}");
+    assert!(err.ends_with("/odd\\x1b[2K\\x1b[1Ax'\n"), "{err}");
 }
 
 #[test]
@@ -2434,14 +2437,14 @@ fn a_conflicted_submodule_is_one_submodule_and_wt_rm_force_removes_it_first_time
 }
 
 #[test]
-fn the_force_hint_never_builds_a_command_from_a_branch_name_a_shell_would_read() {
+fn the_force_hint_quotes_a_branch_name_a_shell_would_read() {
     let (r, wt, _) = worktree_with_submodule("hintbranch");
     let odd = "core/t$(touch)`id`";
     r.git(&wt, &["branch", "-m", "core/thing", odd]);
     std::fs::write(wt.join("sub/u"), "x\n").unwrap();
     let err = r.refuses(&r.main, &["wt", "rm", odd]);
     assert!(
-        err.contains("submodule sub") && !err.contains('`') && err.contains("--force"),
+        err.contains("submodule sub") && err.contains("`5w wt rm 'core/t$(touch)`id`' --force`"),
         "{err}"
     );
     // A plain name still gets the command.

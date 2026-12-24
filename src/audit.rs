@@ -874,7 +874,8 @@ fn records(since: &Since) -> (Option<Failure>, Reports) {
             if parse_date(&when).is_some_and(|t| t < start) {
                 return None;
             }
-            // The blocks after "Command:" and "Message:", fences stripped.
+            // The blocks after "Command:" and "Message:", fences stripped. Each
+            // label is a line: the command, one line itself, may hold the word.
             let block = |label: &str| {
                 text.split_once(label)
                     .map(|(_, r)| {
@@ -889,8 +890,8 @@ fn records(since: &Since) -> (Option<Failure>, Reports) {
             };
             Some(Failure {
                 when,
-                command: block("Command:"),
-                message: block("Message:"),
+                command: block("\nCommand:\n"),
+                message: block("\nMessage:\n"),
             })
         });
     let reports = report::reports(&d)
@@ -1427,7 +1428,12 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
         } else {
             String::new()
         };
-        let _ = writeln!(out, "  #{id}{times} {} {}", date(*t), truncate(r, width));
+        let _ = writeln!(
+            out,
+            "  #{id}{times} {} {}",
+            date(*t),
+            truncate(&one(r), width)
+        );
     }
     more(&mut out, reasons.len());
 
@@ -1579,7 +1585,7 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
                 out,
                 " last {} `{}` — {}",
                 f.when,
-                truncate(&f.command, 60),
+                truncate(&one(&f.command), 60),
                 truncate(f.message.lines().next().unwrap_or(""), 80)
             );
         }

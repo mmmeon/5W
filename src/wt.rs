@@ -77,7 +77,11 @@ fn dispatch(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
             let b = rest.first().ok_or("usage: 5w wt path <branch>")?;
             match git::worktree_of(&repo.primary, b)? {
                 Some(p) => {
-                    println!("{}", p.display());
+                    let word = shell_path(&p);
+                    println!(
+                        "{}",
+                        crate::out::exact("the worktree's path", p.to_str(), &word)?
+                    );
                     Ok(())
                 }
                 None => bail!("no worktree for {b}"),
@@ -1419,19 +1423,10 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<Option<String>> {
 /// Why a directory where a submodule is not checked out blocks a removal.
 pub(crate) const STRAY: &str = "files of its own in a directory git has not checked out";
 
-/// The hint to force a removal: the command when `branch` is made of characters a
-/// shell reads as one plain word (a name git takes may hold a backtick or `$(`),
-/// else in words.
+/// The command that forces a removal, `branch` one shell word in it: a name git
+/// takes may hold a backtick or `$(`.
 fn force_hint(branch: &str) -> String {
-    let plain = !branch.is_empty()
-        && branch
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._+,@=:/-".contains(c));
-    if plain {
-        format!("`5w wt rm {branch} --force`")
-    } else {
-        "5w wt rm --force on that branch".to_string()
-    }
+    format!("`5w wt rm {} --force`", shell_word(branch))
 }
 
 /// What to do about a `submodule_blocker` reason.
