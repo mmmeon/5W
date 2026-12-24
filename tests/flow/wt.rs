@@ -546,6 +546,37 @@ fn wt_new_over_a_dangling_symlink_under_another_root_names_both_steps() {
     assert!(run().status.success());
 }
 
+/// A symlink into a directory that cannot be searched may lead to a live worktree:
+/// it is not called one to nothing. A dead record on no branch says what goes with it.
+#[test]
+fn wt_new_calls_no_symlink_it_cannot_follow_one_to_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("newlinkshut");
+    r.ok(&r.main, &["wt", "new", "a/b-c"]);
+    let at = r.wt("a/b-c");
+    r.git(&at, &["checkout", "-q", "--detach"]);
+    let shut = r.root.join("shut");
+    std::fs::create_dir(&shut).unwrap();
+    std::fs::rename(&at, shut.join("moved")).unwrap();
+    std::os::unix::fs::symlink(shut.join("moved"), &at).unwrap();
+    let mode = |m| std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    // Root searches it all the same.
+    let searched = shut.join("moved").exists();
+    let o = r.cli(&r.main, &["wt", "new", "a-b/c"]);
+    mode(0o755);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{err}");
+    assert!(searched || !err.contains("`rm "), "{err}");
+
+    std::fs::remove_dir_all(&shut).unwrap();
+    let err = r.fails(&r.main, &["wt", "new", "a-b/c"]);
+    assert!(
+        err.contains("a worktree on no branch, with any commit only it holds"),
+        "{err}"
+    );
+}
+
 /// The record at the new path is another branch's, of the same directory name, whose
 /// worktree was moved: it is named, and the repair keeps it. Locked, no command to
 /// drop it is.
