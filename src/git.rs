@@ -286,9 +286,9 @@ struct Entry {
 /// entries inside it. The other way round, a claim the caller can take away
 /// (a real path moved off, an inner entry's records) can admit an entry that
 /// only it made inner; an entry's written path decides without them. Records
-/// are read
-/// only from a `.git` that is a real directory (`<root>/worktrees` only in a
-/// root that holds no `.git`: a bare repository's, all of it the owner's).
+/// are read only from a `.git` that is a real directory (`<root>/worktrees`
+/// only in a root that holds no `.git`: a bare repository's, all of it the
+/// owner's).
 /// No process runs: all of it is read from the filesystem.
 fn listed(file: &Path) -> Res<Listed> {
     let text = std::fs::read_to_string(file)

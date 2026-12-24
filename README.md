@@ -105,18 +105,19 @@ it says it "lies inside" the other, and `doctor` in the outer repository notes i
 repository outside, and list it there. An entry's territory is its root (as written and as real
 path), each worktree its `.git` records, `$FIVEW_WT_ROOT` and the default `../<repo>-wt`. Every
 entry claims its territory, whether or not it admits anything itself. One written inside another's
-checkout is reached through directories the caller writes, so a caller who swaps it for a symlink can
-have your other entries refused wherever it leads: remove it from the list, as it admits nothing
-anyway. **Listing `~`** (a dotfiles repository) makes everything under your home directory
-its territory, so every other entry there is refused: leave `~` out, or keep that repository's
-checkout in a directory of its own. A root set with `git config 5w.worktreeRoot` is not part of an
-entry's territory: 5w cannot see it without reading every listed repository's config on every run.
-So a repository kept inside another repository's configured worktree root must not be listed:
-`doctor` in the outer repository flags it ("lies inside this repository's worktree root"), but
-unless that root is the default, 5w admits it (only a repository inside one of the worktrees there
-is refused). A worktree you add by hand elsewhere (`git worktree add ~/src/x`) is territory itself,
-but the directory it is in is not: do not keep a listed repository inside a directory the caller
-writes.
+checkout is reached through directories the caller writes, so a caller who swaps it for a symlink
+can have your other entries refused wherever it leads: list that repository's real path instead, if
+that is outside every listed checkout. Removing the line, or the caller removing what it names,
+drops its claim too, and an entry inside where it led is then admitted: take such an entry off the
+list with it. **Listing `~`** (a dotfiles repository) makes everything under your home directory its
+territory, so every other entry there is refused: leave `~` out, or keep that repository's checkout
+in a directory of its own. A root set with `git config 5w.worktreeRoot` is not part of an entry's
+territory: 5w cannot see it without reading every listed repository's config on every run. So a
+repository kept inside another repository's configured worktree root must not be listed: `doctor` in
+the outer repository flags it ("lies inside this repository's worktree root"), but unless that root
+is the default, 5w admits it (only a repository inside one of the worktrees there is refused). A
+worktree you add by hand elsewhere (`git worktree add ~/src/x`) is territory itself, but the
+directory it is in is not: do not keep a listed repository inside a directory the caller writes.
 
 Refused as well, while the file exists: a checkout whose git directory is kept elsewhere — `.git`
 a symlink, or a gitfile as `git init --separate-git-dir` leaves (move the git directory into the
