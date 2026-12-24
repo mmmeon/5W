@@ -3518,6 +3518,125 @@ fn several_embedded_repositories_are_listed_each_with_its_way_out() {
     assert!(err.contains("(+2 more)"), "{err}");
 }
 
+/// #258: what git's status does not list as a repository.
+#[test]
+fn plain_wt_rm_and_ship_refuse_a_nested_repository_status_does_not_list() {
+    let (r, wt) = worktree_ignoring("nestedunlisted", "ign/\n");
+    r.ok(&r.main, &["add", "thing"]);
+    std::fs::create_dir_all(wt.join("tracked")).unwrap();
+    r.commit_in(&wt, "tracked/f", "1\n");
+    let refused = |what: &str| {
+        for args in [
+            &["wt", "rm", "core/thing"][..],
+            &["ship", "--force", "core/thing"],
+        ] {
+            let err = r.refuses(&r.main, args);
+            assert!(err.contains(what), "{args:?}: {err}");
+        }
+    };
+
+    // A `.git` beside files the worktree tracks: status is empty.
+    let git = wt.join("tracked/.git");
+    r.git(&wt, &["init", "-q", "-b", "main", "tracked"]);
+    assert_eq!(r.git(&wt, &["status", "--porcelain", "--ignored"]), "");
+    refused("embedded repository tracked/ (its .git is beside files the worktree tracks: move");
+    // Empty, it is no repository.
+    std::fs::remove_dir_all(&git).unwrap();
+    std::fs::create_dir(&git).unwrap();
+
+    // One git cannot read, its objects there.
+    embedded_repo(&r, &wt, "ign/broken");
+    std::fs::remove_file(wt.join("ign/broken/.git/HEAD")).unwrap();
+    refused("embedded repository ign/broken/ (move it out");
+    std::fs::remove_dir_all(wt.join("ign/broken")).unwrap();
+
+    // A bare one, unless its files are the project's own.
+    r.git(&wt, &["init", "-q", "--bare", "ign/bare"]);
+    refused("embedded repository ign/bare/ (move it out");
+    std::fs::remove_dir_all(wt.join("ign")).unwrap();
+    r.git(&wt, &["init", "-q", "--bare", "fixture"]);
+    std::fs::write(wt.join("fixture/refs/keep"), "").unwrap();
+    std::fs::write(wt.join("fixture/objects/keep"), "").unwrap();
+    r.git(&wt, &["add", "-f", "fixture"]);
+    r.git(&wt, &["commit", "-qm", "a bare repository to test with"]);
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
+}
+
+/// #258: nor one the ignore rules of a submodule hide.
+#[test]
+fn plain_wt_rm_refuses_a_repository_ignored_inside_a_submodule() {
+    let (r, wt, _) = worktree_with_submodule("nestedinsub");
+    let sub = wt.join("sub");
+    let ignore = std::path::PathBuf::from(r.git(
+        &sub,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ],
+    ));
+    std::fs::create_dir_all(ignore.parent().unwrap()).unwrap();
+    std::fs::write(&ignore, "hidden/\n").unwrap();
+    embedded_repo(&r, &sub, "hidden");
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(
+        err.contains("embedded repository sub/hidden/ (move it out"),
+        "{err}"
+    );
+    assert!(sub.join("hidden/mine").exists());
+    std::fs::remove_dir_all(sub.join("hidden")).unwrap();
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+}
+
+/// #258: `git rm` of a submodule leaves its git directory in the worktree's own.
+#[test]
+fn a_removed_submodules_commits_no_remote_has_are_not_deleted_with_the_worktree() {
+    let (r, wt, up) = worktree_with_submodule("subremoved");
+    r.commit_in(&wt.join("sub"), "f", "2\n");
+    r.git(&wt, &["commit", "-qam", "bump sub"]);
+    r.git(&wt, &["rm", "-q", "sub"]);
+    r.git(&wt, &["commit", "-qm", "drop sub"]);
+    r.ok(&r.main, &["add", "thing"]);
+    for args in [
+        &["wt", "rm", "core/thing"][..],
+        &["ship", "--force", "core/thing"],
+    ] {
+        let err = r.refuses(&r.main, args);
+        assert!(
+            err.contains("modules/sub (no longer checked out)")
+                && err.contains("commits no remote has"),
+            "{args:?}: {err}"
+        );
+    }
+    // Pushed, they are safe, and it goes.
+    let gd = r.git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    r.git(
+        &wt,
+        &[
+            &format!("--git-dir={gd}/modules/sub"),
+            &format!("--work-tree={}", wt.display()),
+            "push",
+            "-q",
+            up.to_str().unwrap(),
+            "HEAD:refs/heads/keep",
+        ],
+    );
+    r.git(
+        &wt,
+        &[
+            &format!("--git-dir={gd}/modules/sub"),
+            &format!("--work-tree={}", wt.display()),
+            "fetch",
+            "-q",
+            "origin",
+        ],
+    );
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
+}
+
 #[test]
 fn a_linked_worktree_nested_in_a_worktree_is_to_be_moved_with_git() {
     let (r, wt) = worktree_ignoring("ignlinked", "nested/\n");

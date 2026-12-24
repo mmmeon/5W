@@ -927,7 +927,7 @@ fn worktree_blocker(repo: &Repo, dir: &Path) -> Option<String> {
     if git::dirty(dir).unwrap_or(true) {
         return Some(format!("uncommitted or untracked files in {}", tilde(dir)));
     }
-    match git::submodules(dir).and_then(|s| submodule_blocker(&s, false)) {
+    match git::submodules(dir).and_then(|s| removal_blocker(dir, &s, false)) {
         Err(e) => return Some(e),
         Ok(Some((path, why))) => return Some(format!("submodule {path} has {why}")),
         Ok(None) => {}
@@ -1563,10 +1563,7 @@ pub(crate) fn blocker_fix(why: &str) -> &'static str {
 /// names; one that cannot be read that way (its history inside the worktree, say)
 /// is refused with the fix, `force` or not: `--force` would delete a history that
 /// may exist nowhere else.
-pub(crate) fn submodule_blocker(
-    subs: &[git::Sub],
-    force: bool,
-) -> Res<Option<(String, &'static str)>> {
+fn submodule_blocker(subs: &[git::Sub], force: bool) -> Res<Option<(String, &'static str)>> {
     for sub in subs {
         if sub.is_stray() {
             if !force {
@@ -1593,6 +1590,29 @@ pub(crate) fn submodule_blocker(
     Ok(None)
 }
 
+/// `submodule_blocker` of `subs`, those checked out in the worktree `dir`; then, unless
+/// `force`, the first submodule that is no longer checked out there and whose git
+/// directory still has commits no remote has, which goes with the worktree's own.
+pub(crate) fn removal_blocker(
+    dir: &Path,
+    subs: &[git::Sub],
+    force: bool,
+) -> Res<Option<(String, &'static str)>> {
+    if let Some(found) = submodule_blocker(subs, force)? {
+        return Ok(Some(found));
+    }
+    if force {
+        return Ok(None);
+    }
+    Ok(git::left_modules(dir, subs)?.first().map(|d| {
+        let at = git::esc_path(d);
+        (
+            format!("history {at} (no longer checked out)"),
+            "commits no remote has",
+        )
+    }))
+}
+
 /// The submodules checked out in `dir`, which go before the worktree can. Unless
 /// `force`, a submodule with uncommitted or untracked files, or with commits no
 /// remote-tracking ref holds, refuses the lot. Force discards both: the
@@ -1601,7 +1621,7 @@ pub(crate) fn submodule_blocker(
 /// directory inside the worktree.
 fn submodules_to_drop(dir: &Path, branch: &str, force: bool) -> Res<Vec<git::Sub>> {
     let subs = git::submodules(dir)?;
-    if let Some((path, why)) = submodule_blocker(&subs, force)? {
+    if let Some((path, why)) = removal_blocker(dir, &subs, force)? {
         bail!(
             "submodule {} in {} has {why}; {}, or {} to discard them",
             path,

@@ -3352,18 +3352,19 @@ fn by_hand(w: &Path, discard: bool) -> String {
 /// branch, but from no remote-tracking ref. A gitlink recording one does not
 /// make it safe: the superproject's branch outlives the worktree.
 pub fn sub_only_here(sub: &Sub) -> Res<bool> {
+    only_here(&sub.at()?, &sub.path)
+}
+
+/// `sub_only_here` of the repository `at`, named `name` in an error.
+fn only_here(at: &Loc, name: &str) -> Res<bool> {
     let (ok, out, err) = raw_at(
-        &sub.at()?,
+        at,
         &["rev-list", "--branches", "HEAD", "--not", "--remotes", "--"],
         &[],
         None,
     )?;
     if !ok {
-        return Err(format!(
-            "git rev-list in {}: {}",
-            sub.path,
-            esc_text(err.trim())
-        ));
+        return Err(format!("git rev-list in {name}: {}", esc_text(err.trim())));
     }
     Ok(!out.is_empty())
 }
@@ -3566,13 +3567,13 @@ pub fn status_with_ignored(dir: &Path) -> Res<String> {
     )
 }
 
-/// How the repository nested at `path` in the worktree `dir` is kept from being
+/// How `repo`, nested in the worktree `dir`, is kept from being
 /// lost with it, from where its `.git` leads: moved out it keeps its commits,
 /// but not where a gitfile names a directory that goes with the worktree, under
 /// its own git directory (a former submodule) or elsewhere in it.
-pub fn embedded_way_out(dir: &Path, path: &[u8]) -> &'static str {
+pub fn embedded_way_out(dir: &Path, repo: &Nested) -> &'static str {
     use std::os::unix::ffi::OsStrExt;
-    let top = dir.join(std::ffi::OsStr::from_bytes(path));
+    let top = dir.join(std::ffi::OsStr::from_bytes(&repo.path));
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let named = gitfile(&top.join(".git"))
         .ok()
@@ -3593,49 +3594,168 @@ pub fn embedded_way_out(dir: &Path, path: &[u8]) -> &'static str {
         {
             "its commits are in another directory of this worktree and go with it: push them, then delete it"
         }
+        _ if repo.beside_tracked => {
+            "its .git is beside files the worktree tracks: move that .git out of the worktree"
+        }
         _ => "move it out of the worktree",
     }
 }
 
-/// Directories in the worktree `dir` that git lists as untracked or ignored and
-/// that hold a `.git` of their own (a directory or a gitfile): repositories
-/// nested in it, whose history deleting the worktree would delete too. Paths
-/// relative to `dir`, as bytes, each with its trailing `/`. Read from the one
-/// listing `status --ignored` gives, where a nested repository is a directory of
-/// its own, however deep; git is never run inside one. Not listed so, and not
-/// found: a `.git` beside files this repository tracks, a repository inside a
-/// submodule, a bare one, and one git cannot read.
-pub fn embedded_repos(dir: &Path) -> Res<Vec<Vec<u8>>> {
+/// A repository nested in a worktree.
+pub struct Nested {
+    /// Its directory relative to the worktree, as bytes, with a trailing `/`.
+    pub path: Vec<u8>,
+    /// Whether the worktree, or the submodule it is in, tracks files there too.
+    beside_tracked: bool,
+}
+
+/// The repositories nested in the worktree `dir` other than its submodules, whose
+/// history deleting the worktree would delete too: each directory with a `.git` of its
+/// own that is not empty, and each bare one, whose `HEAD` nothing here tracks (one that
+/// is tracked is a file of the project's, a test's say). From a walk of the files, since
+/// git's status lists no `.git` beside tracked files, nothing ignored in a submodule, and
+/// none git cannot read; git is never run inside one. Not looked into: what is found,
+/// symlinks, a directory that cannot be listed (`writable::require` refuses it), and one
+/// `skip` takes, given its path as `Nested` has it.
+pub fn embedded_repos(dir: &Path, skip: impl Fn(&[u8]) -> bool) -> Res<Vec<Nested>> {
     use std::os::unix::ffi::OsStrExt;
-    let args = [
-        "status",
-        "--porcelain",
-        "-z",
-        "--ignored",
-        "--untracked-files=all",
-        no_sub_status(dir),
-    ];
-    let (ok, out, err) = raw_bytes(dir, &args, &[], None)?;
-    if !ok {
-        return Err(format!("git {}: {}", args.join(" "), esc_text(err.trim())));
-    }
-    let mut found = Vec::new();
-    for e in out.split(|b| *b == 0) {
-        let path = match e.get(..3) {
-            Some(b"!! " | b"?? ") => &e[3..],
-            _ => continue,
-        };
-        if path.last() == Some(&b'/')
-            && dir
-                .join(std::ffi::OsStr::from_bytes(path))
-                .join(".git")
-                .symlink_metadata()
-                .is_ok()
-        {
-            found.push(path.to_vec());
+    fn all<'a>(subs: &'a [Sub], v: &mut Vec<&'a Sub>) -> Res<()> {
+        for s in subs {
+            v.push(s);
+            all(nested(s)?, v)?;
         }
+        Ok(())
     }
+    let top = locate(dir)?;
+    let own = submodules(dir)?;
+    let mut subs = Vec::new();
+    all(&own, &mut subs)?;
+    let tracked = |at: &Loc, path: &Path| -> Res<bool> {
+        let root = at.work_tree.as_deref().unwrap_or(dir);
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        let mut spec = std::ffi::OsString::from(":(literal)");
+        spec.push(rel);
+        let args = ["ls-files", "-z", "--"].map(std::ffi::OsStr::new);
+        let (ok, out, err) = raw_at(at, &[&args[..], &[&spec]].concat(), &[], None)?;
+        if !ok {
+            return Err(format!("git ls-files: {}", esc_text(err.trim())));
+        }
+        Ok(!out.is_empty())
+    };
+    let mut found = Vec::new();
+    // The directories the gitfiles found name: part of those repositories, not more.
+    let mut named = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let mut path = d
+            .strip_prefix(dir)
+            .unwrap_or(&d)
+            .as_os_str()
+            .as_bytes()
+            .to_vec();
+        if !path.is_empty() {
+            path.push(b'/');
+            if skip(&path) {
+                continue;
+            }
+        }
+        if !path.is_empty() && !subs.iter().any(|s| s.work_tree == d) {
+            // Whose index has the files here: the innermost submodule's.
+            let at = match subs
+                .iter()
+                .filter(|s| s.has_git_dir() && d.starts_with(&s.work_tree))
+                .max_by_key(|s| s.work_tree.as_os_str().len())
+            {
+                Some(s) => s.at()?,
+                None => Loc {
+                    cwd: dir.to_path_buf(),
+                    git_dir: top.git_dir.clone(),
+                    work_tree: Some(dir.to_path_buf()),
+                },
+            };
+            let git = holds_something(&d.join(".git"));
+            if git || (is_git_dir(&d) && !tracked(&at, &d.join("HEAD"))?) {
+                if let Ok(Some(to)) = gitfile(&d.join(".git")) {
+                    named.extend(std::fs::canonicalize(d.join(to)));
+                }
+                found.push(Nested {
+                    path,
+                    beside_tracked: git && tracked(&at, &d)?,
+                });
+                continue;
+            }
+        }
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        todo.extend(
+            rd.flatten()
+                .filter(|e| e.file_name() != ".git" && e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path()),
+        );
+    }
+    found.retain(|f| {
+        let at = std::fs::canonicalize(dir.join(std::ffi::OsStr::from_bytes(&f.path)));
+        !at.is_ok_and(|at| named.contains(&at))
+    });
+    found.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
+}
+
+/// Whether `p` is there and is not an empty file or directory.
+fn holds_something(p: &Path) -> bool {
+    match p.symlink_metadata() {
+        Err(_) => false,
+        Ok(m) if m.is_dir() => std::fs::read_dir(p).map_or(true, |mut d| d.next().is_some()),
+        Ok(m) => !m.is_file() || m.len() > 0,
+    }
+}
+
+/// The git directories kept under the worktree `dir`'s own (`modules/<name>`) for
+/// submodules no longer checked out there (`git rm` leaves one, and `deinit`), that have
+/// commits no remote has (`sub_only_here`): removing the worktree deletes them. `subs` are
+/// the ones checked out.
+pub fn left_modules(dir: &Path, subs: &[Sub]) -> Res<Vec<PathBuf>> {
+    fn live(subs: &[Sub], v: &mut Vec<PathBuf>) -> Res<()> {
+        for s in subs {
+            v.extend(s.git_dir.clone());
+            live(nested(s)?, v)?;
+        }
+        Ok(())
+    }
+    let mut used = Vec::new();
+    live(subs, &mut used)?;
+    let mut left = Vec::new();
+    let mut todo = vec![worktree_git_dir(dir)?.join("modules")];
+    while let Some(d) = todo.pop() {
+        // A name can hold a slash, so a directory that is none yet may lead to one; and
+        // one keeps its own submodules' in its `modules`.
+        if d.join("objects").is_dir() {
+            todo.push(d.join("modules"));
+            if !used.contains(&d) {
+                // Its `core.worktree` leads to a directory that is gone.
+                let at = Loc {
+                    cwd: dir.to_path_buf(),
+                    git_dir: d.clone(),
+                    work_tree: Some(dir.to_path_buf()),
+                };
+                if only_here(&at, &esc_path(&d))? {
+                    left.push(d);
+                }
+            }
+            continue;
+        }
+        let Some(rd) = absent(std::fs::read_dir(&d)).map_err(|e| unreadable(&d, &e))? else {
+            continue;
+        };
+        todo.extend(
+            rd.flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path()),
+        );
+    }
+    left.sort();
+    Ok(left)
 }
 
 /// The names changed between `from` and `to`, NUL-separated, under the diff
