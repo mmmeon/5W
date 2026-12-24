@@ -741,26 +741,31 @@ pub fn inner_entry_notes(wt_root: &Path) -> Vec<String> {
     notes
 }
 
+/// The longest gitfile git reads.
+const GITFILE_MAX: u64 = 1 << 20;
+
 /// The path a gitfile names, as git reads it: the whole file after
 /// `gitdir: `, trailing newlines off; `None` when it does not start so. Over
-/// 1 MB, as git refuses, it is refused.
-fn gitfile(p: &Path) -> Res<Option<String>> {
+/// 1 MB, as git refuses, it is refused, and no more than that is read.
+fn gitfile(p: &Path) -> Res<Option<PathBuf>> {
     use std::io::Read;
-    const MAX: u64 = 1 << 20;
+    use std::os::unix::ffi::OsStrExt;
     let shown = || esc_text(&p.display().to_string());
     let mut buf = Vec::new();
     std::fs::File::open(p)
-        .and_then(|f| f.take(MAX + 1).read_to_end(&mut buf))
+        .and_then(|f| f.take(GITFILE_MAX + 1).read_to_end(&mut buf))
         .map_err(|e| format!("{}: {}", shown(), esc_text(&e.to_string())))?;
-    if buf.len() as u64 > MAX {
+    if buf.len() as u64 > GITFILE_MAX {
         return Err(format!(
             "{} is over 1 MB, too large to be a gitfile; remove it",
             shown()
         ));
     }
-    Ok(String::from_utf8_lossy(&buf)
-        .strip_prefix("gitdir: ")
-        .map(|p| p.trim_end_matches(['\n', '\r']).to_string()))
+    // Bytes: git writes a path that is not UTF-8 as it is.
+    Ok(buf.strip_prefix(b"gitdir: ").map(|p| {
+        let end = p.iter().rposition(|b| !matches!(b, b'\n' | b'\r'));
+        PathBuf::from(std::ffi::OsStr::from_bytes(&p[..end.map_or(0, |i| i + 1)]))
+    }))
 }
 
 /// The path a linked worktree's git directory `gd` keeps in its file `name`
@@ -1270,13 +1275,14 @@ fn safe_directories() -> &'static [std::ffi::OsString] {
     })
 }
 
-fn raw_at(
+fn raw_at<S: AsRef<std::ffi::OsStr>>(
     at: &Loc,
-    args: &[&str],
+    args: &[S],
     env: &[(&str, &str)],
     input: Option<&[u8]>,
 ) -> Res<(bool, Vec<u8>, String)> {
-    planted(writes(args))?;
+    let text: Vec<_> = args.iter().map(|a| a.as_ref().to_string_lossy()).collect();
+    planted(writes(&text.iter().map(|a| &**a).collect::<Vec<_>>()))?;
     let mut c = command_at(at, args, env);
     c.stdin(if input.is_some() {
         Stdio::piped()
@@ -1312,7 +1318,7 @@ fn run_at(at: &Loc, mut c: Command, input: Option<&[u8]>) -> Res<(bool, Vec<u8>,
 
 /// The git command for one call at `at`: its git directory and work tree named
 /// outright, and the environment cleared of what could point it elsewhere.
-fn command_at(at: &Loc, args: &[&str], env: &[(&str, &str)]) -> Command {
+fn command_at<S: AsRef<std::ffi::OsStr>>(at: &Loc, args: &[S], env: &[(&str, &str)]) -> Command {
     let mut c = git_cmd();
     let flag = |name: &str, p: &Path| {
         let mut s = std::ffi::OsString::from(name);
@@ -2678,7 +2684,7 @@ pub struct Sub {
     /// Where git would keep it, whether or not anything is there.
     kept: Option<PathBuf>,
     /// Its name in `.gitmodules`, else its path.
-    name: String,
+    name: Vec<u8>,
     /// The repository it is a submodule of.
     parent: Loc,
     /// Not checked out — no `.git` — yet a directory with files in it: git's
@@ -2766,7 +2772,7 @@ fn subs_in(root: &Path, top: &Path, git_dir: &Path, prefix: &str) -> Res<Vec<Sub
             work_tree,
             git_dir: None,
             kept: kept.clone(),
-            name: String::from_utf8_lossy(name).into_owned(),
+            name: name.to_vec(),
             parent: at.clone(),
             stray: false,
             inside: std::cell::OnceCell::new(),
@@ -2828,20 +2834,32 @@ fn gitlinks(out: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// The `ignore` setting of the submodule `name`: the repository's config, which
 /// overrides `.gitmodules`.
-fn module_ignore(at: &Loc, name: &str) -> Option<String> {
+fn module_ignore(at: &Loc, name: &[u8]) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
     let top = at.work_tree.as_deref()?;
-    let key = format!("submodule.{name}.ignore");
+    let key = [b"submodule.", name, b".ignore"].concat();
+    let key = OsStr::from_bytes(&key);
     let gitmodules = top.join(".gitmodules");
-    let get = |args: &[&str]| {
+    let get = |args: &[&OsStr]| {
         raw_at(at, args, &[], None)
             .ok()
             .filter(|(ok, _, _)| *ok)
             .map(|(_, o, _)| String::from_utf8_lossy(&o).trim().to_string())
             .filter(|v| !v.is_empty())
     };
-    get(&["config", "--get", &key]).or_else(|| {
+    let word = OsStr::new;
+    get(&[word("config"), word("--get"), key]).or_else(|| {
         is_regular(&gitmodules)
-            .then(|| get(&["config", "-f", &gitmodules.to_string_lossy(), "--get", &key]))
+            .then(|| {
+                get(&[
+                    word("config"),
+                    word("-f"),
+                    gitmodules.as_os_str(),
+                    word("--get"),
+                    key,
+                ])
+            })
             .flatten()
     })
 }
@@ -2866,12 +2884,12 @@ fn module_names(at: &Loc, top: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
     let listed = raw_at(
         at,
         &[
-            "config",
-            "-f",
-            &gitmodules.to_string_lossy(),
-            "-z",
-            "--get-regexp",
-            r"^submodule\..*\.path$",
+            std::ffi::OsStr::new("config"),
+            "-f".as_ref(),
+            gitmodules.as_os_str(),
+            "-z".as_ref(),
+            "--get-regexp".as_ref(),
+            r"^submodule\..*\.path$".as_ref(),
         ],
         &[],
         None,
@@ -2899,7 +2917,8 @@ fn module_names(at: &Loc, top: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 /// The git directory git keeps for the submodule at `path` under `git_dir`:
 /// `modules/<name>`, the name what `.gitmodules` gives for the path, else the
-/// path. Names come from `module_names`, which skips a bad one, and paths are checked (`malformed`) before they get here.
+/// path. Names come from `module_names`, which skips a bad one, and paths are
+/// checked (`malformed`) before they get here.
 fn kept_git_dir(git_dir: &Path, names: &[(Vec<u8>, Vec<u8>)], path: &[u8]) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let name = names
@@ -2957,17 +2976,23 @@ fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
             continue; // not checked out: git uses the kept one
         };
         let kept = kept_git_dir(&at.git_dir, &names, path);
-        // Bytes: git writes a non-UTF-8 path into the gitfile as it is.
+        // Git reads no gitfile past 1 MB; nor is one read here, which keeps
+        // a sparse multi-GB `.git` out of memory.
+        if m.is_file() && m.len() > GITFILE_MAX {
+            let shown = esc_bytes(path);
+            if let Some(m) = unplain(&shown, top, &w) {
+                return Err(m);
+            }
+            return Err(format!(
+                "submodule {shown}: its .git is over 1 MB, not a gitfile git reads; {}, then retry the rebase",
+                by_hand(&w, false)
+            ));
+        }
         let named = m
             .is_file()
-            .then(|| std::fs::read(&dotgit).ok())
+            .then(|| gitfile(&dotgit).ok().flatten())
             .flatten()
-            .and_then(|s| {
-                s.strip_prefix(b"gitdir: ").map(|p| {
-                    let end = p.iter().rposition(|b| !matches!(b, b'\n' | b'\r'));
-                    w.join(std::ffi::OsStr::from_bytes(&p[..end.map_or(0, |i| i + 1)]))
-                })
-            });
+            .map(|p| w.join(p));
         let sound = match (&named, &kept) {
             (Some(n), Some(k)) => real(n).is_some_and(|n| Some(n) == real(k)),
             _ => false,
@@ -3411,6 +3436,78 @@ pub fn status_with_ignored(dir: &Path) -> Res<String> {
             no_sub_status(dir),
         ],
     )
+}
+
+/// How the repository nested at `path` in the worktree `dir` is kept from being
+/// lost with it, from where its `.git` leads: moved out it keeps its commits,
+/// but not where a gitfile names a directory that goes with the worktree, under
+/// its own git directory (a former submodule) or elsewhere in it.
+pub fn embedded_way_out(dir: &Path, path: &[u8]) -> &'static str {
+    use std::os::unix::ffi::OsStrExt;
+    let top = dir.join(std::ffi::OsStr::from_bytes(path));
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let named = gitfile(&top.join(".git"))
+        .ok()
+        .flatten()
+        .and_then(|p| real(&top.join(p)));
+    let own = worktree_git_dir(dir).ok().and_then(|g| real(&g));
+    match (named, own) {
+        (Some(n), Some(own)) if n.starts_with(&own) => {
+            "its commits are in this worktree's own git directory and go with it: push them, then delete it"
+        }
+        (Some(n), _) if n.join("commondir").is_file() => {
+            "a linked worktree: `git worktree move` or `git worktree remove` it"
+        }
+        // One inside the nested directory itself moves with it.
+        (Some(n), _)
+            if real(dir).is_some_and(|d| n.starts_with(d))
+                && !real(&top).is_some_and(|t| n.starts_with(t)) =>
+        {
+            "its commits are in another directory of this worktree and go with it: push them, then delete it"
+        }
+        _ => "move it out of the worktree",
+    }
+}
+
+/// Directories in the worktree `dir` that git lists as untracked or ignored and
+/// that hold a `.git` of their own (a directory or a gitfile): repositories
+/// nested in it, whose history deleting the worktree would delete too. Paths
+/// relative to `dir`, as bytes, each with its trailing `/`. Read from the one
+/// listing `status --ignored` gives, where a nested repository is a directory of
+/// its own, however deep; git is never run inside one. Not listed so, and not
+/// found: a `.git` beside files this repository tracks, a repository inside a
+/// submodule, a bare one, and one git cannot read.
+pub fn embedded_repos(dir: &Path) -> Res<Vec<Vec<u8>>> {
+    use std::os::unix::ffi::OsStrExt;
+    let args = [
+        "status",
+        "--porcelain",
+        "-z",
+        "--ignored",
+        "--untracked-files=all",
+        no_sub_status(dir),
+    ];
+    let (ok, out, err) = raw_bytes(dir, &args, &[], None)?;
+    if !ok {
+        return Err(format!("git {}: {}", args.join(" "), esc_text(err.trim())));
+    }
+    let mut found = Vec::new();
+    for e in out.split(|b| *b == 0) {
+        let path = match e.get(..3) {
+            Some(b"!! " | b"?? ") => &e[3..],
+            _ => continue,
+        };
+        if path.last() == Some(&b'/')
+            && dir
+                .join(std::ffi::OsStr::from_bytes(path))
+                .join(".git")
+                .symlink_metadata()
+                .is_ok()
+        {
+            found.push(path.to_vec());
+        }
+    }
+    Ok(found)
 }
 
 /// The names changed between `from` and `to`, NUL-separated, under the diff
@@ -4590,5 +4687,9 @@ mod tests {
             "fatal: empty filename in tree entry\\n"
         );
         assert_eq!(esc_text("a\x1b[2Kb\u{202e}c"), "a\\x1b[2Kb\\u{202e}c");
+        assert_eq!(
+            esc_text("a\u{61c}b\u{2028}c\u{2029}d"),
+            "a\\u{61c}b\\u{2028}c\\u{2029}d"
+        );
     }
 }
