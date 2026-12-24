@@ -33,6 +33,9 @@ pub enum Why {
     Locked(PathBuf),
     /// A mount point at or under what the removal deletes.
     Mounted(PathBuf),
+    /// A directory a removal deletes, in the worktree or its own git directory,
+    /// that cannot be changed or cannot be listed (`unwritable_dir`).
+    Inside(PathBuf),
 }
 
 impl Why {
@@ -50,6 +53,21 @@ impl Why {
                 m.display(),
                 command_line("umount", &[m.display().to_string()])
             ),
+            // The caller names it: escaped, and one shell word in the command.
+            Why::Inside(d) => {
+                let (p, can) = (git::esc_path(d), access_wx(d));
+                let how = if can.is_ok() { "listed" } else { "changed" };
+                // A read-only filesystem answers EROFS, which no mode mends.
+                if can.is_err_and(|e| e.raw_os_error() == Some(EROFS)) {
+                    return format!("{p} cannot be {how}");
+                }
+                // A name that is not UTF-8 has no command that would name it.
+                let Some(name) = d.to_str() else {
+                    return format!("{p} cannot be {how}");
+                };
+                let fix = command_line("chmod", &["-R".into(), "u+rwX".into(), name.into()]);
+                format!("{p} cannot be {how} (`{fix}` if its mode is the cause)")
+            }
         }
     }
 
@@ -57,7 +75,9 @@ impl Why {
     pub fn refusal(&self, rerun: &str) -> String {
         let clause = self.clause();
         match self {
-            Why::Unwritable(_) => format!("{clause}; run `{rerun}` where it can be"),
+            Why::Unwritable(_) | Why::Inside(_) => {
+                format!("{clause}; run `{rerun}` where it can be")
+            }
             Why::Locked(p) => format!(
                 "{clause}; run `{rerun}` once it is gone, or `{}` if it is stale (no git process and no sandboxed command running)",
                 command_line("rm", &[p.display().to_string()])
@@ -112,7 +132,8 @@ pub fn unwritable(repo: &Repo, parts: &[Part]) -> Option<Why> {
 
 /// What stops the removal of the worktree at `wt` that is its own, not the
 /// whole repository's (`.git/worktrees`): its directory, the one holding it,
-/// its own git directory, or a mount point at or under it or that directory.
+/// its own git directory, a mount point at or under it or that directory, or a
+/// directory in either that could not be emptied.
 pub fn removal_blocker(wt: &Path) -> Option<Why> {
     // Git deletes the worktree's files, then its directory, then its own
     // directory under `.git/worktrees`.
@@ -120,12 +141,19 @@ pub fn removal_blocker(wt: &Path) -> Option<Why> {
     let parent = wt.parent().unwrap_or(wt);
     let mut need = vec![wt, parent];
     need.extend(own.as_deref());
-    if let Some(d) = need.iter().find(|d| !can_write(d)) {
+    if let Some(d) = need.iter().find(|d| access_wx(d).is_err()) {
         return Some(Why::Unwritable(d.to_path_buf()));
     }
     let mut under = vec![wt];
     under.extend(own.as_deref());
-    mount_under(&under).map(Why::Mounted)
+    // Before the walk: a mount inside is refused as one, not walked.
+    if let Some(m) = mount_under(&under) {
+        return Some(Why::Mounted(m));
+    }
+    under
+        .iter()
+        .find_map(|d| unwritable_dir(d))
+        .map(Why::Inside)
 }
 
 /// `<common>/config.lock` when it is a plain file and no mount point: a lock
@@ -152,9 +180,43 @@ pub fn config_not_recorded(common: &Path, what: &str, cmd: &str) -> String {
     }
 }
 
+/// The first directory at or under `dir` that git cannot empty: one with
+/// entries that cannot be changed (that takes write and search), or one that
+/// cannot be read, so its entries cannot be listed. That stops `git worktree remove` half done: it deletes the
+/// files it can, then fails, with the admin directory gone and the branch left.
+/// An empty directory is removed through its parent, so it is not reported; one
+/// that cannot be listed is, though git would remove it if it is empty: nothing
+/// here can tell. One gone since it was listed (a build at work) is no matter.
+/// Symlinks are not followed; `.git` directories of embedded repositories are
+/// looked into, as they are deleted too.
+fn unwritable_dir(dir: &Path) -> Option<PathBuf> {
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let entries = match fs::read_dir(&d) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return Some(d),
+            Ok(e) => e,
+        };
+        let mut any = false;
+        for e in entries.flatten() {
+            any = true;
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                todo.push(e.path());
+            }
+        }
+        if any && access_wx(&d).is_err_and(|e| e.kind() != ErrorKind::NotFound) {
+            return Some(d);
+        }
+    }
+    None
+}
+
 /// Refuse, in one line, when `parts` cannot all be changed: `rerun` is the
-/// command as run, to run again where they can be.
+/// command as run, to run again where they can be. Hardened, a planted link
+/// that would have git's first write refused (`git::refuse_planted`) is refused
+/// here first: a removal takes links and submodules out before git is asked.
 pub fn require(repo: &Repo, parts: &[Part], rerun: &str) -> Res<()> {
+    git::refuse_planted()?;
     match unwritable(repo, parts) {
         None => Ok(()),
         Some(why) => Err(why.refusal(rerun)),
@@ -191,6 +253,51 @@ pub fn command_line(base: &str, args: &[String]) -> String {
 /// a disk image read-only that outlives them.
 pub fn confined(common: &Path) -> bool {
     on_read_only_bind(&common.join("config"), true)
+}
+
+/// Doctor's notes, hardened and confined: `.git/worktrees` when this process
+/// can write it, else each worktree's own git directory there that it can.
+/// They are trusted: git reads config kept in them (`modules/<name>/config`),
+/// so whoever writes one has a 5w run outside the sandbox run their commands.
+/// Not confined, everything is writable and the probe says nothing about any
+/// sandbox, so nothing is noted.
+pub fn open_worktree_notes(common: &Path) -> Vec<String> {
+    writable_worktree_dirs(common, git::hardened().is_some() && confined(common))
+        .iter()
+        .map(|d| {
+            format!(
+                "{} can be written in this sandbox, so what runs here can plant git config that a 5w outside it obeys; have the sandbox keep all of .git/worktrees read-only and commit with `5w commit`",
+                git::esc_path(d)
+            )
+        })
+        .collect()
+}
+
+/// `<common>/worktrees` when this process can write it, as a worktree added
+/// there is then the caller's whole; else the directories in it, and the
+/// `modules` in each, that it can write, sorted. None unless `ask`. A sandbox
+/// that mounts something deeper writable is not seen.
+fn writable_worktree_dirs(common: &Path, ask: bool) -> Vec<PathBuf> {
+    let all = common.join("worktrees");
+    if !ask {
+        return vec![];
+    }
+    if can_write(&all) {
+        return vec![all];
+    }
+    let mut dirs: Vec<PathBuf> = fs::read_dir(all)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            [e.path(), e.path().join("modules")]
+                .into_iter()
+                .find(|d| can_write(d))
+        })
+        .collect();
+    dirs.sort();
+    dirs
 }
 
 /// `path` opened with no symlink followed is on a read-only bind mount (and,
@@ -251,14 +358,26 @@ unsafe extern "C" {
 /// `access(path, W_OK)`: permission bits and a read-only mount both count, and
 /// a read-only mount fails with EROFS once the bits allow the write.
 fn access_w(path: &Path) -> std::io::Result<()> {
+    access_as(path, 2)
+}
+
+/// `access(path, W_OK | X_OK)`: what adding or removing an entry of a
+/// directory takes.
+fn access_wx(dir: &Path) -> std::io::Result<()> {
+    access_as(dir, 3)
+}
+
+fn access_as(path: &Path, mode: std::ffi::c_int) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
     // SAFETY: a NUL-terminated path that outlives the call.
-    match unsafe { access(c.as_ptr(), 2) } {
+    match unsafe { access(c.as_ptr(), mode) } {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()),
     }
 }
+
+const EROFS: i32 = 30;
 
 fn can_write(path: &Path) -> bool {
     access_w(path).is_ok()
@@ -543,6 +662,39 @@ mod tests {
         assert!(!confined(&git));
         assert!(!on_read_only_bind(&git, false));
         assert!(!on_read_only_bind(&git.join("config.lock"), false));
+    }
+
+    /// Asked, `.git/worktrees` is named when it takes a write, else each
+    /// directory in it that does; not asked, none. A mode stands in for the
+    /// read-only mount, which a test cannot make.
+    #[test]
+    fn a_writable_worktree_git_dir_is_named_only_when_asked() {
+        let root = Scratch::new("open-wt");
+        let all = root.0.join("worktrees");
+        let (open, shut, deep) = (all.join("a-open"), all.join("b-shut"), all.join("c-deep"));
+        for d in [&open, &shut, &deep.join("modules")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(all.join("file"), "").unwrap();
+        assert_eq!(
+            writable_worktree_dirs(&root.0, true),
+            std::slice::from_ref(&all)
+        );
+        let _ro = (
+            Mode::new(&shut, 0o555),
+            Mode::new(&deep, 0o555),
+            Mode::new(&all, 0o555),
+        );
+        if can_write(&shut) {
+            println!("skipped: a mode does not stop this user (root)");
+            return;
+        }
+        assert_eq!(
+            writable_worktree_dirs(&root.0, true),
+            [open, deep.join("modules")]
+        );
+        assert!(writable_worktree_dirs(&root.0, false).is_empty());
+        assert!(writable_worktree_dirs(&root.0.join("none"), true).is_empty());
     }
 
     /// The mount lines `read_only_bind` reads, and those it must not take for
