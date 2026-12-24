@@ -1604,11 +1604,11 @@ fn a_squashed_ship_closes_the_row_in_its_landing_and_costs_the_trunk_one_commit(
     );
 }
 
-/// A landing that closes its row writes the queue, which git will not do over a
-/// checkout that missed an edit: its advice, to commit that file, would undo the
-/// edit (#238).
+/// A landing that closes its row first catches up a queue that missed an edit;
+/// an archive that did, or another change there, stops it before that. The
+/// refusal names the fix: a commit of the old files would undo the edit (#238).
 #[test]
-fn ship_over_a_checkout_left_behind_names_the_fix_and_not_a_commit_of_the_old_queue() {
+fn ship_over_a_checkout_left_behind_catches_it_up_or_names_the_fix_and_not_a_commit() {
     for archive in [false, true] {
         let r = Repo::new("ship-behind");
         r.commit_in(&r.main, "g", "a\n");
@@ -1635,25 +1635,28 @@ fn ship_over_a_checkout_left_behind_names_the_fix_and_not_a_commit_of_the_old_qu
             false => "TASKS.md is behind main in ",
         };
         let head = r.git(&r.main, &["rev-parse", "main"]);
-        let err = r.refuses(&r.main, &["ship", "--squash", "feat/x"]);
-        assert!(
-            err.contains(files) && err.contains("; do not commit it there"),
-            "{err}"
-        );
-        assert!(!err.contains("commit your changes"), "{err}");
-        assert!(!err.contains("commit or stash"), "{err}");
+        if archive {
+            let err = r.refuses(&r.main, &["ship", "--squash", "feat/x"]);
+            assert!(
+                err.contains(files) && err.contains("; do not commit it there"),
+                "{err}"
+            );
+            assert!(!err.contains("commit or stash"), "{err}");
+        }
         // Beside a change that is to be committed, the queue still is not.
         std::fs::write(r.main.join("g"), "b\n").unwrap();
         let both = r.refuses(&r.main, &["ship", "--squash", "feat/x"]);
         assert!(
-            both.contains("commit or stash") && both.contains("but not the queue's: "),
+            both.contains("commit or stash those outside the queue") && both.contains(files),
             "{both}"
         );
         r.git(&r.main, &["checkout", "-q", "--", "g"]);
         assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
 
-        follow_fix(&r, &err);
-        assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+        if archive {
+            follow_fix(&r, &both);
+            assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+        }
         let out = r.ok(&r.main, &["ship", "--squash", "feat/x"]);
         assert!(out.contains("closed in the landing"), "{out}");
         assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");

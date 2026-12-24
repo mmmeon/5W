@@ -2368,6 +2368,36 @@ fn text_staged_on_an_old_queue_that_the_files_lack_is_named_before_it_is_dropped
     );
 }
 
+/// A row staged in another place, or taken out, has no line the files lack.
+#[test]
+fn a_row_moved_or_removed_in_what_is_staged_is_named_before_it_is_dropped() {
+    for (name, moved) in [("behind-staged-move", true), ("behind-staged-gone", false)] {
+        let r = missed_a_branch(name);
+        r.ok(&r.main, &["add", "third"]);
+        let line = r.line(2);
+        assert!(line.contains("third"), "{}", r.tasks());
+        // Old again: what the checkout missed, with the row on the trunk too.
+        {
+            let _ro = sandboxed(&r);
+            r.lands_behind(&r.main, &["set", "1", "branch", "s/newer"]);
+        }
+        let without = r.tasks().replace(&format!("{line}\n"), "");
+        let t = match moved {
+            true => without.replace("## Done\n", &format!("## Done\n\n{line}\n")),
+            false => without,
+        };
+        std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+        r.git(&r.main, &["add", "TASKS.md"]);
+        follow_fix(&r, "`git show main:TASKS.md > TASKS.md`");
+        let err = r.fails(&r.main, &["lint", "--staged"]);
+        assert!(
+            err.contains("has #2 as the files do not: `git -C ")
+                && !err.contains("the files hold too"),
+            "{err}"
+        );
+    }
+}
+
 #[test]
 fn a_row_staged_beside_a_missed_one_and_then_changed_is_named_and_no_diff_promised() {
     let r = missed_a_branch("behind-staged-row");
@@ -2427,9 +2457,21 @@ fn the_hook_refuses_a_missed_row_reworded_by_hand_until_it_is_settled() {
     );
 }
 
+/// The index has a marker of its own when an old copy is staged. Where a row is
+/// still to settle its range goes on from there; where it stands for nothing any
+/// more it goes, as a row the index has right would vouch for the rest.
 #[test]
-fn an_index_marker_older_than_the_files_keeps_its_start() {
-    let r = Repo::new("behind-older-marker");
+fn an_index_marker_older_than_the_files_keeps_its_start_only_while_it_stands() {
+    for (name, stands) in [
+        ("behind-older-marker", true),
+        ("behind-stale-marker", false),
+    ] {
+        index_marker_older_than_the_files(name, stands);
+    }
+}
+
+fn index_marker_older_than_the_files(name: &str, stands: bool) {
+    let r = Repo::new(name);
     r.ok(&r.main, &["add", "first", "branch:s/old"]);
     r.ok(&r.main, &["add", "second"]);
     let start = r.git(&r.main, &["rev-parse", "main"]);
@@ -2443,14 +2485,25 @@ fn an_index_marker_older_than_the_files_keeps_its_start() {
     // As if the index had missed the commit before, which it now has.
     let marker = r.main.join(".git/5w-missed-main");
     std::fs::write(&marker, format!("{start} {mid}\n")).unwrap();
-    let t = r.tasks().replace("## Done", "- [ ] #9 by hand\n\n## Done");
+    let mut t = r.tasks().replace("## Done", "- [ ] #9 by hand\n\n## Done");
+    if stands {
+        t = t.replace("!3", "!4");
+    }
     std::fs::write(r.main.join("TASKS.md"), t).unwrap();
     r.git(&r.main, &["add", "TASKS.md"]);
 
     let err = r.fails(&r.main, &["lint", "--staged"]);
     assert!(err.contains("it undoes main's #1 — "), "{err}");
     let text = std::fs::read_to_string(&marker).unwrap();
-    assert_eq!(text, format!("{start} {tip}\n"));
+    let from = if stands { &start } else { &mid };
+    assert_eq!(text, format!("{from} {tip}\n"));
+
+    // The files put right, their marker goes: the index's still tells.
+    follow_fix(&r, "`git show main:TASKS.md > TASKS.md`");
+    for _ in 0..2 {
+        let err = r.fails(&r.main, &["lint", "--staged"]);
+        assert!(err.contains("it undoes main's #1 — "), "{err}");
+    }
 }
 
 #[test]
