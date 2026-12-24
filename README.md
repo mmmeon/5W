@@ -1415,13 +1415,16 @@ a row's birth and its death, each task's review ref for the submits and rejectio
 (*Review on a ref*), so a clone that does not fetch `refs/5w/*` reports no review times. The refs
 are the only source: a submit or rejection written as a queue commit, as 5w did before review moved
 to refs, is not counted, so older history reports no review time for those rows. When git cannot
-read a review ref, `audit` goes on without any of them and says so (`reviews_unread` in `--json`);
-`ship` refuses then, `--force` aside, since a rejection may be missed. Replaying `TASKS.md` and
-`DONE.md` commit by commit gives the rest of each task's transitions and their dates. One `git log
--p` over the two files, along the trunk's first-parent line, rebuilds both files at every commit;
-rows are compared by id, so an archive is a move, and a hand edit counts the same as one `5w` made.
-Git runs a handful of times, not once per commit: on a queue of 815 tasks with 1,705 queue commits,
-348 of them by hand, `audit` takes 1.5 s, most of it linting those 348.
+read a review ref, or a shallow clone holds only the end of one, `audit` goes on without any of them
+and says so (`reviews_unread` in `--json`); `ship` refuses then, `--force` aside, since a rejection
+may be missed. Two gaps stay: rounds below a submit whose recorded commit a history rewrite changed,
+once those are on the trunk, and a review ref made a symbolic ref to nothing, which git passes over;
+5w writes neither. Replaying `TASKS.md` and `DONE.md` commit by commit gives the rest of each task's
+transitions and their dates. One `git log -p` over the two files, along the trunk's first-parent
+line, rebuilds both files at every commit; rows are compared by id, so an archive is a move, and a
+hand edit counts the same as one `5w` made. Git runs a handful of times, not once per commit: on a
+queue of 815 tasks with 1,705 queue commits, 348 of them by hand, `audit` takes 1.5 s, most of it
+linting those 348.
 
 `--since` narrows every section to what happened after a commit (the commits in `<rev>..<trunk>`)
 or a date (UTC); the state the window starts from is still read from the whole history. A

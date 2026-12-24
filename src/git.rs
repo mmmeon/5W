@@ -3828,6 +3828,17 @@ pub fn subject_opt(dir: &Path, commit: &str) -> Option<String> {
     )
 }
 
+/// The parents `commit` was written with, which a shallow clone's boundary hides
+/// from every walk.
+pub fn written_parents(dir: &Path, commit: &str) -> Res<Vec<String>> {
+    let text = git(dir, &["cat-file", "commit", commit])?;
+    Ok(text
+        .lines()
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.strip_prefix("parent ").map(str::to_string))
+        .collect())
+}
+
 /// Whether this clone's history is cut at a boundary.
 pub fn is_shallow(dir: &Path) -> bool {
     opt(dir, &["rev-parse", "--is-shallow-repository"]).as_deref() == Some("true")
