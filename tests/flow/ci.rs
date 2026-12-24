@@ -1243,7 +1243,7 @@ fn wt_commands_read_worktrees_settings_from_the_committed_trunk_config() {
     assert!(out.contains("a/x"), "{out}");
     let out = run(&["wt", "prune"]);
     assert!(
-        out.contains("remove a/x") && !out.contains("outside worktrees.root"),
+        out.contains("remove a/x") && !out.contains("outside the worktree root"),
         "{out}"
     );
     // and wt rm unlinks what the committed links file names.

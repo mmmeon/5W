@@ -155,9 +155,9 @@ While the file exists 5w is also *hardened*: the worktree settings that pick whe
 what it runs are read only from git config (the repository's own `.git/config`, which the owner
 keeps) — never from `.5w.toml`, which a branch landed with `ship --force` can change, nor from the
 links file in the checkout, which the caller edits. **From the moment the file exists until you set
-these keys, worktrees go in the default `../<repo>-wt`, nothing is linked and nothing is
-installed.** Before or right after creating it, run in the primary checkout, as your `.5w.toml` and
-links file had them:
+these keys, worktrees go in the default `../<repo>-wt` (or `$FIVEW_WT_ROOT`, which still wins when
+set), nothing is linked and nothing is installed.** Before or right after creating it, run in the
+primary checkout, as your `.5w.toml` and links file had them:
 
 ```sh
 git config 5w.worktreeRoot ../<repo>-wt       # was worktrees.root
@@ -167,18 +167,21 @@ git config --add 5w.link '<pattern>'          # once per line of .worktree-links
 ```
 
 Worktrees already made under another root keep working — git's own records locate them for `wt
-path`, `wt ls`, `wt rm` and `ship` — but `wt prune` keeps each as "outside worktrees.root" until
-`5w.worktreeRoot` names that root. The root, wherever it comes from (the default, `5w.worktreeRoot`,
-`$FIVEW_WT_ROOT`), must be a directory directly inside the repository's parent directory — `..`
-taken by name, then symlinks resolved — and not the repository itself; any other is refused in one
-line naming the fix, by `wt new` and `wt add` before the branch is made, and by `doctor` as a
-problem. `wt prune` then removes no worktree and keeps each such branch, saying why, but still
-removes branches that have none: it cannot tell which worktrees are 5w's without a root it trusts.
-A `.5w.toml` or links file that still sets one of these, with git config not setting it, gets one
-line (from `wt new`, `wt add`, `wt link`, `wt install`, and as a `doctor` note) naming the `git
-config` command — never the value the checkout holds. No 5w command writes these keys, `init` and
-`wt setup` included. Without the allowlist they are not read, and `.5w.toml` and the links file
-work as described below.
+path`, `wt ls`, `wt rm` and `ship` — but `wt prune` keeps each as "worktree outside the worktree
+root (the default)" — naming whichever key set the root — until `5w.worktreeRoot` names that root.
+The root, wherever it comes from (the default, `5w.worktreeRoot`, `$FIVEW_WT_ROOT`), must be a
+directory directly inside the repository's parent directory — `..` taken by name, then symlinks
+resolved — and not the repository itself; any other is refused in one line naming the fix, by `wt
+new` and `wt add` before the branch is made, and by `doctor` as a problem. `wt prune` then removes
+no worktree and keeps each such branch, saying why, but still removes branches that have none: it
+cannot tell which worktrees are 5w's without a root it trusts. It says so on stderr, and exits 1
+when it kept a worktree for that reason (`wt prune kept 1 worktree: worktree root …`), so a
+scheduled `5w wt prune --yes` notices; with no worktree kept, the run did all a trusted root would
+have, and exits 0 with the line as a warning. A `.5w.toml` or links file that still sets one of
+these, with git config not setting it, gets one line (from `wt new`, `wt add`, `wt link`, `wt
+install`, and as a `doctor` note) naming the `git config` command — never the value the checkout
+holds. No 5w command writes these keys, `init` and `wt setup` included. Without the allowlist they
+are not read, and `.5w.toml` and the links file work as described below.
 
 Hardened, the install also runs only where it cannot reach past a sandbox, or for a person. The
 command is yours, but it runs the worktree's own scripts (`package.json` scripts, `build.rs`), which
@@ -1290,26 +1293,28 @@ submitted again at the same commit, to correct who did it, from the first of the
 5w wt prune [--yes]       # list, then remove, branches and worktrees left with nothing in them
 ```
 
-Worktrees go in `worktrees.root` (default `../<repo>-wt`, or `$FIVEW_WT_ROOT`, ignored when empty); a relative root,
-from either, is read from the primary checkout whatever directory 5w runs in (a subdirectory, another
-worktree), and its `..` is resolved as written (symlinks are kept) so every path 5w prints is clean.
-`wt new` and `wt add` refuse a root that is `/` or leads through a symlink to nothing, before the
-branch is made. Hardened (an allowlist in `~/.config/5w/repos`, above), the root, the install
+Worktrees go in `worktrees.root` (default `../<repo>-wt`, or `$FIVEW_WT_ROOT`; an empty value of
+either counts as unset); a relative root, from either, is read from the primary checkout whatever
+directory 5w runs in (a subdirectory, another worktree), and its `..` is resolved as written
+(symlinks are kept) so every path 5w prints is clean. `wt new` and `wt add` refuse a root that is
+`/` or leads through a symlink to nothing or one that cannot be followed (a target in a directory 5w
+may not search), before the branch is made, and `doctor` reports such a root as a problem, with or
+without the allowlist. Hardened (an allowlist in `~/.config/5w/repos`, above), the root, the install
 command and the link list come from git config instead (`5w.worktreeRoot`, `5w.install`,
-`5w.installMarker`, `5w.link`) and the root must sit beside the repository. `.worktree-links`
-lists gitignored paths or globs to symlink in from the primary — `.env`, a dev database, large
-samples; the list itself is read only as a regular file (a symlink or FIFO in its place links
-nothing, with one line saying why). **Links are shared, not copied**; a branch that must change one copies it. Globs expand
-file by file so a directory with tracked content is never shadowed. A link is local by
+`5w.installMarker`, `5w.link`) and the root must sit beside the repository. `.worktree-links` lists
+gitignored paths or globs to symlink in from the primary — `.env`, a dev database, large samples;
+the list itself is read only as a regular file (a symlink or FIFO in its place links nothing, with
+one line saying why). **Links are shared, not copied**; a branch that must change one copies it.
+Globs expand file by file so a directory with tracked content is never shadowed. A link is local by
 definition, so `submit`, `ship` (even with `--force`) and `lint` over a range refuse a change that
-adds a symlink at a path `.worktree-links` lists (hardened: a `5w.link` pattern), or whose target is absolute and inside the
-primary checkout or the worktrees root: one line naming the first three paths and a count, and the
-fix (`git rm --cached <path>`, then add it to `.gitignore`). A relative symlink, or an absolute one
-pointing elsewhere, is untouched. `wt link` and `wt new` only warn when a path they link is not
-gitignored: refusing would block a worktree for a missing ignore rule, while the refusal at
-`submit` already stops the commit, and the warning arrives when the mistake becomes likely. `node_modules` is never linked;
-set `worktrees.install` (hardened: `git config 5w.install`, run only confined or at a terminal,
-above) to run a real install per worktree.
+adds a symlink at a path `.worktree-links` lists (hardened: a `5w.link` pattern), or whose target is
+absolute and inside the primary checkout or the worktrees root: one line naming the first three
+paths and a count, and the fix (`git rm --cached <path>`, then add it to `.gitignore`). A relative
+symlink, or an absolute one pointing elsewhere, is untouched. `wt link` and `wt new` only warn when
+a path they link is not gitignored: refusing would block a worktree for a missing ignore rule, while
+the refusal at `submit` already stops the commit, and the warning arrives when the mistake becomes
+likely. `node_modules` is never linked; set `worktrees.install` (hardened: `git config 5w.install`,
+run only confined or at a terminal, above) to run a real install per worktree.
 
 `wt link [<branch>|<path>]` and `wt install [<branch>|<path>]` act in a worktree: the one the branch
 has, the path named, or (with neither) the one holding the current directory. The destination must
@@ -1463,14 +1468,14 @@ cannot delete the branch after landing, it suggests `git update-ref -d refs/head
 `5w wt prune` lists the branches safe to drop, with their worktrees: no commits past the recorded
 parent (the trunk when none is recorded), no task in the queue or archive naming the branch — nor
 suggesting it: a task not closed keeps any `<area>/task-<id>`, which a worker creates long before
-submit records it, even after `5w set <id> area` changed the suggestion — and a worktree, if there is one, under `worktrees.root` that is clean, unlocked and
-holds no gitignored files ship would refuse to delete (`worktrees.disposable` exempt). The trunk,
-perennial branches and the primary checkout are never touched, nor the worktree you stand in, a
-branch a rebase or bisect is working on, or a branch another kept branch is stacked on. A branch
-that qualifies but for one of these is listed as kept, with the reason. `--yes` removes them — all
-checked before the first goes, each checked again just before it goes (its tip, a rebase or bisect,
-changes and ignored files; any difference stops the run), children before parents — with their
-git-town config keys.
+submit records it, even after `5w set <id> area` changed the suggestion — and a worktree, if there
+is one, under the worktree root that is clean, unlocked and holds no gitignored files ship would
+refuse to delete (`worktrees.disposable` exempt). The trunk, perennial branches and the primary
+checkout are never touched, nor the worktree you stand in, a branch a rebase or bisect is working
+on, or a branch another kept branch is stacked on. A branch that qualifies but for one of these is
+listed as kept, with the reason. `--yes` removes them — all checked before the first goes, each
+checked again just before it goes (its tip, a rebase or bisect, changes and ignored files; any
+difference stops the run), children before parents — with their git-town config keys.
 
 A branch's change copied into the trunk checkout and left uncommitted — a worker that edited the
 wrong directory, a patch applied to try it — blocks shipping that branch. `5w doctor` names each

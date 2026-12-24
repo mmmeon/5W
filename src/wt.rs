@@ -659,14 +659,14 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
     );
     let busy = busy_branches(repo)?;
     // Hardened, a root 5w refuses locates no worktree as 5w's: each is kept, and
-    // branches with none still go.
-    let root = match repo.wt_root_to_read() {
-        Ok(root) => Some(fs::canonicalize(&root).unwrap_or(root)),
-        Err(e) => {
-            println!("wt prune: {e} — no worktree is removed until it is fixed");
-            None
-        }
+    // branches with none still go. Said on stderr, failing the run if a worktree was
+    // kept for it, so a scheduled `prune --yes` notices.
+    let (root, refused) = match repo.wt_root_to_read() {
+        Ok(root) => (Some(fs::canonicalize(&root).unwrap_or(root)), None),
+        Err(e) => (None, Some(e)),
     };
+    let key = repo.wt_root_named().1.unwrap_or("the default");
+    const ROOT_REFUSED: &str = "the worktree root is refused";
     let wts = git::worktrees(p)?;
     let primary = fs::canonicalize(p).unwrap_or(p.clone());
     let cwd = fs::canonicalize(&repo.cwd).unwrap_or(repo.cwd.clone());
@@ -720,28 +720,28 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         if dir == primary {
             continue;
         }
-        let why = if root.is_none() {
-            "the worktree root is refused (above)".to_string()
-        } else if !root.as_ref().is_some_and(|r| dir.starts_with(r)) {
-            "worktree outside worktrees.root".to_string()
-        } else if w.held {
-            "worktree is locked or missing — `git worktree list`".to_string()
-        } else if cwd.starts_with(&dir) {
-            "you are in its worktree — run from elsewhere".to_string()
-        } else {
+        let why = match &root {
+            None => ROOT_REFUSED.to_string(),
+            Some(r) if !dir.starts_with(r) => {
+                format!("worktree outside the worktree root ({key})")
+            }
+            _ if w.held => "worktree is locked or missing — `git worktree list`".to_string(),
+            _ if cwd.starts_with(&dir) => {
+                "you are in its worktree — run from elsewhere".to_string()
+            }
             // What stops this worktree's removal alone (a mount inside it, a
             // directory that cannot be written) keeps this branch, not the run.
             // Asked only where `.git/worktrees` takes a write: a read-only
             // mount over it makes each worktree's own directory read-only too,
             // and that is the whole run's refusal (below), not every branch's.
-            worktree_blocker(repo, &w.path)
+            _ => worktree_blocker(repo, &w.path)
                 .or_else(|| {
                     worktrees_writable
                         .then(|| writable::removal_blocker(&w.path))
                         .flatten()
                         .map(|why| why.clause())
                 })
-                .unwrap_or_default()
+                .unwrap_or_default(),
         };
         if why.is_empty() {
             go.push((b.clone(), tip, Some(w.path.clone())));
@@ -766,6 +766,18 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         kept.push((b, format!("parent of {c}")));
     }
     kept.sort();
+    let held = kept.iter().filter(|k| k.1 == ROOT_REFUSED).count();
+    let finish = || match &refused {
+        Some(e) if held > 0 => Err(format!(
+            "wt prune kept {held} worktree{}: {e}",
+            if held == 1 { "" } else { "s" }
+        )),
+        Some(e) => {
+            eprintln!("wt prune: {e}");
+            Ok(())
+        }
+        None => Ok(()),
+    };
     // Children before their parents, so a stopped run never leaves a branch whose
     // recorded parent is gone.
     let mut ordered = Vec::with_capacity(go.len());
@@ -788,14 +800,14 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
     }
     if go.is_empty() {
         println!("wt prune: nothing to remove");
-        return Ok(());
+        return finish();
     }
     if !yes {
         println!(
             "wt prune: {} to remove — `5w wt prune --yes` removes them",
             go.len()
         );
-        return Ok(());
+        return finish();
     }
     // Only a branch with a worktree needs more than its refs; asked of each before
     // the first goes. What is its own was asked above: here, `.git/worktrees`.
@@ -831,7 +843,7 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         println!("removed {b} {}", at(w));
     }
     println!("wt prune: removed {} branch(es)", go.len());
-    Ok(())
+    finish()
 }
 
 /// Why a worktree may not be removed: changes git lists, or ignored files ship would
@@ -1197,7 +1209,10 @@ pub fn moved_note(repo: &Repo) -> Option<String> {
     let mut fixes = Vec::new();
     for (set, key, git_key, fix) in [
         (
-            repo.cfg.wt_root.is_some(),
+            repo.cfg
+                .wt_root
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty()),
             "worktrees.root",
             "5w.worktreeRoot",
             "git config 5w.worktreeRoot <dir>",

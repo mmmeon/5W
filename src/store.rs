@@ -332,6 +332,16 @@ fn resolve(p: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whether what stops `resolve` on `p` is a symlink to nothing, rather than one
+/// whose target cannot be reached (a loop, a directory not searchable).
+fn dangling(p: &Path) -> bool {
+    p.ancestors()
+        .find(|a| a.symlink_metadata().is_ok())
+        .is_some_and(|a| {
+            fs::canonicalize(a).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
 impl Repo {
     pub fn open() -> Res<Repo> {
         Repo::open_with(Broken::Refuse)
@@ -743,7 +753,8 @@ impl Repo {
     /// Hardened (`git::hardened`), the checkout's `worktrees.root` is not read — a branch
     /// landed with `ship --force` could move it.
     pub fn wt_root_named(&self) -> (PathBuf, Option<&'static str>) {
-        // An empty or blank value counts as unset: joined on, it would put worktrees in the primary.
+        // An empty or blank value, from any of the three, counts as unset: joined on, it
+        // would put worktrees in the primary.
         let set = |r: &str| !r.trim().is_empty();
         let (root, from) = match std::env::var_os("FIVEW_WT_ROOT") {
             Some(r) if set(&r.to_string_lossy()) => (self.primary.join(r), Some("FIVEW_WT_ROOT")),
@@ -752,7 +763,7 @@ impl Repo {
                     Some(r) => (self.primary.join(r), Some("5w.worktreeRoot")),
                     None => (self.default_wt_root(), None),
                 },
-                None => match &self.cfg.wt_root {
+                None => match self.cfg.wt_root.as_deref().filter(|r| set(r)) {
                     Some(r) => (self.primary.join(r), Some("worktrees.root")),
                     None => (self.default_wt_root(), None),
                 },
@@ -762,8 +773,8 @@ impl Repo {
     }
 
     /// The root `wt new` and `wt add` create worktrees under, refused in one line naming
-    /// the fix when it is `/`, or leads through a symlink to nothing (neither can hold a
-    /// worktree). Hardened, also unless it is a directory directly inside the repository's
+    /// the fix when it is `/`, or leads through a symlink to nothing or one that cannot be
+    /// followed (none can hold a worktree). Hardened, also unless it is a directory directly inside the repository's
     /// parent directory — `..` taken by name, then symlinks resolved — and not the
     /// repository itself. The refusal echoes the root, which comes from git config, the
     /// environment, or (not hardened) the checkout's own config.
@@ -772,7 +783,8 @@ impl Repo {
         let hardened = git::hardened().is_some();
         let parent = self.primary.parent().unwrap_or(&self.primary);
         let why = match resolve(&root) {
-            None => "leads through a symlink to nothing",
+            None if dangling(&root) => "leads through a symlink to nothing",
+            None => "leads through a symlink that cannot be followed",
             Some(real) if real.parent().is_none() => "is the filesystem root",
             Some(real) if hardened && real == self.primary => "is the repository itself",
             Some(real) if hardened && real.parent() != Some(parent) => {

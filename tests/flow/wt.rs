@@ -1332,6 +1332,51 @@ fn a_root_that_cannot_hold_a_worktree_is_refused_before_the_branch_is_made() {
 }
 
 #[test]
+fn a_root_through_a_symlink_that_cannot_be_followed_is_not_called_a_symlink_to_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("rootlocked");
+    let locked = r.root.join("locked");
+    std::fs::create_dir_all(locked.join("inside")).unwrap();
+    std::os::unix::fs::symlink(locked.join("inside"), r.root.join("lnk")).unwrap();
+    commit_worktrees_settings(&r, "root = \"../lnk\"");
+    let mode = |m: u32| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m));
+    mode(0o000).unwrap();
+    // Root reads a directory whatever its mode: the target is there to follow.
+    if std::fs::read_dir(locked.join("inside")).is_ok() {
+        mode(0o755).unwrap();
+        return;
+    }
+    let args = ["wt", "new", "core/x"];
+    let o = r.cli_with_relative_wt(&r.main, &args);
+    mode(0o755).unwrap();
+    let err = refusal(&o, &args);
+    assert!(
+        err.contains("leads through a symlink that cannot be followed")
+            && !err.contains("to nothing")
+            && err.contains("point worktrees.root in .5w.toml"),
+        "{err}"
+    );
+    assert!(
+        !r.git(&r.main, &["branch", "--list", "core/x"])
+            .contains("core/x")
+    );
+}
+
+#[test]
+fn an_empty_committed_root_counts_as_unset() {
+    let r = Repo::new("rootempty");
+    commit_worktrees_settings(&r, "root = \"\"");
+    let out = r.ok_with_relative_wt(&r.main, &["wt", "new", "core/x"]);
+    // The default beside the repository, not the primary checkout itself.
+    assert!(r.root.join("repo-wt/core-x").is_dir(), "{out}");
+    assert!(!r.main.join("core-x").exists(), "{out}");
+    // Hardened, an empty value is nothing to move into git config.
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    let out = r.ok_with_relative_wt(&r.main, &["doctor"]);
+    assert!(!out.contains("worktrees.root is not read while"), "{out}");
+}
+
+#[test]
 fn doctor_reports_a_worktree_root_wt_new_refuses() {
     let r = Repo::new("doctorroot");
     allowlist(&r, &[r.main.to_str().unwrap()]);
@@ -1360,10 +1405,20 @@ fn hardened_wt_prune_with_a_refused_root_keeps_worktrees_and_drops_the_rest() {
     let a = r.root.join("repo-wt/core-a");
     r.git(&r.main, &["branch", "core/b"]);
     r.git(&r.main, &["config", "5w.worktreeRoot", "../far/away"]);
-    let out = r.ok_with_relative_wt(&r.main, &["wt", "prune", "--yes"]);
+    let args = ["wt", "prune", "--yes"];
+    let o = r.cli_with_relative_wt(&r.main, &args);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    // A worktree kept for the root fails the run, on stderr, naming the fix.
+    let err = refusal(&o, &args);
     assert!(
-        out.contains("no worktree is removed until it is fixed")
-            && out.contains("kept core/a — the worktree root is refused"),
+        err.contains("wt prune kept 1 worktree: worktree root")
+            && err.contains("(5w.worktreeRoot)")
+            && err.contains("`git config 5w.worktreeRoot <dir>`"),
+        "{err}"
+    );
+    assert!(
+        out.contains("kept core/a — the worktree root is refused")
+            && !out.contains("worktree root /"),
         "{out}"
     );
     assert!(a.is_dir(), "{out}");
@@ -1374,6 +1429,39 @@ fn hardened_wt_prune_with_a_refused_root_keeps_worktrees_and_drops_the_rest() {
     assert!(
         !r.git(&r.main, &["branch", "--list", "core/b"])
             .contains("core/b"),
+        "{out}"
+    );
+    // With no worktree kept for it, the run succeeds and still says so on stderr.
+    r.git(&r.main, &["worktree", "remove", a.to_str().unwrap()]);
+    let o = r.cli_with_relative_wt(&r.main, &args);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(
+        err.starts_with("wt prune: worktree root") && err.contains("5w.worktreeRoot <dir>"),
+        "{err}"
+    );
+    assert!(
+        !r.git(&r.main, &["branch", "--list", "core/a"])
+            .contains("core/a")
+    );
+}
+
+#[test]
+fn wt_prune_names_the_key_that_set_the_root_a_worktree_is_outside() {
+    let r = Repo::new("prunekey");
+    r.ok_with_relative_wt(&r.main, &["wt", "new", "core/a"]);
+    // The environment's root, not the default the worktree was made under.
+    let out = r.ok(&r.main, &["wt", "prune"]);
+    assert!(
+        out.contains("kept core/a — worktree outside the worktree root (FIVEW_WT_ROOT)"),
+        "{out}"
+    );
+    // Hardened, the owner's git config.
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    r.git(&r.main, &["config", "5w.worktreeRoot", "../owner-wt"]);
+    let out = r.ok_with_relative_wt(&r.main, &["wt", "prune"]);
+    assert!(
+        out.contains("kept core/a — worktree outside the worktree root (5w.worktreeRoot)"),
         "{out}"
     );
 }
