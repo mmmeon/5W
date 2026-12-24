@@ -1585,9 +1585,10 @@ the path is an empty read-only file or `/dev/null` mounted over it, and for that
 file with no write bit on disk, which stays for as long as the sandboxed session runs, so git
 outside the sandbox finds its lock taken too. 5w tells the two apart. An empty `.git/config.lock`
 that nobody may write is the placeholder, since git's own lock is always writable by its owner: run
-the command once no sandboxed session runs in the repository, and do not remove the file, which a
-sandbox may be mounting over. Any other plain file there is git's: retry once it is gone, or remove
-it if it is stale, which it is only when no git process is running. `5w doctor` notes either. While
+the command once no sandboxed session runs in the repository, and do not remove the file before that,
+as a sandbox may be mounting over it; one still there then was left behind by a session that was
+killed, and can go. Any other plain file there is git's: retry once it is gone, or remove it if it is
+stale, which it is only when no git process is running. `5w doctor` notes either. While
 the config cannot be written the lineage is best-effort: `wt new` still makes the branch and its
 worktree, and `ship` still lands and deletes the branch (with `update-ref -d`, since `git branch -D`
 rewrites the config too). Each prints one note naming the `5w wt reparent` that records the missing
