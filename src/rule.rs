@@ -295,11 +295,10 @@ impl Grant {
             .collect()
     }
 
-    /// A commit among `new` that a task other than `id` was rejected at, and
-    /// that task: a stacked branch carries its parent's commits. Not once a
-    /// fix built on that commit was reviewed since and is in `new` too: a
-    /// review of the task without it, rewound or rebuilt, says nothing of it.
-    fn rejected_below(&self, p: &Path, id: u64, new: &[&str]) -> Res<Option<(u64, String)>> {
+    /// A commit among `new` that was submitted for, or rejected at, a task
+    /// other than `id`, and that task. A stacked branch carries its parent's
+    /// commits, and whether those are good is the parent's review to say.
+    fn others_work(&self, id: u64, new: &[&str]) -> Res<Option<(u64, String)>> {
         let Some(d) = self.held()? else {
             return Ok(None);
         };
@@ -308,18 +307,12 @@ impl Grant {
             let Some(other) = name.to_str().and_then(|n| n.parse::<u64>().ok()) else {
                 continue;
             };
-            if other == id {
-                continue;
-            }
-            let all = self.read(other)?;
-            let here = |r: &Record, what: &str| r.what == what && new.contains(&r.at.as_str());
-            for (i, r) in all.iter().enumerate().filter(|(_, r)| here(r, "rejected")) {
-                let fixed = all[i + 1..].iter().any(|v| {
-                    here(v, "reviewed") && v.at != r.at && git::is_ancestor(p, &r.at, &v.at)
-                });
-                if !fixed {
-                    return Ok(Some((other, r.at.clone())));
-                }
+            if other != id
+                && let Some(r) = self.read(other)?.into_iter().find(|r| {
+                    matches!(r.what.as_str(), "submit" | "rejected") && new.contains(&r.at.as_str())
+                })
+            {
+                return Ok(Some((other, r.at)));
             }
         }
         Ok(None)
@@ -507,10 +500,11 @@ fn evidence(repo: &Repo, g: &Grant, id: u64) -> Res<(String, String)> {
     }
     let new = git::rev_list(&repo.primary, &format!("{base}..{tip}"))?;
     let new: Vec<&str> = new.lines().collect();
-    if let Some((by, at)) = g.rejected_below(&repo.primary, id, &new)? {
+    if let Some((by, at)) = g.others_work(id, &new)? {
         bail!(
-            "{b} holds {}, which #{by} was rejected at; #{by}'s fix is reviewed first",
-            short(&at)
+            "{b} holds {} of #{by}; land #{by} first, then rebase {b} onto {} and submit it again",
+            short(&at),
+            repo.trunk
         );
     }
     let all = g.read(id)?;

@@ -430,42 +430,40 @@ fn a_reject_that_cannot_be_recorded_is_refused() {
 }
 
 #[test]
-fn a_rejected_parent_does_not_land_through_its_child() {
+fn another_tasks_commits_do_not_land_through_a_stacked_branch() {
     if !testable() {
         return;
     }
     let (r, w) = submitted("rule-stack", PASS, "");
-    let below = tip(&r);
-    r.commit_in(&w, "bad", "1\n");
-    ok(&r, "author", &["submit", "1", "f/x"]);
     r.ok(&r.main, &["add", "the child"]);
     r.git(&w, &["branch", "f/y", "f/x"]);
     r.ok(&r.main, &["wt", "add", "f/y"]);
-    r.commit_in(&r.wt("f/y"), "child", "1\n");
-    ok(&r, "author", &["submit", "2", "f/y"]);
-    let at = r.git(&r.main, &["rev-parse", "f/y"]);
-    ok(&r, "y", &["reviewed", "2", "--at", &at]);
-    ok(&r, "x", &["accept", "--by-rule", "2", "--dry-run"]);
-    ok(&r, "y", &["reject", "1", "no"]);
+    let y = r.wt("f/y");
+    r.commit_in(&y, "child", "1\n");
+    let submit = || {
+        ok(&r, "author", &["submit", "2", "f/y"]);
+        let at = r.git(&y, &["rev-parse", "HEAD"]);
+        ok(&r, "y", &["reviewed", "2", "--at", &at]);
+    };
+    submit();
     let child = &["accept", "--by-rule", "2"];
-    no(&r, "x", child, "which #1 was rejected at");
-    // #1 without the rejected commit is good; the child still holds it.
-    let bad = tip(&r);
-    r.git(&w, &["reset", "-q", "--hard", &below]);
+    no(&r, "x", child, "of #1; land #1 first");
+    // Whatever becomes of #1 later: more commits, a rejection of those.
+    r.commit_in(&w, "more", "1\n");
     ok(&r, "author", &["submit", "1", "f/x"]);
-    ok(&r, "y", &["reviewed", "1", "--at", &below]);
-    no(&r, "x", child, "which #1 was rejected at");
-    // A reviewed fix on top of it, in the child as well, clears it.
-    r.git(&w, &["reset", "-q", "--hard", &bad]);
+    ok(&r, "y", &["reject", "1", "no"]);
+    no(&r, "x", child, "of #1; land #1 first");
+    // #1 lands, the child is rebased and read again.
     r.commit_in(&w, "fix", "1\n");
     ok(&r, "author", &["submit", "1", "f/x"]);
     ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
-    let y = r.wt("f/y");
-    r.git(&y, &["rebase", "-q", "f/x"]);
-    ok(&r, "author", &["submit", "2", "f/y"]);
-    let at = r.git(&y, &["rev-parse", "HEAD"]);
-    ok(&r, "y", &["reviewed", "2", "--at", &at]);
-    ok(&r, "x", &["accept", "--by-rule", "2", "--dry-run"]);
+    let old = r.git(&y, &["rev-parse", "HEAD~1"]);
+    ok(&r, "x", BY_RULE);
+    no(&r, "x", child, "land #1 first");
+    r.git(&y, &["rebase", "-q", "--onto", "main", &old]);
+    submit();
+    ok(&r, "x", child);
+    assert!(r.main.join("child").exists() && r.main.join("fix").exists());
 }
 
 #[test]

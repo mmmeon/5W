@@ -25,7 +25,7 @@ or `TASKS.md` field. And in the second case nothing owned by the user is evidenc
 | Someone reviewed this commit and accepts it | a line `5w reviewed` wrote in the grant's `records` directory, naming the full commit | no: it cannot write there, only through 5w | yes: it can write the file |
 | The reviewer is not the author | the session id in 5w's own environment at submit and at review, both in the records. Every session that ever submitted the task counts as an author | only by using a second session (below) | yes |
 | The merged result passes | 5w merges, checks the merge out whole under `records` and runs the grant's `check` on it, now; then lands only that content | no, if `check` is a jail (below) | yes: it can edit the checkout while the check runs |
-| Nobody rejected it | a `rejected` record for the tip refuses, as does another task's for a commit under it with no reviewed fix; `5w reject` fails if the grant names the repository and it cannot write one | no | yes |
+| Nobody rejected it | a `rejected` record for the tip refuses, as does a commit under it that was submitted for another task; `5w reject` fails if the grant names the repository and it cannot write one | no | yes |
 | Nothing else lands with it | the landed commit's files are compared with the checked ones, the queue files aside | no | no |
 
 **In a repository whose sessions are not sandboxed, the rule stops mistakes, not a session that sets
@@ -57,6 +57,9 @@ over the real ones.
   count. That is on purpose, and it excludes the usual practice (below).
 - **The check is only as good as the tests, and the branch can change the tests.** That is what the
   review is for. `owner_paths` keeps named files for the owner.
+- **A rejection is of a commit, not of what it holds.** The same change copied or rebased into
+  another task's branch is a new commit. The review of that branch, whose diff shows it, is what
+  stops it.
 - **A submit made before the grant has no session on record.** Submitting again at the same commit
   records one, and whoever does that stands as the author.
 - **`by:rule` in `TASKS.md`** is text in a file sessions edit. The `landed` line is the proof.
