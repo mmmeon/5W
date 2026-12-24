@@ -65,7 +65,7 @@ fn split_refuses_a_title_that_would_make_a_field_of_prose() {
         let tasks = r.tasks();
         let err = r.refuses(&r.main, &["split"]);
         assert!(
-            err.contains("#1 ") && err.contains(&format!("{word:?}")) && err.contains("reword"),
+            err.contains("#1 ") && err.contains(&format!("{word:?}")) && err.contains("and commit"),
             "{err}"
         );
         assert_eq!(err.trim().lines().count(), 1, "{err}");
@@ -81,18 +81,27 @@ fn split_refuses_a_title_that_would_make_a_field_of_prose() {
     }
 }
 
-/// A closed row cannot be reworded as it stands, so the refusal says to open it.
+/// A closed row is not reworded, and opening it would drop how it was closed: the
+/// refusal names the split that passes it by.
 #[test]
-fn split_all_says_to_open_a_closed_row_it_refuses() {
+fn split_all_names_the_split_that_leaves_a_closed_row_it_refuses() {
     let r = Repo::new("splitclosed");
     commit_rows(
         &r,
-        &format!("- [x] #1 this one waited on needs:#99; {CUT_TAIL}\n"),
+        &format!(
+            "- [x] #1 this one waited on needs:#99; {CUT_TAIL}\n- [ ] #2 an open one; {CUT_TAIL}\n"
+        ),
     );
     let tasks = r.tasks();
     let err = r.refuses(&r.main, &["split", "--all"]);
-    assert!(err.contains("#1 ") && err.contains("5w open 1"), "{err}");
+    assert!(
+        err.contains("#1 ") && err.contains("split` without --all") && !err.contains("open 1"),
+        "{err}"
+    );
     assert_eq!(r.tasks(), tasks);
+    r.ok(&r.main, &["split"]);
+    assert!(r.line(1).contains(CUT_TAIL), "{}", r.tasks());
+    assert!(!r.line(2).contains(CUT_TAIL), "{}", r.tasks());
 }
 
 /// A field of the row's own comes after the title, so the same word before it

@@ -1187,8 +1187,7 @@ The queue is read by agents, so every read is priced in tokens.
   text whose split would leave a word in the title that reads as a field (`needs:#9;` cut at its
   `;`); `split` lets one through where the row's own field of that kind follows it, and when it
   refuses a row it splits none. Lists print titles; `show`, `next` and `delegate` print bodies.
-  `5w set <id> body <text|->`
-  rewrites one whole — `-` reads stdin as `add --body` does — in a commit like any other re-field,
+  `5w set <id> body <text|->` rewrites one whole — `-` reads stdin as `add --body` does — in a commit like any other re-field,
   refusing a closed row. `5w set <id> body --append <text|->` adds lines after the body the row has,
   so adding a sentence needs no read of it first: an agent that read a body with `show --json`,
   rebuilt it in the shell and wrote it back once got an empty value from a failed read and wiped the

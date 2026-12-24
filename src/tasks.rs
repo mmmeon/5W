@@ -3123,14 +3123,17 @@ fn split(repo: &Repo, args: &[String]) -> Res<()> {
                 // A copy that lacks the task (not yet committed) is left alone.
                 if f.queue.block(id).is_some() {
                     f.queue.split_title(id, max, |state, w| {
-                        // A closed row is reworded only once it is open again.
-                        let reopen = match state {
-                            State::Done => format!("`{} open {id}`, then ", repo.cfg.cmd_tasks),
-                            _ => String::new(),
+                        // A closed row is not reworded: opening it again would
+                        // drop how it was closed.
+                        let fix = match state {
+                            State::Done => format!(
+                                "it is closed, so leave it: `{} split` without --all",
+                                repo.cfg.cmd_tasks
+                            ),
+                            _ => format!("reword it in {} and commit", repo.cfg.file),
                         };
                         format!(
-                            "splitting #{id} would leave {w:?} in its title, which reads as a field — {reopen}reword it in {}; nothing split",
-                            repo.cfg.file
+                            "splitting #{id} would leave {w:?} in its title, which reads as a field — {fix}; nothing split"
                         )
                     })?;
                 }
