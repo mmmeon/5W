@@ -1830,8 +1830,14 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     }
     for remote in review::unfetched_remotes(repo) {
         notes.push(format!(
-            "{remote} is not fetched for review refs, so submitted work reads open here — `git config --add {} \"+refs/5w/*:refs/5w/*\"`",
-            shell_word(&format!("remote.{remote}.fetch"))
+            "{remote} is not fetched for review refs, so submitted work reads open here — {}",
+            crate::writable::config_fix(
+                repo,
+                &format!(
+                    "git config --add {} \"+refs/5w/*:refs/5w/*\"",
+                    shell_word(&format!("remote.{remote}.fetch"))
+                )
+            )
         ));
     }
     notes.extend(behind_note);

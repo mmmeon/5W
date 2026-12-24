@@ -679,9 +679,15 @@ pub fn stack_notes(repo: &Repo) -> Vec<String> {
             .max_by_key(|&o| (reach(tips[o]).len(), std::cmp::Reverse(o)));
         if let Some(o) = nearest {
             notes.push(format!(
-                "{b} holds {o}'s unshipped commits but records {trunk} as its parent — `git config {} {}`",
-                shell_word(&format!("git-town-branch.{b}.parent")),
-                shell_word(o)
+                "{b} holds {o}'s unshipped commits but records {trunk} as its parent — {}",
+                crate::writable::config_fix(
+                    repo,
+                    &format!(
+                        "git config {} {}",
+                        shell_word(&format!("git-town-branch.{b}.parent")),
+                        shell_word(o)
+                    )
+                )
             ));
         }
     }
