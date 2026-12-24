@@ -1201,7 +1201,8 @@ The queue is read by agents, so every read is priced in tokens.
   id is the first token of a heading's text without its marker or trailing dot, so `§17`, `#17` and
   `17.` all match `## 17. Faces`, and `#1183` matches `## #1183 — …`; a dotted id (`17.2`) matches
   its own heading. The brief resolves each section against the doc — the task's worktree copy if
-  there is one, else the checkout's — and prints its heading and lines, `refs: PLAN.md §17 "17.
+  there is one, else the checkout's (in a bare repository, here and wherever briefs and `doctor`
+  read a cited document: as the trunk's tip commits it) — and prints its heading and lines, `refs: PLAN.md §17 "17.
   Faces" (lines 4410–4630)`; the text is there because lines drift. A section runs from its heading
   to the line before the next heading of the same or a higher level, or the file's end, so §17
   holds §17.1 and §17.2 stops at §17.3. Only ATX headings (`## 17. Faces`) outside code fences
@@ -1354,7 +1355,8 @@ submitted again at the same commit, to correct who did it, from the first of the
 ```
 
 Worktrees go in `worktrees.root` (default `../<repo>-wt`, or `$FIVEW_WT_ROOT`; an empty value of
-either counts as unset); a relative root, from either, is read from the primary checkout whatever
+either counts as unset; `<repo>` is the name of the repository's directory, a bare one's own, so
+`hub/.git-wt` for `hub/.git`); a relative root, from either, is read from the primary checkout whatever
 directory 5w runs in (a subdirectory, another worktree), and its `..` is resolved as written
 (symlinks are kept) so every path 5w prints is clean. `wt new` and `wt add` refuse a root that is
 `/` or leads through a symlink to nothing or one that cannot be followed (a target in a directory 5w

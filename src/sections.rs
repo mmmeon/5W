@@ -103,19 +103,18 @@ pub fn find<'a>(hs: &'a [Heading], tok: &str) -> Option<&'a Heading> {
     all(hs, tok).into_iter().next()
 }
 
-/// A citation (`file §a §b`, `file` read in the checkout `root`) as a brief
+/// A citation (`file §a §b`, `hs` the headings of `file`) as a brief
 /// prints it: each section with its heading and lines, or `— no such section`.
 /// The heading text is there because lines drift.
-pub fn describe(root: &Path, cite: &str) -> String {
+pub fn describe(hs: &[Heading], cite: &str) -> String {
     let mut words = cite.split(' ');
     let mut out = words.next().unwrap_or_default().to_string();
-    let hs = load(root, &out).unwrap_or_default();
     for s in words {
-        match all(&hs, s)[..] {
+        match all(hs, s)[..] {
             [] => out += &format!(" {s} — no such section"),
             [h] => out += &format!(" {s} \"{}\" (lines {}–{})", h.text, h.line, h.end),
             [h, ..] => {
-                let k = all(&hs, s).len();
+                let k = all(hs, s).len();
                 out += &format!(
                     " {s} \"{}\" (lines {}–{}; {k} headings share {s})",
                     h.text, h.line, h.end
@@ -126,11 +125,10 @@ pub fn describe(root: &Path, cite: &str) -> String {
     out
 }
 
-/// The sections of a citation that resolve to no heading in its doc in `root`.
-pub fn unresolved<'a>(root: &Path, cite: &'a str) -> Vec<&'a str> {
-    let hs = load(root, cite.split(' ').next().unwrap_or_default()).unwrap_or_default();
+/// The sections of a citation that resolve to no heading in `hs`, its doc's.
+pub fn unresolved<'a>(hs: &[Heading], cite: &'a str) -> Vec<&'a str> {
     cite.split(' ')
         .skip(1)
-        .filter(|s| find(&hs, s).is_none())
+        .filter(|s| find(hs, s).is_none())
         .collect()
 }
