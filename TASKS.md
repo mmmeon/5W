@@ -228,6 +228,12 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   5w checks the evidence itself. The row says it landed by rule. Easy to reverse. No grant: refuse, naming how the owner makes one.
   Design note first (docs/accept-by-rule.md): how each piece of evidence is proved, and what a session could still forge.
   Who may be granted what is the owner's: listed in the note, not settled.
+  Built 2026-12-24 on ship/task-232 (3382e12). Design note: docs/accept-by-rule.md; README "Accepting by rule". Commands: grant (prints the file, the owner installs it as root), reviewed, accept --by-rule [--dry-run], pending. Lint and full suite on desktop at 3382e12: PASS, 526 tests.
+  Reviewed in five rounds by two reviewers. Last verdict approve with nits at c765295; 3382e12 changes one refusal text and the note, and is not reviewed. Merges without conflict with each of the 17 and #233; not built together with them.
+  Not tried: a real root-owned /etc/5w/grants, a release build, pud as the check, a real sandbox.
+  Taken on recommendation, owner can reverse: decision and manual rows, .5w.toml and gate_trunk repositories stay the owner's; a branch holding another task's commits waits for that task; a grant counts only with ~/.config/5w/repos; a review is good for one landing.
+  Owner's questions: 1 which repositories, and this one while its sandbox is off? 2 does a review by the author's own subagent count (as built no, so today's reviews do not)? 3 which sessions may review? 4 which paths stay the owner's? 5 who may run --by-rule? 6 should 5w start the reviewer itself?
+  Limits: without a sandbox a session can write the records; the check must be a jail; rejected work copied or rebased into another branch is a new commit, for that branch's review to catch.
 - [ ] #233 Tests that time out on a FIFO leave 5w's git child behind, and it keeps a cargo slot for hours @tests !2 needs:207
   2026-12-24: two git children of hard-fifo-HEAD and hard-hidden-fifo-alternates-true (tests/flow/commit.rs on vcs/task-207) sat in open() of a deleted FIFO for four hours, parent 1. Each had inherited fd 10, a lock on /run/user/1000/cargo-slots/1 and /2 from the cargo wrapper, so every cargo on the laptop waited.
   Cause: Repo::cli_within (tests/flow/common.rs) kills 5w alone when time is up; the git it started lives on. That happens when 5w does hang, so when a test is run against code without its fix. tests/flow/config.rs and wt.rs each hold a copy of the same kill.
