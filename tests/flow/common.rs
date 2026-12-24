@@ -1268,7 +1268,11 @@ impl Releases {
     }
 
     pub fn asset() -> String {
-        format!("5w-{FAKE}-{}-unknown-linux-musl", std::env::consts::ARCH)
+        let system = match cfg!(target_os = "macos") {
+            true => "apple-darwin",
+            false => "unknown-linux-musl",
+        };
+        format!("5w-{FAKE}-{}-{system}", std::env::consts::ARCH)
     }
 
     pub fn dir(&self) -> PathBuf {
@@ -1452,6 +1456,14 @@ impl Drop for ReadOnly {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
     }
+}
+
+/// The trunk checkout read-only as a sandbox mounts it, `.git` left writable.
+pub fn sandboxed(r: &Repo) -> [ReadOnly; 2] {
+    [
+        ReadOnly::new(r.main.join("TASKS.md")),
+        ReadOnly::new(r.main.clone()),
+    ]
 }
 
 /// A repository at `dir` whose `core.fsmonitor` touches the returned marker:

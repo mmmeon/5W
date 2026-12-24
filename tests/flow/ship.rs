@@ -1604,6 +1604,140 @@ fn a_squashed_ship_closes_the_row_in_its_landing_and_costs_the_trunk_one_commit(
     );
 }
 
+/// A landing that closes its row first catches up a queue that missed an edit;
+/// an archive that did, or another change there, stops it before that. The
+/// refusal names the fix: a commit of the old files would undo the edit (#238).
+#[test]
+fn ship_over_a_checkout_left_behind_catches_it_up_or_names_the_fix_and_not_a_commit() {
+    for archive in [false, true] {
+        let r = Repo::new("ship-behind");
+        r.commit_in(&r.main, "g", "a\n");
+        r.ok(&r.main, &["add", "zero"]);
+        r.ok(&r.main, &["done", "1", "--self"]);
+        r.ok(&r.main, &["archive"]);
+        r.ok(&r.main, &["add", "one"]);
+        r.ok(&r.main, &["add", "closed"]);
+        r.ok(&r.main, &["done", "3", "--self"]);
+        r.ok(&r.main, &["wt", "new", "feat/x"]);
+        let wt = r.wt("feat/x");
+        r.commit_in(&wt, "f", "a\n");
+        r.ok(&wt, &["submit", "2", "feat/x"]);
+        {
+            let _done = ReadOnly::new(r.main.join("DONE.md"));
+            let _ro = sandboxed(&r);
+            match archive {
+                true => r.lands_behind(&r.main, &["archive"]),
+                false => r.lands_behind(&r.main, &["add", "peer"]),
+            };
+        }
+        let files = match archive {
+            true => "TASKS.md and DONE.md are behind main in ",
+            false => "TASKS.md is behind main in ",
+        };
+        let head = r.git(&r.main, &["rev-parse", "main"]);
+        if archive {
+            let err = r.refuses(&r.main, &["ship", "--squash", "feat/x"]);
+            assert!(
+                err.contains(files) && err.contains("; do not commit it there"),
+                "{err}"
+            );
+            assert!(!err.contains("commit or stash"), "{err}");
+        }
+        // Beside a change that is to be committed, the queue still is not.
+        std::fs::write(r.main.join("g"), "b\n").unwrap();
+        let both = r.refuses(&r.main, &["ship", "--squash", "feat/x"]);
+        assert!(
+            both.contains("commit or stash those outside the queue") && both.contains(files),
+            "{both}"
+        );
+        r.git(&r.main, &["checkout", "-q", "--", "g"]);
+        assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
+
+        if archive {
+            follow_fix(&r, &both);
+            assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+        }
+        let out = r.ok(&r.main, &["ship", "--squash", "feat/x"]);
+        assert!(out.contains("closed in the landing"), "{out}");
+        assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+        let main = |f: &str| r.git(&r.main, &["show", &format!("main:{f}")]);
+        match archive {
+            true => assert!(main("DONE.md").contains("#3 closed")),
+            false => assert!(main("TASKS.md").contains("#4 peer")),
+        }
+    }
+}
+
+/// A row edited by hand that a missed commit changed too: settled, it reads as
+/// neither side had it, so the way on is a commit, and ship says so (#238).
+#[test]
+fn ship_over_a_row_in_conflict_says_to_settle_and_commit_it_and_then_lands() {
+    let r = Repo::new("ship-conflict");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["add", "peer"]);
+    r.ok(&r.main, &["hook", "install"]);
+    r.ok(&r.main, &["wt", "new", "feat/x"]);
+    let wt = r.wt("feat/x");
+    r.commit_in(&wt, "f", "a\n");
+    r.ok(&wt, &["submit", "1", "feat/x"]);
+    {
+        let _ro = sandboxed(&r);
+        r.lands_behind(&r.main, &["set", "2", "level", "3"]);
+    }
+    let p = r.main.join("TASKS.md");
+    let t = r.tasks().replace("#2 peer", "#2 peer, reworded");
+    std::fs::write(&p, t).unwrap();
+    let main = |f: &str| r.git(&r.main, &["show", &format!("main:{f}")]);
+    let settled = main("TASKS.md").replace("#2 peer", "#2 peer, reworded") + "\n";
+
+    // Settled in the file, and not yet committed, it is told the same.
+    for _ in 0..2 {
+        let err = r.fails(&r.main, &["ship", "--squash", "feat/x"]);
+        assert!(
+            err.contains("would be overwritten by merge")
+                && err.contains("settle #2 by hand")
+                && err.contains("commit that, then ship again")
+                && !err.contains("do not commit")
+                && !err.contains("commit your changes"),
+            "{err}"
+        );
+        std::fs::write(&p, &settled).unwrap();
+    }
+    r.git(&r.main, &["commit", "-qam", "chore(tasks): set #2 title"]);
+    let out = r.ok(&r.main, &["ship", "--squash", "feat/x"]);
+    assert!(out.contains("closed in the landing"), "{out}");
+    let line = r.line(2);
+    assert!(
+        line.contains("#2 peer, reworded") && line.contains("!3"),
+        "{line}"
+    );
+    assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+}
+
+/// Git's reason need not name the queue: an untracked file in the way is said,
+/// and the checkout's lag beside it, on one line (#238).
+#[test]
+fn ship_keeps_gits_reason_beside_the_fix_for_a_checkout_left_behind() {
+    let r = Repo::new("ship-behind-untracked");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "feat/x"]);
+    let wt = r.wt("feat/x");
+    r.commit_in(&wt, "f", "a\n");
+    r.ok(&wt, &["submit", "1", "feat/x"]);
+    {
+        let _ro = sandboxed(&r);
+        r.lands_behind(&r.main, &["add", "peer"]);
+    }
+    std::fs::write(r.main.join("f"), "mine\n").unwrap();
+    let err = r.refuses(&r.main, &["ship", "--ff", "feat/x"]);
+    assert!(
+        err.contains("untracked working tree files would be overwritten")
+            && err.contains("TASKS.md is behind main in ")
+            && err.contains("; do not commit it there"),
+        "{err}"
+    );
+}
+
 /// #138: squash is the default, so the one-commit shape is what typing nothing
 /// gets — for a one-commit branch too, whose landing is rebuilt with the close
 /// in it. `--ff` keeps the branch's own commits, and the close after them.

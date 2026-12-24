@@ -761,8 +761,16 @@ fn releases_url() -> String {
         .unwrap_or_else(|| RELEASES.to_string())
 }
 
+/// How an asset's name ends, after the architecture: the systems a release is for.
+const LINUX: &str = "-unknown-linux-musl";
+const MACOS: &str = "-apple-darwin";
+
 fn asset_name(version: &str) -> String {
-    format!("5w-{version}-{}-unknown-linux-musl", std::env::consts::ARCH)
+    let system = match cfg!(target_os = "macos") {
+        true => MACOS,
+        false => LINUX,
+    };
+    format!("5w-{version}-{}{system}", std::env::consts::ARCH)
 }
 
 /// Fail with one line if a tool is not on PATH.
@@ -853,10 +861,11 @@ impl Drop for Scratch {
 }
 
 /// SHA256SUMS exactly as ci/release.sh writes it: one or more lines of
-/// `<64 lowercase hex>  5w-<x.y.z>-<arch>-unknown-linux-musl`, each ending in a
-/// newline, one version throughout, no name twice. Anything else — a blank
-/// line, another kind of line, a path — refuses the whole file, so a signed
-/// text that merely contains such a line (a commit, say) is not a release.
+/// `<64 lowercase hex>  5w-<x.y.z>-<arch>-unknown-linux-musl`, or
+/// `-apple-darwin` for macOS, each ending in a newline, one version throughout,
+/// no name twice. Anything else — a blank line, another kind of line, a path —
+/// refuses the whole file, so a signed text that merely contains such a line (a
+/// commit, say) is not a release.
 /// Returns the version and the (name, hash) pairs.
 fn parse_sums(text: &str) -> Option<(String, Vec<(String, String)>)> {
     let body = text.strip_suffix('\n')?;
@@ -871,7 +880,9 @@ fn parse_sums(text: &str) -> Option<(String, Vec<(String, String)>)> {
         let (v, target) = rest.split_once('-')?;
         let canonical =
             v.bytes().all(|b| b.is_ascii_digit() || b == b'.') && parse_version(v).is_some();
-        let arch = target.strip_suffix("-unknown-linux-musl")?;
+        let arch = [LINUX, MACOS]
+            .into_iter()
+            .find_map(|s| target.strip_suffix(s))?;
         let arch_ok = !arch.is_empty()
             && arch
                 .bytes()
@@ -969,8 +980,8 @@ pub fn self_update(args: &[String]) -> Res<()> {
             a => bail!("unexpected {a:?} (5w self-update --help)"),
         }
     }
-    if std::env::consts::OS != "linux" {
-        bail!("self-update installs Linux binaries; get 5w by hand: {RELEASES}");
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        bail!("self-update installs Linux and macOS binaries; get 5w by hand: {RELEASES}");
     }
     need("curl", "self-update")?;
     need("gpg", "self-update")?;
@@ -1006,7 +1017,10 @@ pub fn self_update(args: &[String]) -> Res<()> {
         v
     };
 
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
+    // macOS names a symlink it was run through: the binary is replaced, not the link.
+    let exe = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("cannot find this binary: {e}"))?;
     let base = format!("{}/download/v{target}", releases_url());
     let asset = asset_name(&target);
     let sums = tmp.0.join("SHA256SUMS");
@@ -1019,7 +1033,9 @@ pub fn self_update(args: &[String]) -> Res<()> {
         bail!("release v{target} has no SHA256SUMS.asc (not signed yet); nothing installed");
     }
     if !fetch(&format!("{base}/{asset}"), &bin, BINARY)? {
-        bail!("release v{target} has no {asset}; nothing installed");
+        bail!(
+            "release v{target} has no {asset}; nothing installed — get or build 5w by hand: {RELEASES}"
+        );
     }
 
     verify_signature(&tmp.0, &trust, &sums, &sig)
