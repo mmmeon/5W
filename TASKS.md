@@ -132,6 +132,10 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   (b) core.hooksPath inside the checkout: the hooks folder swapped for a link after judge(); the script lands in the linked folder over an existing pre-commit (reproduced with a delay).
   Fix: (a) refuse when the link's resolved target lies in a checkout; (b) open the folder once and work relative to that handle, as #202 does for links. See also #184.
   Acceptance: (a) as a test, failing without the fix; the outside file is not created.
+- [ ] #240 A review log that git fails to read counts as no rejection, and ship goes on @ship !3 needs:231 from:#231
+  From the review of #231, 2026-12-24, by reading; on main before it. all_logs() in src/review.rs gives an empty map (or, for the second read of #231, the short one) when a git call fails, and rejected_and_moved() in src/ship.rs then sees no rejection. With require_task off, ship goes on as "no task references"; with it on, ship refuses anyway. The other readers fail closed: submit, reject, accept --by-rule and lint.
+  Fix: all_logs returns Res; ship refuses on an error, naming the ref it could not read; audit keeps going and says so.
+  Acceptance: a test with a review ref whose commit object is missing; the ship is refused, the trunk unchanged; fails without the fix.
 
 ## Done
 
