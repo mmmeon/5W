@@ -1839,12 +1839,12 @@ pub fn say_placeholders(n: usize) -> Option<String> {
 }
 
 /// Any change at all, untracked files included, except an untracked path that is a
-/// sandbox's `placeholder`, or a device, FIFO or socket: git can never record one of
-/// those. A sandbox mounts `/dev/null` over stub paths (`.mcp.json`, `.bashrc`, …) for the life of a command; the
-/// directory lists each as a file, so git reports it untracked. A submodule
-/// counts by the commit it has checked out, not by what is uncommitted in it:
-/// looking inside one has git run itself there, in whatever repository that
-/// `.git` names (`submodules` looks inside them safely).
+/// sandbox's `placeholder`, or a device, FIFO or socket: git can never record one
+/// of those. A sandbox mounts `/dev/null` over stub paths (`.mcp.json`, `.bashrc`,
+/// …) for the life of a command; the directory lists each as a file, so git reports
+/// it untracked. A submodule counts by the commit it has checked out, not by what
+/// is uncommitted in it: looking inside one has git run itself there, in whatever
+/// repository that `.git` names (`submodules` looks inside them safely).
 pub fn dirty(dir: &Path) -> Res<bool> {
     let args = [
         "status",

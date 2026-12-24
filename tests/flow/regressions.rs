@@ -317,10 +317,18 @@ fn sandbox_placeholders_stop_no_submit_ship_or_removal_and_are_counted() {
 #[test]
 fn sandbox_placeholders_stay_out_of_commit_all_and_a_rebase_they_block_says_so() {
     let (r, wt) = ignoring_claude("placeholdercommit");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
     placeholder(wt.join(".bashrc"));
     placeholder(wt.join("a b/.zshrc"));
-    let err = r.refuses(&wt, &["commit", "-m", "none", "--all"]);
-    assert!(err.contains("nothing to commit"), "{err}");
+    // Its directory named is not the file named.
+    for what in [&["--all"][..], &["--", "."]] {
+        let args = [&["commit", "-m", "none"], what].concat();
+        let err = r.refuses(&wt, &args);
+        assert!(
+            err.contains("nothing to commit") && err.contains("(2 sandbox placeholders left out"),
+            "{what:?}: {err}"
+        );
+    }
     std::fs::write(wt.join("y"), "y\n").unwrap();
     let out = r.ok(&wt, &["commit", "-m", "more", "--all"]);
     assert!(out.contains("2 sandbox placeholders left out"), "{out}");
@@ -333,14 +341,35 @@ fn sandbox_placeholders_stay_out_of_commit_all_and_a_rebase_they_block_says_so()
     let tip = r.git(&wt, &["rev-parse", "HEAD"]);
     let err = r.refuses(&r.main, &["ship", "f/a", "--sync"]);
     assert!(
-        err.contains("did not start in ") && err.contains(".bashrc") && !err.contains("conflicts"),
+        err.contains("was refused in ") && err.contains(".bashrc") && !err.contains("conflicts"),
         "{err}"
     );
     assert_eq!(r.git(&wt, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(r.git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]), "f/a");
 
     r.ok(&wt, &["commit", "-m", "named", "--", "a b/.zshrc"]);
     let out = r.ok(&r.main, &["wt", "rm", "f/a"]);
     assert!(out.contains("1 sandbox placeholder went with it"), "{out}");
+}
+
+/// The branch once held a file of the name: the rebase starts, and stops at its commit.
+#[test]
+fn a_rebase_stopped_midway_by_a_sandbox_placeholder_is_no_conflict() {
+    let (r, wt) = ignoring_claude("placeholdermidway");
+    r.commit_in(&wt, ".zshrc", "z\n");
+    r.git(&wt, &["rm", "-q", ".zshrc"]);
+    r.git(&wt, &["commit", "-qm", "drop it"]);
+    placeholder(wt.join(".zshrc"));
+    r.commit_in(&r.main, "other", "o\n");
+    let tip = r.git(&wt, &["rev-parse", "HEAD"]);
+    let err = r.refuses(&r.main, &["ship", "f/a", "--sync"]);
+    assert!(
+        err.contains("was refused in ") && err.contains(".zshrc") && !err.contains("conflicts"),
+        "{err}"
+    );
+    assert_eq!(r.git(&wt, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(r.git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]), "f/a");
+    assert!(wt.join(".zshrc").exists());
 }
 
 /// Each of the three conditions counts.

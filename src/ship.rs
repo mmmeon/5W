@@ -613,16 +613,20 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             }
         };
         if !o.ok {
-            // One git refused to begin, as over an untracked file the trunk has
-            // (a sandbox's placeholder, which the check above passes over).
-            let begun = git::worktree_git_dir(w).is_ok_and(|g| {
+            // Refused at the start, or stopped at a commit, over an untracked file
+            // in the way (a sandbox's placeholder, which the check above passes
+            // over): no conflict, and git's reason names the file.
+            let begun = git::worktree_git_dir(w).map_or(true, |g| {
                 ["rebase-merge", "rebase-apply"]
                     .iter()
                     .any(|d| g.join(d).exists())
             });
-            if !begun {
+            if !begun || o.stderr.contains("would be overwritten by") {
+                if begun {
+                    git::rebase_abort(w);
+                }
                 bail!(
-                    "rebase onto {trunk} did not start in {}: {}",
+                    "rebase onto {trunk} was refused in {}, {branch} is as it was: {}",
                     git::esc_path(w),
                     git::esc_text(&crate::util::one_line(&o.stderr))
                 );
