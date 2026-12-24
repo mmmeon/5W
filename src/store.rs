@@ -1347,7 +1347,15 @@ pub fn missed_marker_fix(repo: &Repo) -> Option<String> {
     let w = repo.trunk_checkout().ok()??;
     share_marker(repo, &w);
     for side in [Side::Files, Side::Index] {
-        if left_over(repo, &w, side) {
+        // No lock here: a write meanwhile may record what it is about to miss.
+        let seen = || {
+            (
+                crate::util::read_nofollow(&marker_path(repo, side)).ok(),
+                git::rev(&repo.primary, &format!("refs/heads/{}", repo.trunk)),
+            )
+        };
+        let before = seen();
+        if left_over(repo, &w, side) && seen() == before {
             clear(repo, side);
         }
     }
