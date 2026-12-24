@@ -226,7 +226,7 @@ fn wt_rm_refuses_a_read_only_subdirectory_before_deleting_anything() {
     let ro = ReadOnly::new(wt.join("sub/deep"));
     let err = r.refuses(&r.main, &["wt", "rm", "s/a"]);
     assert!(
-        err.contains("sub/deep") && err.contains("cannot be written"),
+        err.contains("sub/deep") && err.contains("cannot be changed"),
         "{err}"
     );
     assert!(wt.join("top").exists() && wt.join("sub/deep/f").exists());
@@ -242,7 +242,7 @@ fn wt_prune_keeps_a_worktree_holding_a_read_only_subdirectory() {
     let ro = ReadOnly::new(wt.join("sub/deep"));
     let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
     assert!(
-        out.contains("kept s/a") && out.contains("sub/deep") && out.contains("cannot be written"),
+        out.contains("kept s/a") && out.contains("sub/deep") && out.contains("cannot be changed"),
         "{out}"
     );
     assert!(wt.join("top").exists() && wt.join("sub/deep/f").exists());
@@ -285,7 +285,7 @@ fn wt_rm_allows_an_empty_read_only_directory_and_refuses_an_unreadable_one() {
     std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o333)).unwrap();
     let err = r.refuses(&r.main, &["wt", "rm", "s/a", "--force"]);
     assert!(
-        err.contains("sub/deep cannot be read") && !err.contains("s-a/empty"),
+        err.contains("sub/deep cannot be listed") && !err.contains("s-a/empty"),
         "{err}"
     );
     assert!(wt.join("top").exists());
@@ -317,7 +317,50 @@ fn wt_new_with_a_file_at_the_worktree_root_makes_no_branch() {
     assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
 }
 
-/// A branch that was there before is never the one deleted.
+/// Git reports a post-checkout hook's failure once the worktree is whole: its
+/// branch and lineage stay, and the refusal says the worktree is there.
+#[test]
+fn wt_new_whose_post_checkout_hook_fails_keeps_the_branch_and_worktree() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("newhookfails");
+    let hook = r.main.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 2\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = r.refuses(&r.main, &["wt", "new", "s/a"]);
+    assert!(err.contains("are there all the same"), "{err}");
+    let wt = r.wt("s/a");
+    assert_eq!(r.git(&wt, &["status", "--porcelain"]), "");
+    assert_eq!(
+        r.git(&wt, &["rev-parse", "HEAD"]),
+        r.git(&r.main, &["rev-parse", "main"])
+    );
+    let key = "git-town-branch.s/a.parent";
+    assert_eq!(r.git(&r.main, &["config", key]), "main");
+    r.ok(&r.main, &["wt", "link", "s/a"]);
+}
+
+/// Keys an earlier branch of the name left come back as they were.
+#[test]
+fn a_failed_wt_new_puts_back_the_lineage_it_found() {
+    let r = Repo::new("newlineage");
+    let get = || r.git(&r.main, &["config", "--get-regexp", "^git-town-branch"]);
+    r.git(&r.main, &["config", "git-town-branch.s/a.parent", "other"]);
+    r.git(&r.main, &["config", "git-town-branch.s/a.observed", "true"]);
+    r.git(&r.main, &["config", "git-town-branch.s/a.b.parent", "main"]);
+    let mut before: Vec<String> = get().lines().map(String::from).collect();
+    let dir = r.root.join("wt/s-a");
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(r.root.join("nowhere"), &dir).unwrap();
+    r.fails(&r.main, &["wt", "new", "s/a"]);
+    let mut after: Vec<String> = get().lines().map(String::from).collect();
+    before.sort();
+    after.sort();
+    assert_eq!(after, before);
+}
+
+/// A guard, passing without #187 too: a branch that was there before is never
+/// the one deleted.
 #[test]
 fn a_failed_wt_add_or_wt_new_never_deletes_a_branch_that_was_already_there() {
     let r = Repo::new("addkeeps");

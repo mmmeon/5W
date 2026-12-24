@@ -33,8 +33,8 @@ pub enum Why {
     Locked(PathBuf),
     /// A mount point at or under what the removal deletes.
     Mounted(PathBuf),
-    /// A directory in the worktree a removal deletes that cannot be written, or
-    /// cannot be listed (`unwritable_dir`).
+    /// A directory a removal deletes, in the worktree or its own git directory,
+    /// that cannot be changed or cannot be listed (`unwritable_dir`).
     Inside(PathBuf),
 }
 
@@ -55,13 +55,17 @@ impl Why {
             ),
             // The caller names it: escaped, and one shell word in the command.
             Why::Inside(d) => {
-                let (p, can) = (git::esc_path(d), access_w(d));
-                let how = if can.is_ok() { "read" } else { "written" };
+                let (p, can) = (git::esc_path(d), access_wx(d));
+                let how = if can.is_ok() { "listed" } else { "changed" };
                 // A read-only filesystem answers EROFS, which no mode mends.
                 if can.is_err_and(|e| e.raw_os_error() == Some(EROFS)) {
-                    return format!("{p} cannot be written");
+                    return format!("{p} cannot be {how}");
                 }
-                let fix = command_line("chmod", &["u+rwx".into(), d.display().to_string()]);
+                // A name that is not UTF-8 has no command that would name it.
+                let Some(name) = d.to_str() else {
+                    return format!("{p} cannot be {how}");
+                };
+                let fix = command_line("chmod", &["-R".into(), "u+rwX".into(), name.into()]);
                 format!("{p} cannot be {how} (`{fix}` if its mode is the cause)")
             }
         }
@@ -129,7 +133,7 @@ pub fn unwritable(repo: &Repo, parts: &[Part]) -> Option<Why> {
 /// What stops the removal of the worktree at `wt` that is its own, not the
 /// whole repository's (`.git/worktrees`): its directory, the one holding it,
 /// its own git directory, a mount point at or under it or that directory, or a
-/// directory in it that git could not empty.
+/// directory in either that could not be emptied.
 pub fn removal_blocker(wt: &Path) -> Option<Why> {
     // Git deletes the worktree's files, then its directory, then its own
     // directory under `.git/worktrees`.
@@ -137,7 +141,7 @@ pub fn removal_blocker(wt: &Path) -> Option<Why> {
     let parent = wt.parent().unwrap_or(wt);
     let mut need = vec![wt, parent];
     need.extend(own.as_deref());
-    if let Some(d) = need.iter().find(|d| !can_write(d)) {
+    if let Some(d) = need.iter().find(|d| access_wx(d).is_err()) {
         return Some(Why::Unwritable(d.to_path_buf()));
     }
     let mut under = vec![wt];
@@ -146,7 +150,10 @@ pub fn removal_blocker(wt: &Path) -> Option<Why> {
     if let Some(m) = mount_under(&under) {
         return Some(Why::Mounted(m));
     }
-    unwritable_dir(wt).map(Why::Inside)
+    under
+        .iter()
+        .find_map(|d| unwritable_dir(d))
+        .map(Why::Inside)
 }
 
 /// `<common>/config.lock` when it is a plain file and no mount point: a lock
@@ -174,17 +181,21 @@ pub fn config_not_recorded(common: &Path, what: &str, cmd: &str) -> String {
 }
 
 /// The first directory at or under `dir` that git cannot empty: one with
-/// entries that cannot be written, or one that cannot be read, so its entries
-/// cannot be listed. That stops `git worktree remove` half done: it deletes the
+/// entries that cannot be changed (that takes write and search), or one that
+/// cannot be read, so its entries cannot be listed. That stops `git worktree remove` half done: it deletes the
 /// files it can, then fails, with the admin directory gone and the branch left.
-/// An empty directory is removed through its parent, so it is not reported.
+/// An empty directory is removed through its parent, so it is not reported; one
+/// that cannot be listed is, though git would remove it if it is empty: nothing
+/// here can tell. One gone since it was listed (a build at work) is no matter.
 /// Symlinks are not followed; `.git` directories of embedded repositories are
 /// looked into, as they are deleted too.
 fn unwritable_dir(dir: &Path) -> Option<PathBuf> {
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
-        let Ok(entries) = fs::read_dir(&d) else {
-            return Some(d);
+        let entries = match fs::read_dir(&d) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return Some(d),
+            Ok(e) => e,
         };
         let mut any = false;
         for e in entries.flatten() {
@@ -193,7 +204,7 @@ fn unwritable_dir(dir: &Path) -> Option<PathBuf> {
                 todo.push(e.path());
             }
         }
-        if any && !can_write(&d) {
+        if any && access_wx(&d).is_err_and(|e| e.kind() != ErrorKind::NotFound) {
             return Some(d);
         }
     }
@@ -299,10 +310,20 @@ unsafe extern "C" {
 /// `access(path, W_OK)`: permission bits and a read-only mount both count, and
 /// a read-only mount fails with EROFS once the bits allow the write.
 fn access_w(path: &Path) -> std::io::Result<()> {
+    access_as(path, 2)
+}
+
+/// `access(path, W_OK | X_OK)`: what adding or removing an entry of a
+/// directory takes.
+fn access_wx(dir: &Path) -> std::io::Result<()> {
+    access_as(dir, 3)
+}
+
+fn access_as(path: &Path, mode: std::ffi::c_int) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
     // SAFETY: a NUL-terminated path that outlives the call.
-    match unsafe { access(c.as_ptr(), 2) } {
+    match unsafe { access(c.as_ptr(), mode) } {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()),
     }
