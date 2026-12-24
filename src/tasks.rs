@@ -1841,9 +1841,7 @@ fn add(repo: &Repo, args: &[String]) -> Res<()> {
         // The cut drops punctuation, so `needs:#9;` in prose would end the
         // title as `needs:#9`, a field nobody checked.
         if let Some(w) = field_word(&title) {
-            bail!(
-                "splitting the title would leave {w:?}, which reads as a field — reword it"
-            );
+            bail!("splitting the title would leave {w:?}, which reads as a field — reword it");
         }
         println!(
             "  (text over {} chars: the rest went to the body)",
