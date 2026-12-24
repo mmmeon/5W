@@ -631,6 +631,74 @@ fn a_review_log_that_cannot_be_read_ships_nothing() {
     }
 }
 
+/// #261: with the review refs fetched at `--depth 1`, git shows the last event with
+/// no parent, and no error: the reject below it is missing, not absent.
+#[test]
+fn a_review_log_a_shallow_fetch_cut_ships_nothing() {
+    let r = rejected_and_moved_two("shallowlog", false);
+    r.ok(&r.main, &["wt", "new", "a/other"]);
+    r.commit_in(&r.wt("a/other"), "g", "1\n");
+    r.ok(&r.main, &["submit", "2", "a/other"]);
+    // One submit, cut at its own commit: that is its whole log.
+    r.ok(&r.main, &["wt", "new", "b/y"]);
+    r.commit_in(&r.wt("b/y"), "h", "1\n");
+    r.ok(&r.main, &["submit", "3", "b/y"]);
+    let clone = r.root.join("shallow");
+    let url = format!("file://{}", r.main.display());
+    r.git(&r.root, &["clone", "-q", &url, "shallow"]);
+    r.git(&clone, &["branch", "a/x", "origin/a/x"]);
+    r.git(&clone, &["branch", "b/y", "origin/b/y"]);
+    // Of its own for `--sync`, so that only the review log is in the ship's way.
+    r.git(&clone, &["worktree", "add", "-q", "../shallow-ax", "a/x"]);
+    let own = |id: u64| format!("+refs/5w/review/{id}:refs/5w/review/{id}");
+    r.git(&clone, &["fetch", "-q", "--depth", "1", "origin", &own(3)]);
+    let audit = r.ok(&clone, &["audit", "--json"]);
+    assert!(audit.contains("\"reviews_unread\":null"), "{audit}");
+
+    r.git(&clone, &["fetch", "-q", "--depth", "1", "origin", &own(2)]);
+    let before = r.git(&clone, &["rev-parse", "main", "a/x"]);
+    let err = r.refuses(&clone, &["ship", "--sync", "a/x"]);
+    assert!(
+        err.contains("holds only the end of refs/5w/review/2,")
+            && err.contains("a rejection of a/x may be missed"),
+        "{err}"
+    );
+    assert_eq!(err.trim().lines().count(), 1, "{err}");
+    assert_eq!(r.git(&clone, &["rev-parse", "main", "a/x"]), before);
+    let audit = r.ok(&clone, &["audit"]);
+    assert!(audit.contains("note: this clone is shallow"), "{audit}");
+
+    // The fetch it names brings the rest, and keeps a review not pushed yet.
+    let mine = r.git(
+        &clone,
+        &[
+            "commit-tree",
+            "main^{tree}",
+            "-p",
+            "refs/5w/review/2",
+            "-m",
+            "mine",
+        ],
+    );
+    r.git(&clone, &["update-ref", "refs/5w/review/2", &mine]);
+    r.git(
+        &clone,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/5w/*:refs/5w/*",
+        ],
+    );
+    let named = "git fetch --unshallow --no-tags --refmap= <remote> '+refs/5w/*:refs/restored/*'";
+    assert!(err.contains(named), "{err}");
+    let line = named.replace("<remote>", "origin").replace('\'', "");
+    r.git(&clone, &line.split(' ').skip(1).collect::<Vec<_>>());
+    assert_eq!(r.git(&clone, &["rev-parse", "refs/5w/review/2"]), mine);
+    let err = r.refuses(&clone, &["ship", "--sync", "a/x"]);
+    assert!(err.contains("a/x was rejected for #2"), "{err}");
+}
+
 /// #240: two tasks on one branch, one accepted and one sent back, whose ref alone
 /// names the branch: unread, it would leave the accepted one to answer for both.
 #[test]
