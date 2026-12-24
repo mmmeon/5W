@@ -84,11 +84,6 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   From the work on #229, 2026-12-24, by reading only. HookAt::new (src/upkeep.rs) joins a relative core.hooksPath to repo.primary, the bare directory; git resolves it from the worktree for pre-commit (and from the bare directory for pre-receive). So doctor, and probably hook install pre-commit, look in the wrong place there.
   Fix: confirm what git does with plain git first, then resolve per kind.
   Acceptance: a test with a bare repository, a worktree and core.hooksPath=.githooks: install puts pre-commit where git runs it, doctor finds it; fails without the fix.
-- [ ] #244 split --all may leave a closed row that lint then calls changed @queue !3 needs:222 from:#222
-  From the review of #222, 2026-12-24, by reading only, and on main before it. split drops the punctuation it cuts at ("; ", ", ", ": "); words() in src/lint.rs, which decides that a closed row was only reflowed, keeps punctuation inside a word, so "limit;" and "limit" differ and 5w lint should say a closed row changed. The existing test covers only a cut at the end of a sentence.
-  Settle it first: split --all on such a closed row, then lint.
-  Acceptance: if it holds, a test for each of the three cuts, failing without the fix.
-  Reproduced 2026-12-24 by the independent reviewer, on the tree that is now main 8959128: a closed row cut at '; ' by split --all, then 5w lint over that commit: '#1: a closed row changed — reopen it first', exit 1. The ', ' and ': ' cuts are not tried.
 - [ ] #245 Small leftovers of the reviews of #228, #229, #222 and #234 @wt !4 needs:228,229,222,234 from:#228
   From the last reviews, 2026-12-24.
   wt new (src/wt.rs, shown with plain git): over a dead record elsewhere with a dangling symlink at its path the refusal names no fix, and each retry fails alike; name git worktree prune. With the dangling symlink at the new path git says only that it exists; say to delete it, then prune. Where a record may be a moved worktree, name git worktree repair <its new path> beside the remove, as ship does.
@@ -535,3 +530,8 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   (2) A hand row is staged and the index is behind (an edit made while index.lock was held): the printed git apply does not apply (seen), and no write heals the index, so doctor stays at exit 1. Fix in behind() (src/store.rs): for an edited index name a 5w write while the files are behind, then git add of the queue and archive once they have caught up.
   (3) Low: a run killed between the commit and the marker, then another edit: the checkout lacks the row and doctor says ok; main too. Writing the marker before update_ref closes it. A directory at the marker path survives every write. README: 5w-missed-<trunk> now stays while the staged copy lacks missed rows.
   Acceptance: a test for (1) and for (2), running the printed commands, each failing without the fix.
+- [x] #244 split --all may leave a closed row that lint then calls changed @queue !3 needs:222 from:#222 via:review submitted:d8a30be496ca99155d752fd6cae68f6b803360d3 branch:queue/task-244 reviewed:c93442388d2620e745720bd310f6fade3d5e2f1e
+  From the review of #222, 2026-12-24, by reading only, and on main before it. split drops the punctuation it cuts at ("; ", ", ", ": "); words() in src/lint.rs, which decides that a closed row was only reflowed, keeps punctuation inside a word, so "limit;" and "limit" differ and 5w lint should say a closed row changed. The existing test covers only a cut at the end of a sentence.
+  Settle it first: split --all on such a closed row, then lint.
+  Acceptance: if it holds, a test for each of the three cuts, failing without the fix.
+  Reproduced 2026-12-24 by the independent reviewer, on the tree that is now main 8959128: a closed row cut at '; ' by split --all, then 5w lint over that commit: '#1: a closed row changed — reopen it first', exit 1. The ', ' and ': ' cuts are not tried.
