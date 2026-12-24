@@ -646,7 +646,7 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
     // It writes into this worktree: the rerun goes there first.
     let rerun = format!(
         "cd {} && {}",
-        crate::util::shell_path(&top),
+        crate::util::shell_path(top),
         crate::writable::command_line(&format!("{} update-files", repo.cfg.cmd_tasks), args)
     );
     crate::writable::require(repo, &parts, &rerun)?;
