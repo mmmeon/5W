@@ -2098,6 +2098,16 @@ pub fn submit_at(
     {
         bail!("#{id} names branch {b}, not {branch}");
     }
+    // Its own review's last commit is no work, and submitted would read as the
+    // one the review opened on: every round below it would be lost.
+    if [review::ref_name(id), review::log_ref_name(id)]
+        .iter()
+        .any(|r| git::rev(&repo.primary, r).as_deref() == Some(tip))
+    {
+        bail!(
+            "{branch} is at #{id}'s review ref, not at work of its own; put it back on your commits (`git branch -f {branch} <commit>`), then submit"
+        );
+    }
     let prev = review::last(repo, id);
     let mut worker = worker.clone();
     if let Some(p) = &prev

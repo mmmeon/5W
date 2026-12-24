@@ -959,6 +959,10 @@ fn a_note_on_a_review_ref_is_passed_over_without_a_local_trunk() {
     r.git(&ci, &["checkout", "-q", "--detach", "origin/main"]);
     r.git(&ci, &["branch", "-D", "main"]);
     assert_eq!(r.ok(&ci, &["review", "--ids"]).trim(), "1");
+    r.ok(&r.main, &["reject", "1", "no"]);
+    r.git(&ci, &["fetch", "-q", "origin", "+refs/5w/*:refs/5w/*"]);
+    let audit = r.ok(&ci, &["audit"]);
+    assert!(audit.contains("1 rejections on 1 tasks"), "{audit}");
 }
 
 /// Put an event with this message on task 1's review ref, by hand.

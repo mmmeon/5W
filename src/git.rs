@@ -3162,7 +3162,8 @@ pub fn review_refs(dir: &Path) -> Res<String> {
 }
 
 /// One review ref's commits, oldest first, in the shape `review_refs` returns
-/// without the name: `sha NUL unix-time NUL message \x01`. Each of `not` is
+/// without the name and with the parents: `sha NUL parents NUL unix-time NUL
+/// message \x01`. Each of `not` is
 /// excluded: the trunk, because a chain's first event is parented on the commit
 /// it submitted and a first-parent walk would otherwise run down the branch, and
 /// the task's log ref, because the rounds it holds are over.
@@ -3171,7 +3172,7 @@ pub fn review_log(dir: &Path, name: &str, not: &[&str]) -> Res<String> {
         "log",
         "--reverse",
         "--first-parent",
-        "--format=%H%x00%ct%x00%B%x01",
+        "--format=%H%x00%P%x00%ct%x00%B%x01",
         "--end-of-options",
         name,
     ];
@@ -3195,23 +3196,22 @@ pub fn review_tips(dir: &Path) -> Res<String> {
     )
 }
 
-/// Every commit on a review ref in the repository, `review_log`'s shape with the
-/// parents after the sha: one walk of both namespaces rather than one git call
-/// per task.
-pub fn review_events(dir: &Path, trunk: &str) -> Res<String> {
-    git(
-        dir,
-        &[
-            "log",
-            "--reverse",
-            "--first-parent",
-            "--format=%H%x00%P%x00%ct%x00%B%x01",
-            "--glob=refs/5w/review/",
-            "--glob=refs/5w/log/",
-            "--end-of-options",
-            &format!("^{trunk}"),
-        ],
-    )
+/// Every commit on a review ref in the repository, in `review_log`'s shape: one
+/// walk of both namespaces rather than one git call per task. `not`, the trunk
+/// where there is one, is excluded.
+pub fn review_events(dir: &Path, not: Option<&str>) -> Res<String> {
+    let not = not.map(|n| format!("^{n}"));
+    let mut args = vec![
+        "log",
+        "--reverse",
+        "--first-parent",
+        "--format=%H%x00%P%x00%ct%x00%B%x01",
+        "--glob=refs/5w/review/",
+        "--glob=refs/5w/log/",
+        "--end-of-options",
+    ];
+    args.extend(not.as_deref());
+    git(dir, &args)
 }
 
 /// Drop `name`, but only while it still points at `old`.
