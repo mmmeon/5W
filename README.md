@@ -107,19 +107,39 @@ repository outside, and list it there. An entry is judged by every path its syml
 not only as written and where it ends: `~/a`, your symlink to `<root>/vendor/n`, admits nothing
 wherever `vendor/n` leads now ("passes through"), as does one that enters `<root>` and leaves it by
 `..`. A symlink that passes through no other entry's territory admits what it leads to. An entry's
-territory is its root (as written and as real path), each worktree its `.git` records,
-`$FIVEW_WT_ROOT` and the default `../<repo>-wt`. Every entry claims its territory, whether or not it
-admits anything itself. One written inside another's checkout is reached through directories the
+territory is its root, each worktree its `.git` records, `$FIVEW_WT_ROOT` and the default
+`../<repo>-wt`, each both as written and as real path: a directory of the caller's that is swapped
+for a symlink claims where it leads, and can have an entry there refused. Every entry claims its
+territory, whether or not it admits anything itself. One written inside another's checkout is reached through directories the
 caller writes, so a caller who swaps it for a symlink can have your other entries refused wherever
 it leads: list that repository's real path instead, if that is outside every listed checkout.
 Removing the line, or the caller removing what it names, drops its claim too, and an entry inside
-where it led is then admitted: take such an entry off the list with it. **Listing `~`** (a dotfiles
+where it led is then admitted: take such an entry off the list with it.
+
+**A territory that 5w cannot read refuses every other entry.** When it cannot look for
+`<root>/.git`, read the worktree records there, or follow a path of the territory, for any reason
+but that nothing is there (no permission, a symlink loop, an I/O error from a dead mount), 5w does
+not know which entries that repository's worktrees hold. So every other entry admits nothing until
+the owner makes the path readable or takes that root off the list; the refusal names the root and
+the path, and `5w pending` prints it for each entry. The repository itself still runs if its own
+`.git` can be read. So a caller can switch 5w off for the whole list with one `chmod 000` of its
+checkout, and with it every `git commit` in a listed repository that has the pre-commit hook (and
+every push to one with the pre-receive hook), as the hook runs 5w; and so does a sandbox that shows another listed repository as an unreadable directory
+rather than an empty or missing one. A listed repository that is gone (removed, or on a disk not
+mounted, its mount point empty) refuses no other: only its written path, and the default root beside
+it, are claimed then, not its worktrees elsewhere, so take an entry inside one of those off the list
+with it. A record whose directory is gone claims its written path only. A record itself lasts until `git
+worktree prune` (or `git gc`, months later) drops it, which a caller brings about by deleting the
+`.git` file in its worktree: list nothing in, or through, a worktree.
+
+**Listing `~`** (a dotfiles
 repository) makes everything under your home directory its territory, so every other entry there is
 refused: leave `~` out, or keep that repository's checkout in a directory of its own. A root set
 with `git config 5w.worktreeRoot` is not part of an entry's territory: 5w cannot see it without
 reading every listed repository's config on every run. So a repository kept inside another
 repository's configured worktree root must not be listed: `doctor` in the outer repository flags it
-("lies inside this repository's worktree root"), but unless that root is the default, 5w admits it
+("lies inside this repository's worktree root", or "passes through" it, where a symlink of the entry
+does), but unless that root is the default, 5w admits it
 (only a repository inside one of the worktrees there is refused). A worktree you add by hand
 elsewhere (`git worktree add ~/src/x`) is territory itself, but the directory it is in is not: do
 not keep a listed repository inside a directory the caller writes.
@@ -766,8 +786,8 @@ beside any commit with the right tree. The squash leaves the reviewed commit off
 server's pre-receive (or a clone fetching only the trunk) can check the fold only with that log,
 which carries the reviewed commit too — after a rebase, the rebased commit the close records, on a
 `land` event ship writes before the review ends (#162). `ship` prints the push — `git push <remote>
-refs/5w/log/<id> && git push <remote> <trunk>`, the log first, since a hook sees only refs
-already there — and a push without it is refused naming the ref. `<remote>` is the trunk's
+refs/5w/log/<id> && git push <remote> <trunk>`, with a `--` before a remote whose name starts with
+a dash, the log first, since a hook sees only refs already there — and a push without it is refused naming the ref. `<remote>` is the trunk's
 `branch.<trunk>.remote`, else `remote.pushDefault`, else the only remote with a url (a remote
 without one is never named); with none of those the hint is left out, here and on `submit`. Where `ship` cannot fold a close
 lint could check (a branch that landed under another task's change), it closes after the landing
@@ -1212,6 +1232,18 @@ The queue is read by agents, so every read is priced in tokens.
   closes the first submitted row, `→ 5w ship faces/header` (`→ 5w accept 14` for a row with no
   branch to ship), as
   `next` does; `--json` and `--ids` carry no hint.
+- **What a terminal acts on is printed escaped.** A path, a branch name, a title or a config value
+  may be anyone's, so every message, on stdout and stderr, writes a control character in one as
+  `\n`, `\x1b` or `\x9b` (C0, DEL and C1), and a line separator, a bidirectional control or a tag
+  character (U+E0000 to U+E007F, text only an agent sees) as `\u{202e}`; a refusal or a row stays
+  one line whatever it names. Tabs, a body's line breaks and all other text print as they are, the
+  marks U+200E and U+200F and zero-width characters in prose included. In a command to paste, a name
+  that is not plain is quoted as one exact word (`'a b'`, `$'a\x1bb'`: bash, zsh and ksh read the
+  second form, plain `sh` may not). `wt path` and `branch`, whose output a script takes, refuse a
+  value they would have to escape.
+  `--json` holds the exact value, those characters as `\u001b` (a worktree's path and its dirty
+  files in `status --json` are escaped as text prints them). What a command 5w runs prints itself,
+  `worktrees.install` say, is not touched.
 - **`--json`**, **`--ids`**, **`--limit N`** on every list; **`5w next [filters]`** returns just the
   first ready task with its body. A list's `--json` prints one object per line with what its text
   row shows — `id`, `state`, `level`, `area`, `title`, `branch`, `unmet` (what blocks it) and
@@ -1735,7 +1767,7 @@ config that does not parse never hands them a name a parsing one would refuse.
 | `[levels]`                                  | the tier text per complexity                                                          |
 | `[lanes.<name>]`                            | `kind`, `section`; `delegable`, `close`, `note`, `refuse` override the kind            |
 | `[worktrees]`                               | `root`, `links_file` (a relative path inside the checkout, like `file`), `install`, `install_marker`, `disposable`; hardened, only `disposable` is read (the rest from git config: see the allowlist above) |
-| `[delegate]`                                | `context`, `area_docs` (relative paths inside the checkout; one that is empty, absolute, or holds `..`, `.git` or a control character is skipped by every brief and noted by `doctor`, never read; an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`) |
+| `[delegate]`                                | `context`, `area_docs` (relative paths inside the checkout; one that is empty, absolute, or holds `..`, `.git` or a control character is skipped by every brief and noted by `doctor`, never read; an entry ending `/` is a directory: a brief cites its `<area>.md`, else its `README.md` or `index.md`), `doc_max_kb` (default 100: about 25k tokens, one worker's whole read; `doctor` notes a cited doc over it, 0 is off), `conventions`, `footer` (`{tasks} {ship} {wt} {id} {branch}`; `{branch}` is one shell word, quoted already where the name needs it) |
 | `[review]`                                  | `checklist`, printed under `5w review`                                                |
 | `[commands]`                                | how briefs spell the tools: `tasks`, `wt`, `ship`                                     |
 

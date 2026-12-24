@@ -160,6 +160,27 @@ impl Repo {
         refusal(&self.cli(cwd, args), args)
     }
 
+    /// `5w args`, whatever it exits with: its stdout, then its stderr, neither
+    /// holding what a terminal acts on rather than shows — a control character
+    /// but a line break or a tab, a line separator, a bidirectional control, a
+    /// tag character.
+    pub fn harmless(&self, cwd: &Path, args: &[&str]) -> String {
+        let o = self.cli(cwd, args);
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_ne!(o.status.code(), Some(101), "5w {args:?} panicked: {out:?}");
+        let raw = |c: &char| {
+            c.is_control() && !matches!(c, '\n' | '\t')
+                || matches!(c, '\u{61c}' | '\u{2028}'..='\u{202e}')
+                || matches!(c, '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}')
+        };
+        assert_eq!(out.chars().find(raw), None, "5w {args:?}: {out:?}");
+        out
+    }
+
     /// An edit whose commit landed and whose checkout did not take it: exit 0 and
     /// exactly one line on stderr, which is returned.
     pub fn lands_behind(&self, cwd: &Path, args: &[&str]) -> String {
@@ -1390,10 +1411,26 @@ pub struct ReadOnly(PathBuf, u32);
 
 impl ReadOnly {
     pub fn new(path: PathBuf) -> ReadOnly {
+        let ro = if path.is_dir() { 0o555 } else { 0o444 };
+        ReadOnly::with_mode(path, ro)
+    }
+
+    /// Mode 000. `None`, the mode put back, where it stops nothing: as root,
+    /// which the caller says when it skips.
+    pub fn unreadable(path: PathBuf) -> Option<ReadOnly> {
+        let guard = ReadOnly::with_mode(path, 0o000);
+        let open = if guard.0.is_dir() {
+            std::fs::read_dir(&guard.0).is_ok()
+        } else {
+            std::fs::File::open(&guard.0).is_ok()
+        };
+        (!open).then_some(guard)
+    }
+
+    fn with_mode(path: PathBuf, mode: u32) -> ReadOnly {
         use std::os::unix::fs::PermissionsExt;
         let was = std::fs::metadata(&path).unwrap().permissions().mode();
-        let ro = if path.is_dir() { 0o555 } else { 0o444 };
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(ro)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         ReadOnly(path, was)
     }
 }

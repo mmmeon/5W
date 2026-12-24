@@ -115,7 +115,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
                 i += 1;
             }
             "-h" | "--help" | "help" => {
-                println!("{USAGE}");
+                print!("{USAGE}\n");
                 return Ok(());
             }
             a if a.starts_with('-') => return Err(crate::tasks::unknown_flag(repo, "ship", a)),
@@ -343,8 +343,9 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         && git::branch_exists(p, &parent)
     {
         bail!(
-            "{branch} is stacked on {parent}; ship that first: `{} {parent}`",
-            repo.cfg.cmd_ship
+            "{branch} is stacked on {parent}; ship that first: `{} {}`",
+            repo.cfg.cmd_ship,
+            shell_word(&parent)
         );
     }
 
@@ -411,8 +412,9 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         }
     } else if !open.is_empty() {
         bail!(
-            "never submitted: {} — whoever did the work runs `{tasks} submit <id> {branch}` (--force ships unreviewed)",
-            list(&open)
+            "never submitted: {} — whoever did the work runs `{tasks} submit <id> {}` (--force ships unreviewed)",
+            list(&open),
+            shell_word(&branch)
         );
     } else if review.len() > 1 {
         bail!(
@@ -434,7 +436,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             let unlock = match admin.join("locked").exists() {
                 true => format!(
                     "`git worktree unlock {}` then ",
-                    shell_word(&dir.to_string_lossy())
+                    crate::util::shell_path(dir)
                 ),
                 false => String::new(),
             };
@@ -463,12 +465,13 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         if w == p {
             // A trunk checked out elsewhere cannot be switched to.
             let to = match git::worktree_of(p, trunk)? {
-                Some(_) => "--detach",
-                None => trunk,
+                Some(_) => "--detach".to_string(),
+                None => shell_word(trunk),
             };
             bail!(
-                "{branch} is checked out in the primary worktree; `git switch {to}` there, `{} add {branch}`, then ship again",
-                repo.cfg.cmd_wt
+                "{branch} is checked out in the primary worktree; `git switch {to}` there, `{} add {}`, then ship again",
+                repo.cfg.cmd_wt,
+                shell_word(&branch)
             );
         }
         wt::refuse_locked(w)?;
@@ -549,14 +552,16 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     let mut authorised = verify_reviewed(repo, &all, &rows, &branch, &v, &mut notices)?;
     if behind && !sync {
         bail!(
-            "{branch} is behind {trunk}: `{} {branch} --sync`",
-            repo.cfg.cmd_ship
+            "{branch} is behind {trunk}: `{} {} --sync`",
+            repo.cfg.cmd_ship,
+            shell_word(&branch)
         );
     }
     if behind && branch_wt.is_none() {
         bail!(
-            "--sync needs a worktree for {branch}: `{} add {branch}`",
-            repo.cfg.cmd_wt
+            "--sync needs a worktree for {branch}: `{} add {}`",
+            repo.cfg.cmd_wt,
+            shell_word(&branch)
         );
     }
     // Eligible: before the first write (a rebase, or the landing), the worktree
@@ -779,8 +784,10 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         // be there before the trunk is.
         if let Some(remote) = git::push_remote(p, trunk) {
             println!(
-                "  push the review first, then {trunk}: git push {remote} {} && git push {remote} {trunk}",
-                crate::review::log_ref_name(id)
+                "  push the review first, then {trunk}: {0} {1} && {0} {2}",
+                crate::review::push_command(&remote),
+                crate::review::log_ref_name(id),
+                shell_word(trunk)
             );
         }
     } else if let Some(id) = closing {
@@ -792,7 +799,8 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
                 landed = git::rev(p, &format!("refs/heads/{trunk}")).unwrap_or(landed);
                 if gating && !git::is_ancestor(p, &tip, &land) {
                     println!(
-                        "ship: the server needs #{id}'s reviewed commit: keep its branch pushed, or `git push <remote> {trunk} {tip}:refs/5w/reviewed/{id}`"
+                        "ship: the server needs #{id}'s reviewed commit: keep its branch pushed, or `git push <remote> {} {tip}:refs/5w/reviewed/{id}`",
+                        shell_word(trunk)
                     );
                 }
             }
@@ -815,7 +823,8 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
                     println!("ship: landing of #{id} recorded ({})", short(&landed));
                     if !git::is_ancestor(p, reviewed, &land) {
                         println!(
-                            "ship: the server needs #{id}'s reviewed commit: keep its branch pushed, or `git push <remote> {trunk} {reviewed}:refs/5w/reviewed/{id}`"
+                            "ship: the server needs #{id}'s reviewed commit: keep its branch pushed, or `git push <remote> {} {reviewed}:refs/5w/reviewed/{id}`",
+                            shell_word(trunk)
                         );
                     }
                 }
@@ -858,7 +867,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
                         wt::config_unwritable(
                             repo,
                             &format!("{child}'s parent"),
-                            &format!("reparent {child} {trunk}")
+                            &wt::reparenting(child, trunk)
                         )
                     ),
                 }
@@ -873,8 +882,8 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         )
     })?;
     git::config_remove_section(p, &format!("git-town-branch.{branch}"));
-    println!(
-        "\nship: {branch} is on {trunk} ({}..{})",
+    print!(
+        "\nship: {branch} is on {trunk} ({}..{})\n",
         short(&trunk_sha),
         short(&landed)
     );
@@ -1010,6 +1019,9 @@ fn verify_reviewed(
         true => (tip[..12].to_string(), "ship --sync"),
         false => (branch.to_string(), "ship"),
     };
+    // Pasted: `at` as a word, and the range up to it as one.
+    let upto = |from: &str| shell_word(&format!("{from}{at}"));
+    let at_w = shell_word(&at);
     macro_rules! say { ($($t:tt)*) => { if !quiet { println!($($t)*) } } }
     // A --force notice waits for the ship to land, and is said once across the
     // checks before and after a rebase.
@@ -1069,11 +1081,12 @@ fn verify_reviewed(
                         continue;
                     }
                     Err(why) => bail!(
-                        "#{} was {} at {}, which {why}; re-read {branch}, then `{tasks} accept {} --force --at {branch}`",
+                        "#{} was {} at {}, which {why}; re-read {branch}, then `{tasks} accept {} --force --at {}`",
                         t.id,
                         if pending { "submitted" } else { "reviewed" },
                         short(r),
-                        t.id
+                        t.id,
+                        shell_word(branch)
                     ),
                 };
                 let now = git::change_id(p, trunk, &tip)?;
@@ -1114,27 +1127,32 @@ fn verify_reviewed(
                     // read: land them only once someone has, and says so.
                     let what = match git::is_ancestor(p, &reviewed, &tip) {
                         true => format!(
-                            "gained commits after #{} was submitted at {} (`git log {r}..{at}`)",
+                            "gained commits after #{} was submitted at {} (`git log {}`)",
                             t.id,
-                            short(r)
+                            short(r),
+                            upto(&format!("{r}.."))
                         ),
                         false => format!(
-                            "is not the change #{} submitted at {} (`git range-diff {trunk}...{r} {trunk}...{at}`)",
+                            "is not the change #{} submitted at {} (`git range-diff {} {}`)",
                             t.id,
-                            short(r)
+                            short(r),
+                            shell_word(&format!("{trunk}...{r}")),
+                            upto(&format!("{trunk}..."))
                         ),
                     };
                     bail!(
-                        "{branch} {what}; once read, `{tasks} accept {id} --at {at}`, then {then}",
+                        "{branch} {what}; once read, `{tasks} accept {id} --at {at_w}`, then {then}",
                         id = t.id
                     );
                 } else {
                     // An accepted row whose branch has not landed is read again
                     // and re-accepted in one step (`accept --at`, #153).
                     bail!(
-                        "{branch} is not the change #{} accepted at {} (`git range-diff {trunk}...{r} {trunk}...{at}`); once read, `{tasks} accept {id} --at {at}`, then {then}",
+                        "{branch} is not the change #{} accepted at {} (`git range-diff {} {}`); once read, `{tasks} accept {id} --at {at_w}`, then {then}",
                         t.id,
                         short(r),
+                        shell_word(&format!("{trunk}...{r}")),
+                        upto(&format!("{trunk}...")),
                         id = t.id
                     );
                 }

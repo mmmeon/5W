@@ -228,17 +228,17 @@ impl HookAt {
         };
         crate::util::refuse_linked_dirs(root, &rel.to_string_lossy())?;
         let real = self.real();
-        let p = self.path.display();
+        let (p, q) = (self.path.display(), crate::util::shell_path(&self.path));
         self.not_a_dir()?;
         match fs::symlink_metadata(&real) {
             Ok(m) if m.file_type().is_symlink() => bail!(
-                "{p} is a symlink in a checkout or the git directory, which 5w neither reads nor writes through — call 5w from the script it points at, or remove it (`rm {p}`)"
+                "{p} is a symlink in a checkout or the git directory, which 5w neither reads nor writes through — call 5w from the script it points at, or remove it (`rm {q}`)"
             ),
             Ok(m) if m.is_dir() => {
-                bail!("{p} is a directory, not a regular file — remove it (`rm -r {p}`)")
+                bail!("{p} is a directory, not a regular file — remove it (`rm -r {q}`)")
             }
             Ok(m) if !m.is_file() => {
-                bail!("{p} is not a regular file (a FIFO or device?) — remove it (`rm {p}`)")
+                bail!("{p} is not a regular file (a FIFO or device?) — remove it (`rm {q}`)")
             }
             Ok(_) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -258,9 +258,10 @@ impl HookAt {
             .take_while(|a| *a != root.as_path())
         {
             if fs::symlink_metadata(a).is_ok_and(|m| !m.is_dir()) {
-                let (p, a) = (self.path.display(), a.display());
+                let (p, q) = (self.path.display(), crate::util::shell_path(a));
+                let a = a.display();
                 bail!(
-                    "{p} cannot be used: {a} is not a directory (a file or FIFO?) — remove it (`rm {a}`)"
+                    "{p} cannot be used: {a} is not a directory (a file or FIFO?) — remove it (`rm {q}`)"
                 );
             }
         }
@@ -298,7 +299,7 @@ impl HookAt {
         use std::io::Read;
         self.judge()?;
         let p = self.path.display();
-        let rm = || crate::util::shell_word(&self.path.to_string_lossy());
+        let rm = || crate::util::shell_path(&self.path);
         let cannot = |e: std::io::Error| {
             format!("cannot read {p}: {e} — 5w leaves it as it is; make it readable, or remove it")
         };
@@ -410,7 +411,7 @@ impl HookAt {
             let p = self.path.display().to_string();
             let mode = fs::metadata(self.real())
                 .map_or(0o755, |m| Self::with_execute(m.permissions().mode() & 0o7777));
-            let fix = crate::writable::command_line("chmod", &[format!("{mode:o}"), p.clone()]);
+            let fix = format!("chmod {mode:o} {}", crate::util::shell_path(&self.path));
             format!(
                 "cannot make {p} executable, and git ignores it for whoever cannot run it: {e}; its owner runs `{fix}` where it can be changed"
             )
@@ -644,8 +645,8 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
         .collect();
     // It writes into this worktree: the rerun goes there first.
     let rerun = format!(
-        "{} && {}",
-        crate::writable::command_line("cd", &[top.display().to_string()]),
+        "cd {} && {}",
+        crate::util::shell_path(top),
         crate::writable::command_line(&format!("{} update-files", repo.cfg.cmd_tasks), args)
     );
     crate::writable::require(repo, &parts, &rerun)?;

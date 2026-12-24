@@ -585,6 +585,40 @@ fn doctor_notes_a_skipped_hook_once_and_only_where_5w_installs_one() {
     assert_eq!(skipped(&r), 1);
 }
 
+/// #192: a hooks path with a newline and an ESC sequence stays on its line in
+/// doctor's note, audit's copy of it and a refusal, whose command names it
+/// exactly.
+#[test]
+fn a_hook_path_with_control_characters_is_printed_escaped_and_quoted() {
+    let r = Repo::new("hook-escaped");
+    let dir = ".hooks\n\x1b[2K\x1b[1Ax";
+    let shown = r".hooks\n\x1b[2K\x1b[1Ax/pre-commit";
+    r.git(&r.main, &["config", "core.hooksPath", dir]);
+    std::fs::create_dir_all(r.main.join(dir)).unwrap();
+    let link = r.main.join(dir).join("pre-commit");
+    std::os::unix::fs::symlink(r.root.join("x"), link).unwrap();
+    let doc = r.harmless(&r.main, &["doctor"]);
+    assert!(
+        doc.lines()
+            .any(|l| l.starts_with("  note: ") && l.contains(&format!("{shown} is a symlink"))),
+        "{doc}"
+    );
+    let audit = r.harmless(&r.main, &["audit", "--full"]);
+    assert!(
+        audit
+            .lines()
+            .any(|l| l.starts_with("  note: the pre-commit hook ") && l.contains(r"\n\x1b[2K")),
+        "{audit}"
+    );
+    let err = r.refuses(&r.main, &["hook", "install"]);
+    assert!(err.contains(&format!("{shown} is a symlink")), "{err:?}");
+    assert!(
+        err.contains("(`rm $'") && err.contains(&format!("/{shown}'`)")),
+        "{err:?}"
+    );
+    assert!(!err.contains('\x1b'), "{err:?}");
+}
+
 /// #229: a bare repository with linked worktrees takes commits in them, so a
 /// skipped pre-commit hook is noted there beside pre-receive.
 #[test]

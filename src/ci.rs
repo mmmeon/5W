@@ -9,7 +9,7 @@ use crate::git;
 use crate::lint;
 use crate::queue::{self, State, Task};
 use crate::store::Repo;
-use crate::util::{Res, parse_id, short};
+use crate::util::{Res, parse_id, shell_word, short};
 use std::collections::{HashMap, HashSet};
 
 pub const USAGE: &str = "\
@@ -253,7 +253,8 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
             let gated = gate_settings(repo, tip.as_slice())?.values().any(|on| *on);
             if gated && refname.is_some() {
                 eprintln!(
-                    "5w ci: warning: no trunk pin on this server — `git config 5w.trunk {h}` keeps a committed rename from moving the gate"
+                    "5w ci: warning: no trunk pin on this server — `git config 5w.trunk {}` keeps a committed rename from moving the gate",
+                    shell_word(&h)
                 );
             }
             gated.then_some(h)
@@ -365,9 +366,9 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     {
         // The fix is where the pin came from: git config does not outrank the variable.
         let fix = if how.starts_with("FIVEW_TRUNK=") {
-            format!("FIVEW_TRUNK={named}")
+            format!("FIVEW_TRUNK={}", shell_word(&named))
         } else {
-            format!("`git config 5w.trunk {named}`")
+            format!("`git config 5w.trunk {}`", shell_word(&named))
         };
         problems.push(format!(
             "{}: .5w.toml has trunk = \"{named}\" but this server pins {how} — keep trunk = \"{pinned}\", or {fix} on the server once {named} is its trunk",
@@ -383,8 +384,9 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         && let Some(named) = committed_trunk(p, Some(&head)).filter(|t| t != h)
     {
         problems.push(format!(
-            "{}: .5w.toml renames the trunk {h} to \"{named}\" on a server with no trunk pin — keep trunk = \"{h}\"; renaming is the admin's step: `git config 5w.trunk {named}` first",
-            short(&head)
+            "{}: .5w.toml renames the trunk {h} to \"{named}\" on a server with no trunk pin — keep trunk = \"{h}\"; renaming is the admin's step: `git config 5w.trunk {}` first",
+            short(&head),
+            shell_word(&named)
         ));
     }
     if onto_trunk {
@@ -445,9 +447,11 @@ fn unreadable(repo: &Repo, err: &str, branch: Option<&str>) -> String {
         && git::rev(&repo.primary, &format!("refs/heads/{}", repo.trunk)).is_none()
     {
         // It names a trunk this server does not have: pin the one it does.
-        let head = crate::store::head_branch(&repo.primary).unwrap_or_else(|| "<name>".into());
+        let head = crate::store::head_branch(&repo.primary);
+        let pin = head.as_deref().map_or("<name>".into(), shell_word);
+        let head = head.unwrap_or_else(|| "<name>".into());
         format!(
-            "it names trunk {}, which this server has no branch for: `git config 5w.trunk {head}`, then push a commit that fixes .5w.toml to {head}",
+            "it names trunk {}, which this server has no branch for: `git config 5w.trunk {pin}`, then push a commit that fixes .5w.toml to {head}",
             repo.trunk
         )
     } else if let Some(b) = branch {
@@ -1015,12 +1019,13 @@ fn ship_check(
                     );
                 } else {
                     out.push(format!(
-                        "#{}: {branch} is not the change accepted at {} (`git range-diff {r}...{}`); once read, `{} accept {} --at {branch}`, then ship",
+                        "#{}: {branch} is not the change accepted at {} (`git range-diff {r}...{}`); once read, `{} accept {} --at {}`, then ship",
                         t.id,
                         short(r),
                         short(head),
                         repo.cfg.cmd_tasks,
-                        t.id
+                        t.id,
+                        shell_word(branch)
                     ));
                 }
             }
@@ -1047,8 +1052,9 @@ fn ship_check(
 fn event_task(repo: &Repo, branch: &str, task: Option<u64>, what: &str) -> Res<Option<Task>> {
     if git::rev(&repo.primary, &format!("refs/heads/{}", repo.trunk)).is_none() {
         bail!(
-            "ci --event commits to refs/heads/{0}, which this clone lacks — `git fetch origin +{0}:{0}` first",
-            repo.trunk
+            "ci --event commits to refs/heads/{0}, which this clone lacks — `git fetch origin {1}` first",
+            repo.trunk,
+            shell_word(&format!("+{0}:{0}", repo.trunk))
         );
     }
     let committed = |f: &str| repo.committed_file(f).map(Option::unwrap_or_default);
@@ -1176,8 +1182,9 @@ fn accept_event(
                 .unwrap_or_default()
         ),
         (State::Open, _) => bail!(
-            "#{id} is not submitted — `{} ci --event submit --branch {branch}` comes first",
-            repo.cfg.cmd_tasks
+            "#{id} is not submitted — `{} ci --event submit --branch {}` comes first",
+            repo.cfg.cmd_tasks,
+            shell_word(branch)
         ),
         (State::Review, sub) => {
             if let Some(s) = sub {

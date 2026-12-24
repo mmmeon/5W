@@ -3,7 +3,7 @@ use crate::git;
 use crate::queue::{self, Kind, State, Task};
 use crate::review;
 use crate::store::{self, Repo};
-use crate::util::{Res, Sty, parse_id, short, truncate};
+use crate::util::{Res, Sty, parse_id, shell_word, short, truncate};
 use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Read};
 use std::path::Path;
@@ -487,7 +487,12 @@ pub fn js(s: &str) -> String {
             '\n' => out += "\\n",
             '\r' => out += "\\r",
             '\t' => out += "\\t",
-            c if (c as u32) < 0x20 => out += &format!("\\u{:04x}", c as u32),
+            // What the printer would escape its own way, which is not JSON, too.
+            c if crate::out::hidden(c) => {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    out += &format!("\\u{unit:04x}");
+                }
+            }
             c => out.push(c),
         }
     }
@@ -733,7 +738,11 @@ fn ready(repo: &Repo, args: &[String]) -> Res<()> {
         for t in ready.iter().take(limit) {
             if last != Some(t.level) {
                 let label = t.level.map(|l| format!("!{l}")).unwrap_or("!-".into());
-                println!("\n{}  {}", q.sty.bold(&label), repo.cfg.tier(t.level));
+                print!(
+                    "\n{}  {}\n",
+                    q.sty.bold(&label),
+                    crate::out::line(&repo.cfg.tier(t.level))
+                );
                 last = Some(t.level);
             }
             q.row(t, &note(t), &o);
@@ -766,7 +775,7 @@ fn ready(repo: &Repo, args: &[String]) -> Res<()> {
     if o.compact {
         println!("{line}")
     } else {
-        println!("\n{}", q.sty.dim(&line))
+        print!("\n{}\n", q.sty.dim(&line))
     }
     Ok(())
 }
@@ -984,10 +993,9 @@ pub fn suggested_branch(t: &Task) -> String {
 fn branch(repo: &Repo, id: &str) -> Res<()> {
     let q = Q::load(repo)?;
     let t = q.get(parse_id(id)?)?;
-    println!(
-        "{}",
-        t.branch.clone().unwrap_or_else(|| suggested_branch(t))
-    );
+    let b = t.branch.clone().unwrap_or_else(|| suggested_branch(t));
+    let what = format!("#{}'s branch name", t.id);
+    println!("{}", crate::out::exact(&what, Some(&b), &shell_word(&b))?);
     Ok(())
 }
 
@@ -1286,12 +1294,13 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
     let lane_name = q.lane(t);
     let lane = cfg.lane(lane_name);
     let branch = t.branch.clone().unwrap_or_else(|| suggested_branch(t));
+    let branch_w = shell_word(&branch);
     let setup = if !exists {
-        format!("{} new {branch}", cfg.cmd_wt)
+        format!("{} new {branch_w}", cfg.cmd_wt)
     } else if wt.is_some() {
-        format!("# {branch} and its worktree exist — the last attempt is there")
+        format!("# {branch_w} and its worktree exist — the last attempt is there")
     } else {
-        format!("{} add {branch}", cfg.cmd_wt)
+        format!("{} add {branch_w}", cfg.cmd_wt)
     };
     let area = t.area.as_deref();
     let at = Docs::of(repo);
@@ -1320,7 +1329,11 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         let _ = writeln!(out, "  {l}");
     }
     if let Some(r) = &t.rework {
-        let _ = writeln!(out, "REWORK (last attempt sent back): {r}");
+        let _ = writeln!(
+            out,
+            "REWORK (last attempt sent back): {}",
+            crate::out::line(r)
+        );
     }
     if let Some(n) = lane.and_then(|l| l.note.as_ref()) {
         let _ = writeln!(out, "lane: {n}");
@@ -1353,7 +1366,7 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
             out,
             "rebase: {branch} lacks {} — git rebase {} in its worktree first",
             crate::git::esc_text(&missing.join(", ")),
-            repo.trunk
+            shell_word(&repo.trunk)
         );
     }
     if !cfg.conventions.is_empty() {
@@ -1389,14 +1402,40 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
          a refusal that itself looks wrong: 5w report \"<what happened>\".\n"
             .replace("{fallback}", fallback)
     });
-    out += &footer
-        .replace("{setup}", &setup)
-        .replace("{tasks}", &cfg.cmd_tasks)
-        .replace("{ship}", &cfg.cmd_ship)
-        .replace("{wt}", &cfg.cmd_wt)
-        .replace("{id}", &t.id.to_string())
-        .replace("{branch}", &branch);
+    out += &filled(
+        &footer,
+        &[
+            ("{setup}", &setup),
+            ("{tasks}", &cfg.cmd_tasks),
+            ("{ship}", &cfg.cmd_ship),
+            ("{wt}", &cfg.cmd_wt),
+            ("{id}", &t.id.to_string()),
+            ("{branch}", &branch_w),
+        ],
+    );
     out
+}
+
+/// `template` with each placeholder replaced, in one pass: what is put in is not
+/// looked at again, so a branch named `x{branch}` stays inside its quotes.
+fn filled(template: &str, with: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        match with.iter().find(|(key, _)| rest.starts_with(key)) {
+            Some((key, value)) => {
+                out.push_str(value);
+                rest = &rest[key.len()..];
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out + rest
 }
 
 /// What each open delegable task's brief costs a reader: `(id, bytes, estimated
@@ -1791,7 +1830,8 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     }
     for remote in review::unfetched_remotes(repo) {
         notes.push(format!(
-            "{remote} is not fetched for review refs, so submitted work reads open here — `git config --add remote.{remote}.fetch \"+refs/5w/*:refs/5w/*\"`"
+            "{remote} is not fetched for review refs, so submitted work reads open here — `git config --add {} \"+refs/5w/*:refs/5w/*\"`",
+            shell_word(&format!("remote.{remote}.fetch"))
         ));
     }
     notes.extend(behind_note);
@@ -2171,8 +2211,9 @@ fn submit(repo: &Repo, args: &[String]) -> Res<()> {
             && reaccept_allowed(repo, &q, t).is_ok()
         {
             bail!(
-                "#{id} is closed: accepted, not landed yet — if {b} changed since, the reviewer reads it again and runs `{} accept {id} --at {b}`",
-                repo.cfg.cmd_tasks
+                "#{id} is closed: accepted, not landed yet — if {b} changed since, the reviewer reads it again and runs `{} accept {id} --at {}`",
+                repo.cfg.cmd_tasks,
+                shell_word(b)
             );
         }
         bail!("#{id} is closed");
@@ -2248,7 +2289,8 @@ pub fn submit_at(
         .any(|r| git::rev(&repo.primary, r).as_deref() == Some(tip))
     {
         bail!(
-            "{branch} is at #{id}'s review ref, not at work of its own; put it back on your commits (`git branch -f {branch} <commit>`), then submit"
+            "{branch} is at #{id}'s review ref, not at work of its own; put it back on your commits (`git branch -f {} <commit>`), then submit",
+            shell_word(&branch)
         );
     }
     let prev = review::last(repo, id);
@@ -2382,8 +2424,9 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
                 _ => String::new(),
             };
             println!(
-                "    {} · git diff {range}{behind}{}",
+                "    {} · git diff {}{behind}{}",
                 stat.as_deref().unwrap_or_default().trim(),
+                shell_word(&range),
                 dotted(&q.worker(t))
             );
         } else {
@@ -2402,7 +2445,7 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
             repo.cfg.cmd_tasks
         ),
         // Ship is the one step: it verifies, lands and closes the row.
-        Some((_, Some(b))) => println!("→ {} {b}", repo.cfg.cmd_ship),
+        Some((_, Some(b))) => println!("→ {} {}", repo.cfg.cmd_ship, shell_word(b)),
         Some((id, None)) => println!("→ {} accept {id}", repo.cfg.cmd_tasks),
         None => println!("(nothing submitted)"),
     }
@@ -2411,7 +2454,7 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
         if o.flags.iter().any(|f| f == "--checklist") || (!o.compact && found.is_some()) {
             println!("checklist:");
             for (i, c) in checklist.iter().enumerate() {
-                println!("  {}. {c}", i + 1);
+                print!("  {}. {c}\n", i + 1);
             }
         } else if found.is_some() {
             println!("(checklist: 5w review --checklist)");
@@ -2568,8 +2611,11 @@ pub fn accept_one(
                             None
                         }
                         git::Recorded::Commit(c) if !git::is_ancestor(p, &c, &tip) => bail!(
-                            "{b} is not the change submitted at {} (`git range-diff {trunk}...{sub} {trunk}...{b}`); once read, `{tasks} accept {id} --at {b}`",
-                            short(sub)
+                            "{b} is not the change submitted at {} (`git range-diff {} {}`); once read, `{tasks} accept {id} --at {}`",
+                            short(sub),
+                            shell_word(&format!("{trunk}...{sub}")),
+                            shell_word(&format!("{trunk}...{b}")),
+                            shell_word(b)
                         ),
                         git::Recorded::Commit(c) => Some(
                             git::count_opt(&repo.primary, &format!("{c}..{tip}"))
@@ -2587,8 +2633,9 @@ pub fn accept_one(
                     };
                     if let Some(n) = n {
                         bail!(
-                            "{b} gained {n} commit(s) after it was submitted at {}: `git log {sub}..{b}`; once reviewed, `{tasks} accept {id} --at {}`",
+                            "{b} gained {n} commit(s) after it was submitted at {}: `git log {}`; once reviewed, `{tasks} accept {id} --at {}`",
                             short(sub),
+                            shell_word(&format!("{sub}..{b}")),
                             short(&tip)
                         );
                     }
