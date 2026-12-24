@@ -401,6 +401,127 @@ fn a_hook_in_the_checkout_is_never_written_through_a_symlink() {
     );
 }
 
+/// #239: an owner's link is followed into the checkout, and no further: what is
+/// there is a caller's to choose. By the hook, its folder, or a second link.
+#[test]
+fn an_owners_link_into_the_checkout_leads_no_further() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("hook-leads-in");
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    r.ok(&r.main, &["hook", "install"]);
+    let hooks = r.main.join(".git/hooks");
+    let hook = hooks.join("pre-commit");
+    let old = std::fs::read_to_string(&hook)
+        .unwrap()
+        .replace(env!("CARGO_PKG_VERSION"), "0.0.9");
+    std::fs::write(outside.join("live"), &old).unwrap();
+    symlink(outside.join("made"), r.main.join("dangling")).unwrap();
+    symlink(outside.join("live"), r.main.join("live")).unwrap();
+    symlink(&outside, r.main.join("folder")).unwrap();
+    symlink(r.main.join("dangling"), r.root.join("own")).unwrap();
+    let left_alone = |what: &dyn std::fmt::Debug| {
+        for cmd in [&["hook", "install"][..], &["hook", "uninstall"]] {
+            let err = r.refuses(&r.main, cmd);
+            assert!(err.contains("is a symlink"), "{what:?} {cmd:?}: {err}");
+        }
+        let up = r.ok(&r.main, &["update-files"]);
+        assert!(!up.contains("pre-commit hook"), "{what:?}: {up}");
+        let doc = r.ok(&r.main, &["doctor"]);
+        assert!(doc.contains("is a symlink"), "{what:?}: {doc}");
+        let there: Vec<_> = std::fs::read_dir(&outside).unwrap().collect();
+        assert_eq!(there.len(), 1, "{what:?}");
+        let live = std::fs::read_to_string(outside.join("live")).unwrap();
+        assert_eq!(live, old, "{what:?}");
+    };
+    for to in [
+        r.main.join("dangling"),
+        r.main.join("live"),
+        r.main.join("folder/made"),
+        r.main.join("folder/live"),
+        PathBuf::from("../../dangling"),
+        r.root.join("own"),
+    ] {
+        std::fs::remove_file(&hook).unwrap();
+        symlink(&to, &hook).unwrap();
+        left_alone(&to);
+    }
+
+    // A folder, or the checkout whole: what is to be removed is the link.
+    for to in [r.main.clone(), r.main.join("scripts")] {
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::remove_file(&hook).unwrap();
+        symlink(&to, &hook).unwrap();
+        let err = r.refuses(&r.main, &["hook", "install"]);
+        assert!(
+            err.contains("is a directory") && err.contains(&format!("(`rm {}`)", hook.display())),
+            "{err}"
+        );
+    }
+    std::fs::remove_file(&hook).unwrap();
+    symlink(r.main.join("scripts/../missing"), &hook).unwrap();
+    let err = r.refuses(&r.main, &["hook", "install"]);
+    assert!(err.contains("by a path with `..`"), "{err}");
+
+    // A script the project tracks is kept current through the owner's link, and an
+    // uninstall takes the link, not the script.
+    let tracked = r.main.join("tracked");
+    let relink = |to: &str| {
+        let _ = std::fs::remove_file(&hook);
+        symlink(to, &hook).unwrap();
+    };
+    std::fs::write(&tracked, &old).unwrap();
+    relink("../../tracked");
+    let up = r.ok(&r.main, &["update-files"]);
+    assert!(up.contains("updated pre-commit hook"), "{up}");
+    assert_ne!(std::fs::read_to_string(&tracked).unwrap(), old);
+    assert!(hook.is_symlink());
+    r.ok(&r.main, &["hook", "uninstall"]);
+    assert!(!hook.is_symlink() && tracked.is_file());
+    relink("../../missing");
+    r.ok(&r.main, &["hook", "install"]);
+    assert!(hook.is_symlink() && r.main.join("missing").is_file());
+    // Within its own folder a link is the owner's.
+    std::fs::write(hooks.join("mine"), &old).unwrap();
+    relink("mine");
+    let up = r.ok(&r.main, &["update-files"]);
+    assert!(up.contains("updated pre-commit hook"), "{up}");
+
+    // The folder a link into the checkout: core.hooksPath's, then git's own.
+    let inside = r.main.join(".githooks");
+    let shared = r.root.join("shared-hooks");
+    symlink(&inside, &shared).unwrap();
+    std::fs::rename(&hooks, r.main.join(".git/hooks-kept")).unwrap();
+    symlink("../.githooks", &hooks).unwrap();
+    for config in [true, false] {
+        match config {
+            true => r.git(
+                &r.main,
+                &["config", "core.hooksPath", shared.to_str().unwrap()],
+            ),
+            false => r.git(&r.main, &["config", "--unset", "core.hooksPath"]),
+        };
+        std::fs::create_dir(&inside).unwrap();
+        r.ok(&r.main, &["hook", "install"]);
+        assert!(inside.join("pre-commit").is_file());
+        std::fs::remove_file(inside.join("pre-commit")).unwrap();
+        symlink(outside.join("made"), inside.join("pre-commit")).unwrap();
+        left_alone(&("hook", config));
+        std::fs::remove_dir_all(&inside).unwrap();
+        symlink(&outside, &inside).unwrap();
+        std::fs::rename(outside.join("live"), outside.join("pre-commit")).unwrap();
+        for cmd in [&["hook", "install"][..], &["hook", "uninstall"]] {
+            let err = r.refuses(&r.main, cmd);
+            assert!(err.contains(".githooks is a symlink"), "{cmd:?}: {err}");
+        }
+        r.ok(&r.main, &["update-files"]);
+        std::fs::rename(outside.join("pre-commit"), outside.join("live")).unwrap();
+        let live = std::fs::read_to_string(outside.join("live")).unwrap();
+        assert_eq!(live, old, "{config}");
+        std::fs::remove_file(&inside).unwrap();
+    }
+}
+
 /// `5w <args>` in the main checkout with HOME made to be `home`.
 fn cli_home(r: &Repo, home: &Path, args: &[&str]) -> Output {
     let mut c = Command::new(bin5w());
@@ -505,7 +626,7 @@ fn a_hooks_path_inside_the_git_dir_but_outside_its_hooks_is_judged_as_the_checko
     r.git(&r.main, &["config", "core.hooksPath", ".git/5w/hooks"]);
     let err = r.refuses(&r.main, &["hook", "install"]);
     assert!(
-        err.contains("is a symlink in a checkout or the git directory"),
+        err.contains("is a symlink in a checkout, the worktree root or the git directory"),
         "{err}"
     );
     r.ok(&r.main, &["update-files"]);
