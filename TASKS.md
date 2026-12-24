@@ -110,19 +110,6 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   Fix: since #218 the event that opened a review ends its chain, so ^trunk only saves work: a walk that ends with no opener reads that ref again without it. Or ship refuses a branch that contains a commit of refs/5w/review or refs/5w/log.
   Also, low, new with #218: (1) after a history rewrite that kept the At: text, the opener is not recognised and the walk runs on into the work, where a forged event would count for log and submits (~/r/andena has such logs, and reads right today). End also at a submit or land whose one parent is no event of the task. (2) audit: one event from a slow clock takes earlier ones across a close; say so in the comment in rounds, or accept it.
   Acceptance: the case above as a test in tests/flow/ship.rs, failing without the fix; submit 2 works after it.
-- [ ] #232 Accept by rule: a grant only the owner can write lets 5w land a reviewed, checked task on the local trunk @ship !3
-  and 5w pending lists what waits
-  Relayed by the overseeing session 2026-12-24, quoting the owner: "ah go ahead and get those built. your suggested rule is a good place to start."
-  Rule: independently reviewed, and the full check passes on the result of merging into the current trunk, means land on the local trunk. Never push.
-  5w checks the evidence itself. The row says it landed by rule. Easy to reverse. No grant: refuse, naming how the owner makes one.
-  Design note first (docs/accept-by-rule.md): how each piece of evidence is proved, and what a session could still forge.
-  Who may be granted what is the owner's: listed in the note, not settled.
-  Built 2026-12-24 on ship/task-232 (3382e12). Design note: docs/accept-by-rule.md; README "Accepting by rule". Commands: grant (prints the file, the owner installs it as root), reviewed, accept --by-rule [--dry-run], pending. Lint and full suite on desktop at 3382e12: PASS, 526 tests.
-  Reviewed in five rounds by two reviewers. Last verdict approve with nits at c765295; 3382e12 changes one refusal text and the note, and is not reviewed. Merges without conflict with each of the 17 and #233; not built together with them.
-  Not tried: a real root-owned /etc/5w/grants, a release build, pud as the check, a real sandbox.
-  Taken on recommendation, owner can reverse: decision and manual rows, .5w.toml and gate_trunk repositories stay the owner's; a branch holding another task's commits waits for that task; a grant counts only with ~/.config/5w/repos; a review is good for one landing.
-  Owner's questions: 1 which repositories, and this one while its sandbox is off? 2 does a review by the author's own subagent count (as built no, so today's reviews do not)? 3 which sessions may review? 4 which paths stay the owner's? 5 who may run --by-rule? 6 should 5w start the reviewer itself?
-  Limits: without a sandbox a session can write the records; the check must be a jail; rejected work copied or rebased into another branch is a new commit, for that branch's review to catch.
 - [ ] #233 Tests that time out on a FIFO leave 5w's git child behind, and it keeps a cargo slot for hours @tests !2 needs:207
   2026-12-24: two git children of hard-fifo-HEAD and hard-hidden-fifo-alternates-true (tests/flow/commit.rs on vcs/task-207) sat in open() of a deleted FIFO for four hours, parent 1. Each had inherited fd 10, a lock on /run/user/1000/cargo-slots/1 and /2 from the cargo wrapper, so every cargo on the laptop waited.
   Cause: Repo::cli_within (tests/flow/common.rs) kills 5w alone when time is up; the git it started lives on. That happens when 5w does hang, so when a test is run against code without its fix. tests/flow/config.rs and wt.rs each hold a copy of the same kill.
@@ -402,3 +389,16 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   Full suite, 2026-12-24, at the commit submitted now, pud run-jailed --offline on desktop: PASS, 505 tests (31 unit, 4 bench, 470 flow); clippy and fmt clean. Not reviewed yet.
   Taken on recommendation, owner can reverse: blocked rows are one closing line of ids, not a fourth group; in motion means the branch exists, since a delegation is stored nowhere; a branch fast-forwarded by hand and never submitted reads "no commits", as git cannot tell it from one just cut.
   Review, 2026-12-24, reviewer agent (claude-opus-5-6), by reading, with main's binary for what is on main already: APPROVE WITH NITS at 51604bc. Fixed: an unreadable worktree no longer looks clean, --json tells a rewritten branch from an unsubmitted one, blocked rows are in --json and --ids, --limit no longer changes the counts, and wording. Left: a submitted branch reset to the trunk, or one cut from a merged branch, reads as merged. Full suite on desktop: PASS, 505 tests. The fixes are not reviewed.
+- [x] #232 Accept by rule: a grant only the owner can write lets 5w land a reviewed, checked task on the local trunk @ship !3 via:review submitted:3382e12f9f0ea26d25036f672f563a800465cc8c branch:ship/task-232 reviewed:5365f2630f11f3473acf152890c8a6c1d5ec6ddd
+  and 5w pending lists what waits
+  Relayed by the overseeing session 2026-12-24, quoting the owner: "ah go ahead and get those built. your suggested rule is a good place to start."
+  Rule: independently reviewed, and the full check passes on the result of merging into the current trunk, means land on the local trunk. Never push.
+  5w checks the evidence itself. The row says it landed by rule. Easy to reverse. No grant: refuse, naming how the owner makes one.
+  Design note first (docs/accept-by-rule.md): how each piece of evidence is proved, and what a session could still forge.
+  Who may be granted what is the owner's: listed in the note, not settled.
+  Built 2026-12-24 on ship/task-232 (3382e12). Design note: docs/accept-by-rule.md; README "Accepting by rule". Commands: grant (prints the file, the owner installs it as root), reviewed, accept --by-rule [--dry-run], pending. Lint and full suite on desktop at 3382e12: PASS, 526 tests.
+  Reviewed in five rounds by two reviewers. Last verdict approve with nits at c765295; 3382e12 changes one refusal text and the note, and is not reviewed. Merges without conflict with each of the 17 and #233; not built together with them.
+  Not tried: a real root-owned /etc/5w/grants, a release build, pud as the check, a real sandbox.
+  Taken on recommendation, owner can reverse: decision and manual rows, .5w.toml and gate_trunk repositories stay the owner's; a branch holding another task's commits waits for that task; a grant counts only with ~/.config/5w/repos; a review is good for one landing.
+  Owner's questions: 1 which repositories, and this one while its sandbox is off? 2 does a review by the author's own subagent count (as built no, so today's reviews do not)? 3 which sessions may review? 4 which paths stay the owner's? 5 who may run --by-rule? 6 should 5w start the reviewer itself?
+  Limits: without a sandbox a session can write the records; the check must be a jail; rejected work copied or rebased into another branch is a new commit, for that branch's review to catch.
