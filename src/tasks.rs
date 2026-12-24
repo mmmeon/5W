@@ -1842,7 +1842,7 @@ fn add(repo: &Repo, args: &[String]) -> Res<()> {
         // title as `needs:#9`, a field nobody checked.
         if let Some(w) = field_word(&title) {
             bail!(
-                "splitting the title would leave {w:?}, which reads as a field — reword it, or put it in backticks"
+                "splitting the title would leave {w:?}, which reads as a field — reword it"
             );
         }
         println!(

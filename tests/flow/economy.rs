@@ -696,7 +696,7 @@ fn add_refuses_a_title_split_that_would_make_a_field_of_prose() {
         assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), head);
         assert_eq!(r.tasks(), tasks);
     }
-    // The fix the refusal names.
+    // Reworded, it goes in.
     let text = format!("this one waits on `needs:#99`; then {tail}");
     r.ok(&r.main, &["add", &text]);
     for cmd in ["doctor", "lint", "ci"] {
