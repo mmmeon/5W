@@ -1007,7 +1007,7 @@ fn self_update_installs_only_a_signed_matching_release() {
             asc.to_str().unwrap(),
             sums.to_str().unwrap(),
         ]);
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        gpg_worked(&o);
     };
     let untouched = |out: &str| {
         assert_eq!(std::fs::read(&rel.exe).unwrap(), before, "{out}");
@@ -1258,17 +1258,13 @@ fn queue_commits_are_signed_when_the_repository_signs() {
             .output()
             .unwrap()
     };
-    assert!(
-        gpg(&[
-            "--quick-generate-key",
-            "t <t@example.com>",
-            "ed25519",
-            "sign",
-            "never"
-        ])
-        .status
-        .success()
-    );
+    gpg_worked(&gpg(&[
+        "--quick-generate-key",
+        "t <t@example.com>",
+        "ed25519",
+        "sign",
+        "never",
+    ]));
     let fpr = String::from_utf8_lossy(&gpg(&["--with-colons", "--list-secret-keys"]).stdout)
         .lines()
         .find_map(|l| {
