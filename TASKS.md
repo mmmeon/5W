@@ -203,6 +203,13 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   Acceptance: a test that fails without the fix and leaves no branch.
 - [ ] #229 In a linked worktree of a bare repository, briefs drop cited documents and doctor checks the wrong hook @store !3 needs:221
   From the review of #221, 2026-12-24, by reading. (1) delegate looks for cited documents under repo.primary, now the bare directory, and leaves them out; missing_context_notes says nothing for a bare repository. Read them from the trunk's worktree. (2) doctor checks for a skipped pre-receive hook, not pre-commit, though commits are made there (src/upkeep.rs, repo.bare). (3) README: the default worktree root for hub/.git is hub/.git-wt.
+- [ ] #230 A main checkout 5w cannot write leaves TASKS.md behind main, and every later read takes the stale copy @queue !2
+  submit refuses the right branch
+  Seen in ~/r/sub-android, reported by the oversight session 2026-12-24; reproduced the same day on main's build in a scratch repository, with the main checkout's folder and TASKS.md made read-only as a sandbox does.
+  What happens: from a task worktree, "5w set 1 branch s/new" and "5w add" commit to main, then exit 1 saying the checkout was not updated and naming a git diff | git apply for the owner. So 5w does say so. But Repo::load_file (src/store.rs) reads the trunk checkout's working file, so that a row added by hand shows, and does not notice that the file is only an older commit's copy. After that: submit 1 says "no branch s/old", submit 1 s/new says "#1 names branch s/old, not s/new"; doctor says ok and notes nothing; each further edit prints a fix for its own commit only, so the owner has to run them all in order. Committing the file as it stands would undo the edits.
+  Fix: when the working file is, byte for byte, what an earlier trunk commit held (what held_commit and missed_commit_fix find for the index), it holds no hand edit: read the trunk's committed copy instead. With a real hand edit on top of an old copy, keep reading it, and say that it is behind. doctor notes a checkout left behind, with one command that covers every missed commit; the edit's own message names that same command. Decide whether an edit whose commit landed should still exit 1: a caller may retry it and add the row twice.
+  Waits: src/store.rs and doctor_findings are changed by #201 and #205.
+  Acceptance: end-to-end tests with a read-only main checkout: set branch, then submit from the worktree works; show and ready give the committed row; doctor names the one fix, and running it once after two edits leaves the checkout clean; a hand-added row still shows. Each fails without the fix.
 
 ## Done
 
