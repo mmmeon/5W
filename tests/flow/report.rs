@@ -128,7 +128,7 @@ fn a_recorded_command_is_one_line_whatever_its_arguments_hold() {
         l.to_string()
     };
     assert!(
-        row(&out).contains(&format!("`{command}` \u{2014} ")),
+        row(&out).contains(&format!("`{command}` \u{2014} not a task id: ")),
         "{out}"
     );
     // A record of two lines, from before or written by hand, is one row too.
