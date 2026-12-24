@@ -1252,7 +1252,11 @@ impl Releases {
     }
 
     pub fn asset() -> String {
-        format!("5w-{FAKE}-{}-unknown-linux-musl", std::env::consts::ARCH)
+        let system = match cfg!(target_os = "macos") {
+            true => "apple-darwin",
+            false => "unknown-linux-musl",
+        };
+        format!("5w-{FAKE}-{}-{system}", std::env::consts::ARCH)
     }
 
     pub fn dir(&self) -> PathBuf {
