@@ -410,6 +410,65 @@ fn doctor_in_a_bare_repository_notes_no_missing_context_doc() {
 }
 
 #[test]
+fn a_brief_asks_who_did_the_work_and_carries_what_the_delegator_knows() {
+    let r = Repo::new("brief-record");
+    r.ok(&r.main, &["add", "one"]);
+    let record = |args: &[&str]| {
+        let b = r.ok(&r.main, args);
+        let lines: Vec<&str> = b.lines().filter(|l| l.starts_with("record: ")).collect();
+        assert_eq!(lines.len(), 1, "{b}");
+        (lines[0].to_string(), b)
+    };
+    let asks = "--model <your exact model id, if you know it>";
+    let (plain, b) = record(&["delegate", "1"]);
+    assert!(plain.contains("--agent <") && plain.ends_with(asks), "{b}");
+    assert!(
+        b.find("record: ") < b.find("steps:"),
+        "before the footer: {b}"
+    );
+    let known = [
+        "delegate",
+        "1",
+        "--agent",
+        "p:fixer",
+        "--param",
+        "effort=low",
+        "--param",
+        "ctx=x[1m]",
+    ];
+    let want = format!(
+        "record: add to submit: --agent p:fixer --param effort=low --param 'ctx=x[1m]' {asks}"
+    );
+    assert_eq!(record(&known).0, want);
+    // Nothing is stored: the next brief does not know.
+    assert_eq!(record(&["delegate", "1"]).0, plain);
+    assert_eq!(r.git(&r.main, &["for-each-ref", "refs/5w"]), "");
+
+    for bad in [
+        &["--agent", "a b"][..],
+        &["--agent"],
+        &["--param", "effort"],
+        &["--param", "k=1", "--param", "k=2"],
+        &["--model", "m"],
+    ] {
+        let mut args = vec!["delegate", "1"];
+        args.extend(bad);
+        r.refuses(&r.main, &args);
+    }
+
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    std::fs::write(
+        r.main.join(".5w.toml"),
+        format!("{cfg}\n[delegate]\nfooter = \"mine: {{id}}\\n\"\n"),
+    )
+    .unwrap();
+    r.git(&r.main, &["commit", "-qam", "footer"]);
+    let (line, b) = record(&known);
+    assert_eq!(line, want);
+    assert!(b.ends_with(&format!("{want}\nmine: 1\n")), "{b}");
+}
+
+#[test]
 fn a_doc_link_inside_the_checkout_is_still_cited() {
     let r = Repo::new("refs-inside-link");
     std::fs::write(r.main.join("README.md"), "# 1 here\n").unwrap();

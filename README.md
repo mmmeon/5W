@@ -267,7 +267,7 @@ decision task; `submit` and `accept` warn on one, since nothing can check who di
 5w wt new faces/header          # branch + worktree, child of whatever you stand on
 cd "$(5w wt path faces/header)"
 # … work, commit (from a sandbox that cannot, hardened: 5w commit -m <msg> --all) …
-5w submit 14                    # worker: hands it back; records the tip
+5w submit 14                    # worker: hands it back; records the tip (--agent, --model, --param: who did it)
 
 5w review                       # supervisor: diffstat, drift since submit, the checklist
 5w ship faces/header            # verify, land one commit that closes the row, clean up — or:
@@ -349,10 +349,28 @@ refs/5w/review/14 ── submit ── reject ── submit ──┬── refs
 ```
 
 Each event is a commit whose message is a subject and then a line per field (`Review:`, `Task:`,
-`Branch:`, `At:`, and last `Rework:`, read to the end), chained onto the event before it. A submit
-takes the submitted tip as a parent — the second where it chains onto an earlier event, the only
-one where it opens the chain — and that tip's tree as its own, so one push of the ref carries the
+`Branch:`, `At:`, who did the work, and last `Rework:`, read to the end), chained onto the event
+before it. A submit takes the submitted tip as a parent — the second where it chains onto an earlier
+event, the only one where it opens the chain — and that tip's tree as its own, so one push of the ref carries the
 work under review with it, and `git diff main refs/5w/review/14` is the change.
+
+**A submit can say who did the work**, so rejections can later be compared across agents and models:
+
+```bash
+5w delegate 14 --agent general-opus --param effort=medium      # puts them in the brief, stores nothing
+5w submit 14 --agent general-opus --param effort=medium --model claude-opus-5-6
+```
+
+They are lines of the submit's event (`Agent:`, `Model:`, a `Param:` each), so every round keeps its
+own and they move to the log with it. All are optional, and one left out reads as unknown. **They are
+the caller's claim: nothing checks them.** Flags are the only source, because a subagent inherits its
+parent's environment and would record the wrong agent. The delegator knows the agent's name and the
+worker its exact model, so every brief has a `record:` line asking for both; an alias such as `opus`
+changes meaning over time. Params (8 at most) hold whatever else is known of the run, and 5w gives no
+key a meaning. A value that is not 1 to 80 letters, digits or `._:/@+-[]` is refused before anything
+is written. While the task is in review, `submit` again at the same commit with a flag corrects what
+was said and keeps the rest; a submit at a new commit inherits nothing. `submit`, `review` and `show`
+print them while the task is in review; afterwards, `git log refs/5w/log/14` has them.
 
 **A review ends.** An accept, a close without review, or a reopen taking a closed row back moves
 the chain to `refs/5w/log/14` and drops the live ref: from there the row is the record. Without
@@ -900,7 +918,8 @@ A job maps its forge's events onto two generic transitions:
 
 The task is the one unclosed row naming the branch; `--task <id>` names one when no row does, and is
 refused when that row names another branch. Each event is the ordinary `submit` or `accept`, with
-every check. A submit writes `refs/5w/review/<id>`; an accept commits to `refs/heads/<trunk>` and
+every check. A submit writes `refs/5w/review/<id>` and names no agent or model, since the change
+request's text is its author's (a later `5w submit <id> --agent …` adds them); an accept commits to `refs/heads/<trunk>` and
 moves the review to `refs/5w/log/<id>`. So the job fetches the trunk as a local branch first (`git
 fetch origin +main:main`), fetches the review refs with it, and **pushes back itself** what the
 event wrote: 5w never pushes. The templates push a review ref the events created or moved before
@@ -1068,7 +1087,8 @@ The queue is read by agents, so every read is priced in tokens.
   `show --json` and `next --json` print one task, so always every field, with `body`, `via`,
   `submitted`, `reviewed` and `archived`. `review --json` adds each submitted task's
   `tip`, `moved` (commits since submit), `diff` (shortstat against the trunk) and `behind` to the
-  short row, and to every field with `--full`.
+  short row, and to every field with `--full`. For a task in review, `show --json` and
+  `review --json` also carry `agent`, `model` and `params` (an object), each left out when unknown.
 - **A flag a command does not take is refused** (`unknown flag --jsn for ready (5w ready --help)`),
   not ignored: an agent that invents a flag learns so, instead of trusting output the flag never
   shaped. So are `wt`, `report`, `init` and `lint` (`unknown flag --x for wt ls (5w wt ls --help)`;
@@ -1215,7 +1235,8 @@ ship that rebased. A section built on either would be wrong in both directions, 
 `require_task = true` is the enforcement.
 
 Durations are between commit times (the committer date) — a review event's on its ref, an accept's
-on the trunk: a task submitted a day after the work was finished is measured from the submit. Blocked time still running is measured to now.
+on the trunk: a task submitted a day after the work was finished is measured from the submit, and one
+submitted again at the same commit, to correct who did it, from the first of the two. Blocked time still running is measured to now.
 
 ## Worktrees
 

@@ -72,9 +72,16 @@ event before it. The trunk keeps a row's birth and its death; what happens in be
 submit, a rejection and a re-submit move no branch and cost no queue commit.
 
 - The commit's message is a subject a person reads, then a line per field: `Review: submit|reject|land`,
-  `Task: <id>`, `Branch: <name>`, `At: <sha>` (a submit's tip), and last `Rework: <why>`, read to
-  the end of the message. A commit under the namespace that carries no `Review:` line says nothing
-  and is ignored.
+  `Task: <id>`, `Branch: <name>`, `At: <sha>` (a submit's tip), who did the work, and last
+  `Rework: <why>`, read to the end of the message. A commit under the namespace that carries no
+  `Review:` line says nothing and is ignored.
+- Who did the work is a submit's alone, each line optional and in this order: `Agent: <name>`,
+  `Model: <id>`, `Param: <key>=<value>` (one line each, 8 at most, no key twice). They are the
+  caller's claim: nothing checks them, and a missing one means unknown. A value is 1 to 80 ASCII
+  letters, digits or `._:/@+-[]`, the first a letter or digit; a key is 1 to 32 of `a-z`, `0-9`, `_`
+  and `-`, starting with a letter. A bad line is dropped and the event stands.
+- A second submit at the same `At:` corrects those lines: it carries all of them, changed or not. A
+  submit at a new tip, or after a reject, inherits none.
 - A submit takes the commit it submits as a parent — the second where it chains onto an earlier
   event, the only one where it opens the chain — and that commit's tree as its own, so one push of
   the ref carries the work under review with it.

@@ -4,7 +4,7 @@ use crate::queue::{self, Kind, State, Task};
 use crate::review;
 use crate::store::{self, Repo};
 use crate::util::{Res, Sty, parse_id, short, truncate};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 
@@ -19,7 +19,7 @@ read
   ls [filters] [out]      open and submitted tasks
   blocked | levels | all  what waits on what · counts · every queued task
   show <id> [--json]      one task, archived ones included
-  delegate <id>           the brief for whoever does it
+  delegate <id> [--agent <name>] [--param <key>=<value>]...   the brief for whoever does it; flags go in it, nothing is stored
   review [--checklist] [--json|--ids]   submitted work, with drift since submit
   doctor                  check the file
   audit [--since <rev|date>] [--json]   how this repository has used 5W, from its history
@@ -28,7 +28,7 @@ write (a queue edit commits itself to the trunk, and only itself)
   add <text> [fields] [--body <text>|-]   over-long text is split into title + body
   ask <from-id> <text> [--rec <text>]   worker: file an owner question linked to the task that raised it
   set <id> <area|level|lane|needs|from|branch|body> <value|->   body also --append <text|-> | --clear
-  submit <id> [branch]    worker: hand it back (writes the review ref, not a commit)
+  submit <id> [branch] [--agent <name>] [--model <id>] [--param <key>=<value>]...   worker: hand it back, saying who did it (writes the review ref, not a commit)
   accept <id>... [--at <rev>] [--force]   several ids: one commit; a refusal accepts none
   reject <id> <reason>    send it back (writes the review ref, not a commit)
   done <id> --<close> [answer]   close without review; flag per lane (--self, --decided <answer>)
@@ -174,6 +174,8 @@ struct Q<'a> {
     tasks: Vec<Task>,
     archived: Vec<Task>,
     done: HashSet<u64>,
+    /// The last review event of each task that has one.
+    events: HashMap<u64, review::Event>,
     sty: Sty,
 }
 
@@ -182,7 +184,7 @@ impl<'a> Q<'a> {
         let mut tasks = queue::parse(&repo.load()?);
         // The file holds a row's birth and its death; its review ref holds what
         // happened in between (`review`).
-        review::overlay(repo, &mut tasks);
+        let events = review::overlay(repo, &mut tasks);
         let archived = queue::parse(&repo.load_archive()?);
         let mut both = tasks.clone();
         both.extend(archived.iter().cloned());
@@ -233,6 +235,7 @@ impl<'a> Q<'a> {
             tasks,
             archived,
             done,
+            events,
             sty: Sty::new(),
         })
     }
@@ -243,6 +246,36 @@ impl<'a> Q<'a> {
             .chain(&self.archived)
             .find(|t| t.id == id)
             .ok_or_else(|| format!("no task #{id}"))
+    }
+
+    /// Who did the work `t` has in review, as its submit says.
+    fn worker(&self, t: &Task) -> review::Worker {
+        self.events
+            .get(&t.id)
+            .filter(|_| t.state == State::Review)
+            .map(|e| e.worker.clone())
+            .unwrap_or_default()
+    }
+
+    /// `worker` as JSON members, each with its leading comma; what is unknown is
+    /// left out.
+    fn worker_json(&self, t: &Task) -> String {
+        let w = self.worker(t);
+        let mut out = String::new();
+        for (name, v) in [("agent", &w.agent), ("model", &w.model)] {
+            if let Some(v) = v {
+                out += &format!(",\"{name}\":{}", js(v));
+            }
+        }
+        if !w.params.is_empty() {
+            let params: Vec<String> = w
+                .params
+                .iter()
+                .map(|(k, v)| format!("{}:{}", js(k), js(v)))
+                .collect();
+            out += &format!(",\"params\":{{{}}}", params.join(","));
+        }
+        out
     }
 
     fn is_archived(&self, id: u64) -> bool {
@@ -410,6 +443,7 @@ impl<'a> Q<'a> {
             if let Some(a) = &t.answer {
                 out += &format!(",\"answer\":{}", js(a));
             }
+            out += &self.worker_json(t);
         }
         out + "}"
     }
@@ -513,8 +547,8 @@ fn ids_str(v: &[u64]) -> String {
 const OUT: &[&str] = &["--json", "--ids", "--limit", "--full"];
 
 /// The flags each command takes, for the commands whose arguments are never
-/// free text; `None` for those that check their own (`add`, `accept`, `done`)
-/// or take text that may start with `--` (`reject`, `set`, `submit`).
+/// free text; `None` for those that check their own (`add`, `accept`, `done`,
+/// `submit`) or take text that may start with `--` (`reject`, `set`).
 fn flags_of(cmd: &str) -> Option<&'static [&'static str]> {
     Some(match cmd {
         "ready" | "next" | "ls" | "list" | "blocked" | "all" => OUT,
@@ -522,9 +556,8 @@ fn flags_of(cmd: &str) -> Option<&'static [&'static str]> {
         "review" => &["--checklist", "--json", "--ids", "--full"],
         "split" => &["--all"],
         "ask" => &["--rec"],
-        "delegate" | "branch" | "doctor" | "levels" | "archive" | "open" | "reopen" | "batch" => {
-            &[]
-        }
+        "delegate" => &["--agent", "--param"],
+        "branch" | "doctor" | "levels" | "archive" | "open" | "reopen" | "batch" => &[],
         _ => return None,
     })
 }
@@ -563,7 +596,7 @@ pub fn run(repo: &Repo, cmd: &str, args: &[String]) -> Res<()> {
         "levels" => levels(repo),
         "all" => all(repo, args),
         "show" => show(repo, args),
-        "delegate" => delegate(repo, arg(args, 0, "delegate <id>")?),
+        "delegate" => delegate(repo, args),
         "branch" => branch(repo, arg(args, 0, "branch <id>")?),
         "doctor" => doctor(repo),
         "add" => add(repo, args),
@@ -587,6 +620,83 @@ fn arg<'a>(args: &'a [String], i: usize, usage: &str) -> Res<&'a str> {
     args.get(i)
         .map(|s| s.as_str())
         .ok_or_else(|| format!("usage: 5w {usage}"))
+}
+
+/// The arguments of `cmd` that are not flags, and who did the work as its flags
+/// say: `--agent`, `--param` and, where the caller is the one who can know it,
+/// `--model`. Every value is checked here, before anything is written: `parse`
+/// lets a later line win, so a newline let through could turn a submit into a
+/// reject.
+fn worker_flags<'a>(
+    repo: &Repo,
+    cmd: &str,
+    args: &'a [String],
+    takes_model: bool,
+) -> Res<(Vec<&'a String>, review::Worker)> {
+    let mut rest = Vec::new();
+    let mut w = review::Worker::default();
+    let shown = |v: &str| format!("\"{}\"", crate::util::shown(v, 80));
+    let checked = |flag: &str, v: &str| {
+        if crate::config::is_worker_value(v) {
+            return Ok(v.to_string());
+        }
+        Err(format!(
+            "{flag} {} is not a name: letters, digits and ._:/@+-[] only, starting with a letter or digit, 80 at most — or leave it out",
+            shown(v)
+        ))
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let flag = a.as_str();
+        if !matches!(flag, "--agent" | "--param") && !(takes_model && flag == "--model") {
+            if flag.starts_with('-') {
+                return Err(unknown_flag(repo, cmd, flag));
+            }
+            rest.push(a);
+            continue;
+        }
+        let v = it
+            .next()
+            .ok_or_else(|| format!("{flag} needs a value ({} {cmd} --help)", repo.cfg.cmd_tasks))?;
+        if flag == "--param" {
+            let Some((k, value)) = v.split_once('=') else {
+                bail!("--param {} is not <key>=<value>", shown(v));
+            };
+            if !crate::config::is_param_key(k) {
+                bail!(
+                    "--param key {} is not a key: a-z, 0-9, _ and - only, starting with a letter, 32 at most",
+                    shown(k)
+                );
+            }
+            let value = checked(&format!("--param {k}"), value)?;
+            if w.params.iter().any(|p| p.0 == k) {
+                bail!("--param {k} is given twice");
+            }
+            w.params.push((k.to_string(), value));
+            continue;
+        }
+        let slot = if flag == "--agent" {
+            &mut w.agent
+        } else {
+            &mut w.model
+        };
+        if slot.replace(checked(flag, v)?).is_some() {
+            bail!("{flag} is given twice");
+        }
+    }
+    params_fit(&w)?;
+    Ok((rest, w))
+}
+
+fn params_fit(w: &review::Worker) -> Res<()> {
+    if w.params.len() > review::MAX_PARAMS {
+        bail!(
+            "{} params: a submit carries {} at most",
+            w.params.len(),
+            review::MAX_PARAMS
+        );
+    }
+    Ok(())
 }
 
 // --- reading ----------------------------------------------------------------------------
@@ -821,6 +931,7 @@ fn print_task(q: &Q, t: &Task) {
     if let Some(s) = &t.submitted {
         facts.push(format!("submitted at {}", short(s)));
     }
+    facts.extend(q.worker(t).facts());
     if let Some(r) = &t.reviewed {
         facts.push(format!("reviewed at {}", short(r)));
     }
@@ -940,7 +1051,9 @@ fn refs(text: &str) -> Vec<String> {
     out
 }
 
-fn delegate(repo: &Repo, id: &str) -> Res<()> {
+fn delegate(repo: &Repo, args: &[String]) -> Res<()> {
+    let (rest, given) = worker_flags(repo, "delegate", args, false)?;
+    let id = rest.first().ok_or("usage: 5w delegate <id>")?;
     let q = Q::load(repo)?;
     let t = q.get(parse_id(id)?)?;
     match t.state {
@@ -968,7 +1081,7 @@ fn delegate(repo: &Repo, id: &str) -> Res<()> {
     } else {
         None
     };
-    print!("{}", brief(&q, t, exists, wt.as_deref()));
+    print!("{}", brief(&q, t, exists, wt.as_deref(), &given));
     Ok(())
 }
 
@@ -1063,7 +1176,8 @@ fn warn_unresolved(repo: &Repo, area: Option<&str>, text: &str) {
 
 /// The brief for an open, delegable task. `exists` says whether its branch is
 /// already there and `wt` where its worktree is, which pick the setup step.
-fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>) -> String {
+/// `given` is what the delegator says of the worker, for it to hand back.
+fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worker) -> String {
     use std::fmt::Write;
     let repo = q.repo;
     let cfg = &repo.cfg;
@@ -1141,6 +1255,24 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>) -> String {
         let _ = writeln!(out, "conventions: {}", cfg.conventions.join(", "));
     }
     let _ = writeln!(out, "tier: {}", cfg.tier(t.level));
+    // Before the footer, so a project's own gets it too. Only the worker can know
+    // its exact model; an alias changes meaning over time.
+    let agent = match &given.agent {
+        Some(a) => crate::util::shell_word(a),
+        None => "<the agent name you were given, if any>".to_string(),
+    };
+    let params: String = given
+        .params
+        .iter()
+        .map(|(k, v)| {
+            let p = crate::util::shell_word(&format!("{k}={v}"));
+            format!(" --param {p}")
+        })
+        .collect();
+    let _ = writeln!(
+        out,
+        "record: add to submit: --agent {agent}{params} --model <your exact model id, if you know it>"
+    );
     let footer = cfg.brief_footer.clone().unwrap_or_else(|| {
         // `5w commit` only where it can run: unhardened it always refuses.
         let fallback = match crate::commit::gate() {
@@ -1187,6 +1319,7 @@ pub fn brief_costs(repo: &Repo) -> Res<Vec<(u64, usize, usize)>> {
                 t,
                 has,
                 trees.get(&b).filter(|_| has).map(|p| p.as_path()),
+                &review::Worker::default(),
             );
             (t.id, text.len(), crate::tokens::estimate(&text))
         })
@@ -1873,7 +2006,13 @@ fn set(repo: &Repo, args: &[String]) -> Res<()> {
 }
 
 fn submit(repo: &Repo, args: &[String]) -> Res<()> {
-    let id = parse_id(args.first().ok_or("usage: 5w submit <id> [branch]")?)?;
+    let usage =
+        "usage: 5w submit <id> [branch] [--agent <name>] [--model <id>] [--param <key>=<value>]...";
+    let (args, worker) = worker_flags(repo, "submit", args, true)?;
+    if args.len() > 2 {
+        bail!("{usage}");
+    }
+    let id = parse_id(args.first().ok_or(usage)?)?;
     let q = Q::load(repo)?;
     let t = q.get(id)?;
     if t.state == State::Done {
@@ -1888,7 +2027,7 @@ fn submit(repo: &Repo, args: &[String]) -> Res<()> {
         }
         bail!("#{id} is closed");
     }
-    let branch = match (args.get(1), &t.branch) {
+    let branch = match (args.get(1).copied(), &t.branch) {
         (Some(b), Some(tb)) if b != tb => bail!("#{id} names branch {tb}, not {b}"),
         (Some(b), _) => b.clone(),
         (None, Some(tb)) => tb.clone(),
@@ -1910,13 +2049,21 @@ fn submit(repo: &Repo, args: &[String]) -> Res<()> {
     }
     let tip =
         git::rev(&repo.primary, &format!("refs/heads/{branch}")).ok_or("cannot resolve branch")?;
-    submit_at(repo, t, &branch, &tip)
+    submit_at(repo, t, &branch, &tip, &worker)
 }
 
 /// Submit `t` as `branch` at `tip`: the event `submit` and `ci --event submit`
 /// share. It writes `refs/5w/review/<id>`, not a queue commit — the trunk keeps
-/// the row `[ ]` until it closes (`review::overlay`).
-pub fn submit_at(repo: &Repo, t: &Task, branch: &str, tip: &str) -> Res<()> {
+/// the row `[ ]` until it closes (`review::overlay`). `worker` is who did it; at
+/// the commit already submitted it corrects what that submit says, and only then
+/// does an earlier submit's stand: a new tip may be someone else's.
+pub fn submit_at(
+    repo: &Repo,
+    t: &Task,
+    branch: &str,
+    tip: &str,
+    worker: &review::Worker,
+) -> Res<()> {
     let id = t.id;
     if !crate::config::is_branch_name(branch) {
         bail!(
@@ -1945,11 +2092,16 @@ pub fn submit_at(repo: &Repo, t: &Task, branch: &str, tip: &str) -> Res<()> {
         bail!("#{id} names branch {b}, not {branch}");
     }
     let prev = review::last(repo, id);
+    let mut worker = worker.clone();
     if let Some(p) = &prev
         && p.kind == review::Kind::Submit
         && p.at.as_deref() == Some(tip)
     {
-        bail!("#{id} is already submitted at {}", short(tip));
+        worker = p.worker.corrected(&worker);
+        if worker == p.worker {
+            bail!("#{id} is already submitted at {}", short(tip));
+        }
+        params_fit(&worker)?;
     }
     // The full sha: a prefix is ambiguous once another object shares it, and could
     // name a different commit than the one submitted.
@@ -1961,17 +2113,27 @@ pub fn submit_at(repo: &Repo, t: &Task, branch: &str, tip: &str) -> Res<()> {
             id,
             branch: Some(branch.clone()),
             at: Some(sha.clone()),
+            worker: worker.clone(),
             rework: None,
             time: 0,
             commit: String::new(),
         },
         prev.as_ref(),
     )?;
-    println!("  #{id} submitted — {branch} at {}", short(&sha));
+    println!(
+        "  #{id} submitted — {branch} at {}{}",
+        short(&sha),
+        dotted(&worker)
+    );
     if let Some(h) = review::push_hint(repo, id) {
         println!("{h}");
     }
     Ok(())
+}
+
+/// ` · agent:… · model:… · key=value`, for the end of a line.
+fn dotted(w: &review::Worker) -> String {
+    w.facts().iter().map(|f| format!(" · {f}")).collect()
 }
 
 fn review(repo: &Repo, args: &[String]) -> Res<()> {
@@ -2025,8 +2187,14 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
             let num = |v: &Option<String>| v.clone().unwrap_or("null".into());
             let j = q.json(t, o.full, true);
             println!(
-                "{},\"tip\":{},\"moved\":{},\"diff\":{},\"behind\":{}}}",
+                "{}{},\"tip\":{},\"moved\":{},\"diff\":{},\"behind\":{}}}",
                 &j[..j.len() - 1],
+                // The short row carries no field beyond the list's.
+                if o.full {
+                    String::new()
+                } else {
+                    q.worker_json(t)
+                },
                 tip.as_deref().map(js).unwrap_or("null".into()),
                 num(&moved),
                 stat.as_deref()
@@ -2044,9 +2212,15 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
                 _ => String::new(),
             };
             println!(
-                "    {} · git diff {range}{behind}",
-                stat.as_deref().unwrap_or_default().trim()
+                "    {} · git diff {range}{behind}{}",
+                stat.as_deref().unwrap_or_default().trim(),
+                dotted(&q.worker(t))
             );
+        } else {
+            let who = q.worker(t).facts();
+            if !who.is_empty() {
+                println!("    {}", who.join(" · "));
+            }
         }
     }
     if o.json || o.ids {
@@ -2459,6 +2633,7 @@ fn reject(repo: &Repo, args: &[String]) -> Res<()> {
             id,
             branch,
             at: None,
+            worker: review::Worker::default(),
             rework: Some(reason.trim().to_string()),
             time: 0,
             commit: String::new(),

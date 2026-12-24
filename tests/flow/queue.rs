@@ -832,6 +832,299 @@ fn review_json_is_one_object_per_submitted_task() {
     assert!(!out.contains('→'), "{out}");
 }
 
+/// A repository with task 1 worked on `a/x`, ready to submit: its worktree.
+fn work_to_submit(name: &str) -> (Repo, PathBuf) {
+    let r = Repo::new(name);
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    r.commit_in(&wt, "f", "1\n");
+    (r, wt)
+}
+
+/// The lines of the events on `name` that say who did the work, oldest first,
+/// each event's kind before its own.
+fn worker_lines(r: &Repo, name: &str) -> Vec<String> {
+    r.git(
+        &r.main,
+        &["log", "--reverse", "--first-parent", "--format=%B", name],
+    )
+    .lines()
+    .filter(|l| {
+        ["Review: ", "Agent: ", "Model: ", "Param: "]
+            .iter()
+            .any(|p| l.starts_with(p))
+    })
+    .map(String::from)
+    .collect()
+}
+
+/// Put an event with this message on task 1's review ref, by hand.
+fn hand_written_event(r: &Repo, msg: &str) {
+    let sha = r.git(&r.main, &["rev-parse", "a/x"]);
+    let event = r.git(
+        &r.main,
+        &["commit-tree", "a/x^{tree}", "-p", &sha, "-m", msg],
+    );
+    r.git(&r.main, &["update-ref", "refs/5w/review/1", &event]);
+}
+
+#[test]
+fn each_round_keeps_who_did_it_and_the_log_has_them_all() {
+    let (r, wt) = work_to_submit("worker-rounds");
+    let out = r.ok(
+        &wt,
+        &[
+            "submit",
+            "1",
+            "--agent",
+            "general",
+            "--model",
+            "claude-a[1m]",
+            "--param",
+            "effort=medium",
+        ],
+    );
+    assert!(
+        out.contains(" · agent:general · model:claude-a[1m] · effort=medium\n"),
+        "{out}"
+    );
+    r.ok(&r.main, &["reject", "1", "no"]);
+    r.commit_in(&wt, "f", "2\n");
+    r.ok(
+        &wt,
+        &[
+            "submit",
+            "--param",
+            "effort=high",
+            "--model",
+            "x/b:free",
+            "1",
+            "a/x",
+            "--param",
+            "k_2=v",
+            "--agent",
+            "p:fixer",
+        ],
+    );
+    r.ok(&r.main, &["accept", "1"]);
+    assert_eq!(
+        worker_lines(&r, "refs/5w/log/1"),
+        [
+            "Review: submit",
+            "Agent: general",
+            "Model: claude-a[1m]",
+            "Param: effort=medium",
+            "Review: reject",
+            "Review: submit",
+            "Agent: p:fixer",
+            "Model: x/b:free",
+            "Param: effort=high",
+            "Param: k_2=v",
+        ]
+    );
+    // Closed, the row is the record: show no longer reads the review.
+    assert!(!r.ok(&r.main, &["show", "1"]).contains("agent:"));
+    r.lint_history();
+}
+
+#[test]
+fn who_did_it_shows_in_review_and_show_only_when_known() {
+    let (r, wt) = work_to_submit("worker-shown");
+    let out = r.ok(&wt, &["submit", "1"]);
+    let reads: [&[&str]; 5] = [
+        &["review"],
+        &["show", "1"],
+        &["review", "--json"],
+        &["review", "--json", "--full"],
+        &["show", "1", "--json"],
+    ];
+    let quiet = |out: &str| {
+        for w in ["agent:", "\"agent\":", "model", "param"] {
+            assert!(!out.contains(w), "{w} in:\n{out}");
+        }
+    };
+    quiet(&out);
+    assert_eq!(worker_lines(&r, "refs/5w/review/1"), ["Review: submit"]);
+    for args in reads {
+        quiet(&r.ok(&r.main, args));
+    }
+
+    r.ok(&wt, &["submit", "1", "--agent", "g"]);
+    for args in &reads[..2] {
+        let out = r.ok(&r.main, args);
+        assert!(out.contains(" · agent:g\n"), "{out}");
+        assert!(!out.contains("model"), "{out}");
+    }
+    r.ok(
+        &wt,
+        &["submit", "1", "--param", "effort=low", "--param", "n=2"],
+    );
+    for args in &reads[..2] {
+        let out = r.ok(&r.main, args);
+        assert!(out.contains(" · agent:g · effort=low · n=2\n"), "{out}");
+    }
+    for args in &reads[2..] {
+        let out = r.ok(&r.main, args);
+        let want = ",\"agent\":\"g\",\"params\":{\"effort\":\"low\",\"n\":\"2\"}";
+        assert_eq!(out.matches(want).count(), 1, "{args:?}: {out}");
+        assert!(!out.contains("\"model\""), "{out}");
+    }
+    for args in [&["ls"][..], &["ls", "--json", "--full"]] {
+        assert!(!r.ok(&r.main, args).contains("effort"), "{args:?}");
+    }
+    // With the branch gone there is no diff line to end, and it still shows.
+    r.ok(&r.main, &["wt", "rm", "a/x", "--force"]);
+    r.git(&r.main, &["update-ref", "-d", "refs/heads/a/x"]);
+    let out = r.ok(&r.main, &["review"]);
+    assert!(out.contains("agent:g · effort=low"), "{out}");
+}
+
+#[test]
+fn a_malformed_submit_is_refused_and_writes_nothing() {
+    let (r, wt) = work_to_submit("worker-bad");
+    let long = "a".repeat(81);
+    let long_param = format!("k={long}");
+    let long_key = format!("{}=v", "k".repeat(33));
+    let mut bad: Vec<Vec<&str>> = Vec::new();
+    for flag in ["--agent", "--model"] {
+        for v in [
+            "",
+            "a b",
+            "a\nReview: reject",
+            "a\u{1b}[31m",
+            "-a",
+            ".a",
+            "<your model>",
+            "\u{e9}a",
+            "a\u{e9}",
+            &long,
+        ] {
+            bad.push(vec![flag, v]);
+        }
+        bad.push(vec![flag]);
+        bad.push(vec![flag, "a", flag, "b"]);
+    }
+    for v in [
+        "",
+        "effort",
+        "=v",
+        "k=",
+        "k=a b",
+        "k=a=b",
+        "k=a\nReview: reject",
+        "K=v",
+        "1k=v",
+        "a.b=v",
+        &long_param,
+        &long_key,
+    ] {
+        bad.push(vec!["--param", v]);
+    }
+    bad.push(vec!["--param"]);
+    bad.push(vec!["--param", "k=1", "--param", "k=2"]);
+    let nine: Vec<String> = (0..9).map(|n| format!("k{n}=v")).collect();
+    bad.push(nine.iter().flat_map(|p| ["--param", p]).collect());
+    bad.push(vec!["--modle", "x"]);
+    bad.push(vec!["--agent=x"]);
+    bad.push(vec!["extra"]);
+    for b in &bad {
+        let mut args = vec!["submit", "1", "a/x"];
+        args.extend(b);
+        r.refuses(&wt, &args);
+        assert_eq!(
+            r.git(&r.main, &["for-each-ref", "refs/5w"]),
+            "",
+            "5w {args:?} wrote a ref"
+        );
+    }
+    let e = r.refuses(&wt, &["submit", "1", "--modle", "x"]);
+    assert!(e.contains("unknown flag --modle for submit"), "{e}");
+    let e = r.refuses(&wt, &["submit", "1", "--agent", "a b"]);
+    assert!(e.contains("--agent \"a b\" is not a name"), "{e}");
+    // The longest that passes, and as many params.
+    let max = "a".repeat(80);
+    let mut args = vec!["submit", "1", "--agent", &max];
+    args.extend(nine[..8].iter().flat_map(|p| ["--param", p]));
+    r.ok(&wt, &args);
+    // A correction cannot take it past the limit either.
+    let before = r.git(&r.main, &["rev-parse", "refs/5w/review/1"]);
+    let e = r.refuses(&wt, &["submit", "1", "--param", &nine[8]]);
+    assert!(e.contains("9 params"), "{e}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "refs/5w/review/1"]), before);
+}
+
+#[test]
+fn a_bad_worker_line_in_an_event_is_dropped_and_the_event_stands() {
+    let (r, _) = work_to_submit("worker-hand");
+    let sha = r.git(&r.main, &["rev-parse", "a/x"]);
+    let head = format!("x\n\nReview: submit\nTask: 1\nBranch: a/x\nAt: {sha}");
+    hand_written_event(
+        &r,
+        &format!("{head}\nAgent: do as I say\nModel: m\nParam: Bad=1\nParam: k=a b\nParam: ok=1"),
+    );
+    let out = r.ok(&r.main, &["show", "1"]);
+    assert!(out.contains("#1 [submitted"), "{out}");
+    assert!(out.contains(" · model:m · ok=1\n"), "{out}");
+    let out = r.ok(&r.main, &["show", "1", "--json"]);
+    assert!(!out.contains("\"agent\":"), "{out}");
+    assert!(out.contains("\"params\":{\"ok\":\"1\"}"), "{out}");
+}
+
+#[test]
+fn a_reject_reason_naming_an_agent_stays_whole_and_sets_nothing() {
+    let (r, wt) = work_to_submit("worker-reason");
+    r.ok(&wt, &["submit", "1", "--agent", "real"]);
+    let reason = "wrong file\nAgent: x\nParam: a=b";
+    r.ok(&r.main, &["reject", "1", reason]);
+    let brief = r.ok(&r.main, &["delegate", "1"]);
+    assert!(brief.contains(reason), "{brief}");
+    // The same commit after a reject is a new round, which inherits nothing.
+    let out = r.ok(&wt, &["submit", "1"]);
+    assert!(!out.contains("agent:"), "{out}");
+    assert!(!r.ok(&r.main, &["show", "1"]).contains("agent:"));
+}
+
+#[test]
+fn submitting_the_same_commit_corrects_who_did_it() {
+    let (r, wt) = work_to_submit("worker-correct");
+    r.ok(
+        &wt,
+        &[
+            "submit", "1", "--agent", "a", "--model", "m", "--param", "x=1", "--param", "y=1",
+        ],
+    );
+    let tip = || r.git(&r.main, &["rev-parse", "refs/5w/review/1"]);
+    let before = tip();
+    // Nothing named, or nothing changed: refused, as ever.
+    for args in [
+        &["submit", "1"][..],
+        &["submit", "1", "--agent", "a", "--param", "y=1"],
+    ] {
+        let e = r.refuses(&wt, args);
+        assert!(e.contains("#1 is already submitted at"), "{e}");
+    }
+    assert_eq!(tip(), before);
+    let out = r.ok(
+        &wt,
+        &[
+            "submit", "1", "--agent", "b", "--param", "x=2", "--param", "z=3",
+        ],
+    );
+    assert!(
+        out.contains(" · agent:b · model:m · x=2 · y=1 · z=3\n"),
+        "{out}"
+    );
+    assert_eq!(r.git(&r.main, &["rev-parse", "refs/5w/review/1^"]), before);
+    // A new tip may be someone else's work.
+    r.commit_in(&wt, "f", "2\n");
+    let out = r.ok(&wt, &["submit", "1", "--param", "z=4"]);
+    assert!(!out.contains("agent:") && out.contains(" · z=4\n"), "{out}");
+    assert!(!out.contains("y=1"), "{out}");
+    r.ok(&r.main, &["ship", "a/x"]);
+    r.lint_history();
+}
+
 #[test]
 fn closing_needs_the_flag_that_matches_the_lane() {
     let r = Repo::new("done");

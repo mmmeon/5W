@@ -76,6 +76,49 @@ impl Kind {
     }
 }
 
+/// The most params one submit carries.
+pub const MAX_PARAMS: usize = 8;
+
+/// Who did the submitted work, as the submit's caller says: a claim nothing
+/// checks, each part absent when not given. 5W gives no param key a meaning.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Worker {
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub params: Vec<(String, String)>,
+}
+
+impl Worker {
+    /// Set `key` in place, or add it after the others.
+    fn set_param(&mut self, key: &str, value: &str) {
+        match self.params.iter_mut().find(|(k, _)| k == key) {
+            Some(p) => p.1 = value.to_string(),
+            None => self.params.push((key.to_string(), value.to_string())),
+        }
+    }
+
+    /// `self`, with what `newer` names put over it.
+    pub fn corrected(&self, newer: &Worker) -> Worker {
+        let mut out = self.clone();
+        out.agent = newer.agent.clone().or(out.agent);
+        out.model = newer.model.clone().or(out.model);
+        for (k, v) in &newer.params {
+            out.set_param(k, v);
+        }
+        out
+    }
+
+    /// The parts known, as text output shows them.
+    pub fn facts(&self) -> Vec<String> {
+        let named = |n: &str, v: &Option<String>| v.as_ref().map(|v| format!("{n}:{v}"));
+        named("agent", &self.agent)
+            .into_iter()
+            .chain(named("model", &self.model))
+            .chain(self.params.iter().map(|(k, v)| format!("{k}={v}")))
+            .collect()
+    }
+}
+
 /// One event on a task's review ref.
 #[derive(Clone, Debug)]
 pub struct Event {
@@ -84,6 +127,8 @@ pub struct Event {
     pub branch: Option<String>,
     /// The commit submitted, or the commit reviewed.
     pub at: Option<String>,
+    /// Who did the work: a submit's alone.
+    pub worker: Worker,
     /// Why it was sent back.
     pub rework: Option<String>,
     /// Committer time, seconds since the epoch.
@@ -120,6 +165,15 @@ fn message(repo: &Repo, e: &Event) -> String {
     if let Some(a) = &e.at {
         m += &format!("\nAt: {a}");
     }
+    if let Some(a) = &e.worker.agent {
+        m += &format!("\nAgent: {a}");
+    }
+    if let Some(v) = &e.worker.model {
+        m += &format!("\nModel: {v}");
+    }
+    for (k, v) in &e.worker.params {
+        m += &format!("\nParam: {k}={v}");
+    }
     // Last, and read to the end: a reason may run to several lines.
     if let Some(r) = &e.rework {
         m += &format!("\nRework: {r}");
@@ -130,10 +184,13 @@ fn message(repo: &Repo, e: &Event) -> String {
 /// An event from a commit's message; `None` for a commit that is not one, so a
 /// ref someone else wrote under the namespace is ignored rather than trusted —
 /// one whose `Branch` is not a branch name or whose `At` is not hex included,
-/// since both reach git.
+/// since both reach git. A bad `Agent`, `Model` or `Param` reaches nothing, so
+/// it alone is dropped and the event stands.
 fn parse(commit: &str, time: i64, text: &str) -> Option<Event> {
     let mut kind = None;
     let (mut id, mut branch, mut at, mut rework) = (None, None, None, None);
+    let mut worker = Worker::default();
+    let good = |v: &str| crate::config::is_worker_value(v);
     let mut lines = text.lines();
     while let Some(l) = lines.next() {
         match l.split_once(": ") {
@@ -141,6 +198,17 @@ fn parse(commit: &str, time: i64, text: &str) -> Option<Event> {
             Some(("Task", v)) => id = v.trim().parse::<u64>().ok(),
             Some(("Branch", v)) => branch = Some(v.trim().to_string()),
             Some(("At", v)) => at = Some(v.trim().to_string()),
+            Some(("Agent", v)) if good(v.trim()) => worker.agent = Some(v.trim().to_string()),
+            Some(("Model", v)) if good(v.trim()) => worker.model = Some(v.trim().to_string()),
+            Some(("Param", v)) => {
+                if let Some((k, v)) = v.trim().split_once('=')
+                    && crate::config::is_param_key(k)
+                    && good(v)
+                    && (worker.params.len() < MAX_PARAMS || worker.params.iter().any(|p| p.0 == k))
+                {
+                    worker.set_param(k, v);
+                }
+            }
             Some(("Rework", v)) => {
                 let rest: Vec<&str> = std::iter::once(v).chain(lines).collect();
                 rework = Some(rest.join("\n").trim().to_string());
@@ -157,11 +225,16 @@ fn parse(commit: &str, time: i64, text: &str) -> Option<Event> {
     {
         return None;
     }
+    let kind = kind?;
+    if kind != Kind::Submit {
+        worker = Worker::default();
+    }
     Some(Event {
-        kind: kind?,
+        kind,
         id: id?,
         branch,
         at,
+        worker,
         rework,
         time,
         commit: commit.to_string(),
@@ -300,12 +373,15 @@ pub fn last(repo: &Repo, id: u64) -> Option<Event> {
 /// The state the refs put over what the file says. A closed row is closed —
 /// the file is the death certificate — and anything else takes its state,
 /// `submitted:`, `branch:` and `rework:` from its last review event — but for
-/// the branch of a rejected row that names one, which is the row's own.
-pub fn overlay(repo: &Repo, tasks: &mut [Task]) {
+/// the branch of a rejected row that names one, which is the row's own. Returns
+/// the events it read, for what a row has no field for.
+pub fn overlay(repo: &Repo, tasks: &mut [Task]) -> HashMap<u64, Event> {
     if tasks.iter().all(|t| t.state == State::Done) {
-        return;
+        return HashMap::new();
     }
-    apply(&latest(repo), tasks);
+    let events = latest(repo);
+    apply(&events, tasks);
+    events
 }
 
 /// `overlay` against events already read: for a caller holding several parses
@@ -401,6 +477,7 @@ pub fn carry(repo: &Repo, id: u64, at: &str) -> Res<()> {
             id,
             branch: prev.as_ref().and_then(|e| e.branch.clone()),
             at: Some(at.to_string()),
+            worker: Worker::default(),
             rework: None,
             time: 0,
             commit: String::new(),

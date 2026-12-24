@@ -3328,6 +3328,16 @@ fn ci_events_submit_and_accept_a_change_request() {
     let ref_before = tip(&ci, "refs/5w/review/1");
     assert!(r.ok(&ci, &submit).contains("#1 already submitted at"));
     assert_eq!(tip(&ci, "refs/5w/review/1"), ref_before);
+    // The event says nothing of who did the work: a submit by whoever knows does.
+    assert!(!out.contains("agent:"), "{out}");
+    let c = ci_clone(&r, &forge, "ci-c");
+    r.git(&c, &["branch", "-q", "a/x", "origin/a/x"]);
+    r.ok(&c, &submit);
+    let event = |rev: &str| r.git(&c, &["log", "-1", "--format=%B", rev]);
+    assert!(!event("refs/5w/review/1").contains("Agent:"));
+    let filled = r.ok(&c, &["submit", "1", "--agent", "g"]);
+    assert!(filled.contains(" · agent:g\n"), "{filled}");
+    assert!(event("refs/5w/review/1").contains("\nAgent: g"));
     r.git(&ci, &["push", "-q", "origin", "refs/5w/review/1"]);
 
     // A second job raced it: its push is refused, since its own event chains

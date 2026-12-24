@@ -1123,7 +1123,10 @@ fn submit_event(repo: &Repo, branch: &str, head: Option<&str>, task: Option<u64>
                 "5w ci: #{id} was rejected at {} — a new commit on {branch} submits it again",
                 short(&r)
             ),
-            _ => crate::tasks::submit_at(repo, &t, branch, &head)?,
+            _ => {
+                // The change request's text is its author's: it names no worker.
+                crate::tasks::submit_at(repo, &t, branch, &head, &Default::default())?
+            }
         },
     }
     Ok(())
