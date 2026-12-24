@@ -310,7 +310,8 @@ fn logged(rec: &str) -> Option<Logged<'_>> {
 /// the one before it first): below lies the work, whose messages are the
 /// worker's and no events. After a history rewrite that parent is not what `At:`
 /// says, so a submit or land with one parent ends it too, unless that parent is
-/// an event of the task.
+/// an event of the task. A note there, or an event `commits` leaves out, reads as
+/// the work would: 5w writes neither below a submit with one parent.
 fn walk<'a>(
     tip: &'a str,
     commits: impl Iterator<Item = Logged<'a>>,
@@ -616,7 +617,7 @@ pub fn unfetched_remotes(repo: &Repo) -> Vec<String> {
 /// Every task's review events, finished rounds included, by id and oldest
 /// first: one walk of both namespaces, for `audit` and `ship`. Each ref's chain
 /// is read as `log` reads it, so a message on the submitted work is no event,
-/// and where the trunk cut any short, a second walk reads them all without it.
+/// and those of a task the trunk cut short come from a second walk without it.
 pub fn all_logs(repo: &Repo) -> HashMap<u64, Vec<Event>> {
     let p = &repo.primary;
     let trunk = format!("refs/heads/{}", repo.trunk);
@@ -626,20 +627,27 @@ pub fn all_logs(repo: &Repo) -> HashMap<u64, Vec<Event>> {
         return HashMap::new();
     };
     let read = |not| git::review_events(p, not).map(|text| logs_of(&text, &tips));
-    let Ok((out, cut)) = read(not) else {
+    let Ok((mut out, cut)) = read(not) else {
         return HashMap::new();
     };
-    if !cut || not.is_none() {
-        return out;
+    if !cut.is_empty()
+        && not.is_some()
+        && let Ok((mut whole, _)) = read(None)
+    {
+        // Only theirs: below another's opener lies work, whose messages a history
+        // rewrite can make read as events.
+        for id in cut {
+            out.extend(whole.remove_entry(&id));
+        }
     }
-    read(None).map_or(out, |(whole, _)| whole)
+    out
 }
 
 /// The events of each ref in `git::review_tips`' text, from the commits in
-/// `git::review_events`', and whether a chain ran on to a commit not there.
-fn logs_of(text: &str, tips: &str) -> (HashMap<u64, Vec<Event>>, bool) {
+/// `git::review_events`', and the tasks whose chain ran on to a commit not there.
+fn logs_of(text: &str, tips: &str) -> (HashMap<u64, Vec<Event>>, HashSet<u64>) {
     let mut out: HashMap<u64, Vec<Event>> = HashMap::new();
-    let mut cut = false;
+    let mut cut = HashSet::new();
     let commits: HashMap<&str, Logged> = text
         .split('\x01')
         .filter_map(logged)
@@ -671,7 +679,9 @@ fn logs_of(text: &str, tips: &str) -> (HashMap<u64, Vec<Event>>, bool) {
             }),
             id,
         );
-        cut |= next.is_some_and(|n| !seen.contains(&(id, n)));
+        if next.is_some_and(|n| !seen.contains(&(id, n))) {
+            cut.insert(id);
+        }
         events.reverse();
         out.entry(id).or_default().extend(events);
     }
