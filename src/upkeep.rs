@@ -302,6 +302,20 @@ impl HookAt {
         }
     }
 
+    /// Whether the hook has an execute bit: git skips one that has none.
+    pub fn is_executable(&self) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(self.real()).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+
+    /// Make the hook executable. Judged first, so no link is followed in a checkout.
+    pub fn make_executable(&self) -> Res<()> {
+        use std::os::unix::fs::PermissionsExt;
+        self.judge()?;
+        fs::set_permissions(self.real(), fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("cannot make {} executable: {e}", self.path.display()))
+    }
+
     /// Write `script` as the hook, executable. In a checkout judged first and
     /// written by `util::write_file_mode`; the owner's directory as a plain
     /// write, through a link there.
