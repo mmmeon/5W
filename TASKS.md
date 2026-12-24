@@ -106,6 +106,8 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
 - [ ] #259 Should wt rm --force also refuse to delete an ignored repository nested in a worktree >owner from:#199 @wt
   as #189 decided for a submodule's in-tree history?
   Recommendation: No: --force stays an explicit discard; plain wt rm, prune and ship now refuse and name the repository
+- [ ] #261 a review log cut short by a shallow fetch, or by a rewritten submit, still reads as no rejection !3 @ship needs:240
+  From the reviews of #240, 2026-12-24, by reading and plain git; on main before it. (a) In a clone that fetched refs/5w/* with --depth 1, git prints the tip with no parent and exits 0, so walk() in src/review.rs takes the chain for whole: with a chain of submit a/x, reject, submit a/y, ship a/x finds no reject and, with require_task off, goes on. Only ci refuses a shallow clone. Fix: a chain whose last commit is listed in the shallow file, and is not known to open the review, is an error naming git fetch --unshallow. (b) A submit with one parent that At: does not name, whose parent is an event on the trunk, hides the rounds below it, in a task's finished log too since #240 re-reads only the chain that was cut. Marking it cut makes a landed work message count as an event (test a_cut_chain_adds_no_event_to_another_task), so it needs a way to tell the two apart, or a line in the README. (c) A review ref that is a dangling symbolic ref is skipped by every git call and reads as no review; 5w never writes one. Acceptance: a test for (a), refused with the trunk unchanged, failing without the fix; a decision written down for (b) and (c).
 
 ## Done
 
