@@ -1849,14 +1849,20 @@ fn status_groups_rows_by_who_they_wait_on() {
     let deck = status_group(&out, "ON DECK 1");
     assert!(deck.contains("waiting one"), "{out}");
     assert!(out.ends_with("1 blocked: #4\n"), "{out}");
-    assert_eq!(r.ok(&r.main, &["status", "--ids"]), "1\n5\n2\n3\n");
+    assert_eq!(r.ok(&r.main, &["status", "--ids"]), "1\n5\n2\n3\n4\n");
+    // A limit cuts the rows, not the count.
+    let few = r.ok(&r.main, &["status", "--limit", "1"]);
+    assert!(
+        few.starts_with("NEEDS YOU 2\n") && few.contains("… 3 more (--limit)\n1 blocked: #4\n"),
+        "{few}"
+    );
     let json = r.ok(&r.main, &["status", "--json"]);
     let groups: Vec<bool> = json
         .lines()
-        .zip(["needs_you", "needs_you", "in_motion", "on_deck"])
+        .zip(["needs_you", "needs_you", "in_motion", "on_deck", "blocked"])
         .map(|(l, g)| l.contains(&format!("\"group\":\"{g}\"")))
         .collect();
-    assert_eq!(groups, [true; 4], "{json}");
+    assert_eq!(groups, [true; 5], "{json}");
     assert!(json.lines().last().unwrap().ends_with("\"git\":null}"));
 
     // Nothing left, and a filter.
@@ -1904,6 +1910,20 @@ fn status_shows_what_git_holds_of_a_branch() {
     r.commit_in(&wt, "f", "c\n");
     let out = r.ok(&r.main, &["status"]);
     assert!(out.contains("submitted, moved since (+1 commits)"), "{out}");
+    // Rewritten, the commits since cannot be counted; it has moved all the same.
+    let json = r.ok(&r.main, &["status", "--json"]);
+    assert!(json.contains("\"moved\":true,\"since\":1}"), "{json}");
+    r.git(&wt, &["reset", "-q", "--soft", "main~1"]);
+    r.git(&wt, &["commit", "-qm", "rewritten"]);
+    let json = r.ok(&r.main, &["status", "--json"]);
+    assert!(json.contains("\"moved\":true,\"since\":null}"), "{json}");
+    // A worktree git cannot read is not a clean one.
+    let index = PathBuf::from(r.git(&wt, &["rev-parse", "--absolute-git-dir"])).join("index");
+    let kept = std::fs::read(&index).unwrap();
+    std::fs::write(&index, "not an index").unwrap();
+    let out = r.ok(&r.main, &["status"]);
+    std::fs::write(&index, kept).unwrap();
+    assert!(out.contains("dirty: unknown"), "{out}");
     r.ok(&r.main, &["reject", "1", "no"]);
     let out = r.ok(&r.main, &["status"]);
     assert!(
@@ -1923,5 +1943,5 @@ fn status_shows_what_git_holds_of_a_branch() {
     r.ok(&r.main, &["wt", "rm", "s/task-1"]);
     r.git(&r.main, &["branch", "-D", "s/task-1"]);
     let out = r.ok(&r.main, &["status"]);
-    assert!(out.contains("branch is gone"), "{out}");
+    assert!(out.contains("no such branch here · sent back\n"), "{out}");
 }
