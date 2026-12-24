@@ -509,7 +509,7 @@ fn rounds(
     let in_window = |t: i64| start.is_none_or(|s| t >= s);
     let mut out = Vec::new();
     for id in ids {
-        let mut events = reviews.get(&id).into_iter().flatten().peekable();
+        let mut events = reviews.get(&id).map_or(&[][..], |v| v);
         let mut closes = closes.get(&id).into_iter().flatten();
         let mut last: Option<&Event> = None;
         let mut push = |submit: Option<&Event>, end, inside| {
@@ -522,7 +522,18 @@ fn rounds(
         };
         loop {
             let close = closes.next();
-            while let Some(e) = events.next_if(|e| close.is_none_or(|c| e.time <= c.time)) {
+            // In the order they were written: one dated late, by a clock running
+            // ahead, takes no later one with it past the close.
+            let n = match close {
+                None => events.len(),
+                Some(c) => events
+                    .iter()
+                    .rposition(|e| e.time <= c.time)
+                    .map_or(0, |i| i + 1),
+            };
+            let (before, after) = events.split_at(n);
+            events = after;
+            for e in before {
                 match e.kind {
                     Kind::Submit => last = Some(e),
                     Kind::Reject => push(last.take(), End::Rejected, in_window(e.time)),
