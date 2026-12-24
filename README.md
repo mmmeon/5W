@@ -1557,19 +1557,22 @@ matched as the bytes git gives, not as UTF-8, and printed escaped: anything but 
 zero-width characters), which stays inert if pasted into a shell. A directory with files in it where
 a submodule is not checked out (git's status does not look there) refuses a plain `wt rm`,
 `wt prune` and `ship` too, since removing the worktree would delete them; `--force` discards them
-like any uncommitted file. A repository nested in a worktree that git ignores — an embedded clone, a
-former submodule dropped from the index whose `.git` stayed — is found without git run inside it,
-and plain `wt rm`, `wt prune` and `ship` refuse, naming it and its way out: move it out of the
-worktree; or, for a former submodule whose commits git keeps in the worktree's own git directory, or
-elsewhere in the worktree, push them first, as they go with it; or, for a linked worktree,
-`git worktree move`. `wt rm --force` and `ship --discard-ignored` discard it with its commits, as
-they do any ignored file, and one in a `worktrees.disposable` directory is not asked about. Not
-found: a `.git` beside files the worktree tracks, a repository inside a submodule, one git cannot
-read, and, by `wt rm`, a bare one (`ship` and `wt prune` refuse its files as ignored). A gitfile
-over 1 MB, which git does not read, is refused unread before a rebase. Git's own status in a
-worktree is never asked to look inside a submodule either (it would run git wherever that `.git`
-points): `submit` and `ship` read each one as above, and refuse while one has uncommitted or
-untracked files, before anything lands — except one the repository asks git to ignore
+like any uncommitted file. A repository nested in a worktree — an embedded clone, a bare one, a
+`.git` beside files the worktree tracks, one ignored inside a submodule, one git cannot read, a
+former submodule dropped from the index whose `.git` stayed — is found by walking the files, without
+git run inside it, and plain `wt rm`, `wt prune` and `ship` refuse, naming it and its way out: move
+it, or a `.git` beside tracked files, out of the worktree; or, for a former submodule whose commits
+git keeps in the worktree's own git directory, or elsewhere in the worktree, push them first, as
+they go with it; or, for a linked worktree, `git worktree move`. `wt rm --force` and
+`ship --discard-ignored` discard it with its commits, as they do any ignored file, and one in a
+`worktrees.disposable` directory is not asked about. A bare one the worktree tracks is taken for a
+file of the project's, and an empty `.git` for none. The git directory of a submodule no longer
+checked out (`git rm`, `git submodule deinit`), which git keeps in the worktree's own, is asked
+about the same way while it has commits no remote has (one only a tag names is not seen) or git
+cannot read it. A gitfile over 1 MB, which git does not read, is refused unread before a rebase.
+Git's own status in a worktree is never asked to look inside a submodule either (it would run git
+wherever that `.git` points): `submit` and `ship` read each one as above, and refuse while one has
+uncommitted or untracked files, before anything lands — except one the repository asks git to ignore
 (`submodule.<name>.ignore` in its config or `.gitmodules`, else `diff.ignoreSubmodules`): `all` and
 `dirty` skip it, `untracked` skips its untracked files. `ship` also asks, before it lands, what the
 removal at its end will: the same refusals as `wt rm`, whatever the ignore setting. A locked
