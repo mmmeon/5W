@@ -401,6 +401,70 @@ fn a_hook_in_the_checkout_is_never_written_through_a_symlink() {
     );
 }
 
+/// #239: the owner's hook is a link into the checkout, so what it leads to is a
+/// caller's to choose: nothing is made, read or replaced through it.
+#[test]
+fn an_owners_hook_that_leads_into_the_checkout_is_left_alone() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("hook-leads-in");
+    let outside = r.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    r.ok(&r.main, &["hook", "install"]);
+    let hook = r.main.join(".git/hooks/pre-commit");
+    let old = std::fs::read_to_string(&hook)
+        .unwrap()
+        .replace(env!("CARGO_PKG_VERSION"), "0.0.9");
+    std::fs::write(outside.join("live"), &old).unwrap();
+    std::fs::write(r.main.join("tracked"), &old).unwrap();
+    symlink(outside.join("made"), r.main.join("dangling")).unwrap();
+    symlink(outside.join("live"), r.main.join("live")).unwrap();
+    symlink(&outside, r.main.join("folder")).unwrap();
+    // By way of the owner's own second link too.
+    symlink(r.main.join("dangling"), r.root.join("own")).unwrap();
+    for to in [
+        r.main.join("dangling"),
+        r.main.join("live"),
+        r.main.join("folder/made"),
+        r.main.join("tracked"),
+        r.main.join("missing"),
+        PathBuf::from("../../dangling"),
+        r.root.join("own"),
+    ] {
+        std::fs::remove_file(&hook).unwrap();
+        symlink(&to, &hook).unwrap();
+        for cmd in [&["hook", "install"][..], &["hook", "uninstall"]] {
+            let err = r.refuses(&r.main, cmd);
+            assert!(
+                err.contains("is a symlink that leads through"),
+                "{to:?} {cmd:?}: {err}"
+            );
+        }
+        let up = r.ok(&r.main, &["update-files"]);
+        assert!(!up.contains("pre-commit hook"), "{to:?}: {up}");
+        let doc = r.ok(&r.main, &["doctor"]);
+        assert_eq!(doc.matches("leads through").count(), 1, "{to:?}: {doc}");
+        assert!(!outside.join("made").exists(), "{to:?}");
+        assert!(!r.main.join("missing").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("live")).unwrap(),
+            old,
+            "{to:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(r.main.join("tracked")).unwrap(),
+            old
+        );
+    }
+    // Its own folder is the owner's: a link within it is followed.
+    std::fs::remove_file(&hook).unwrap();
+    std::fs::write(r.main.join(".git/hooks/mine"), &old).unwrap();
+    symlink("mine", &hook).unwrap();
+    assert!(
+        r.ok(&r.main, &["update-files"])
+            .contains("updated pre-commit hook")
+    );
+}
+
 /// `5w <args>` in the main checkout with HOME made to be `home`.
 fn cli_home(r: &Repo, home: &Path, args: &[&str]) -> Output {
     let mut c = Command::new(bin5w());
