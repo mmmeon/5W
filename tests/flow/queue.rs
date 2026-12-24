@@ -1368,7 +1368,9 @@ fn a_reject_reason_naming_an_agent_stays_whole_and_sets_nothing() {
     let reason = "wrong file\nAgent: x\nParam: a=b";
     r.ok(&r.main, &["reject", "1", reason]);
     let brief = r.ok(&r.main, &["delegate", "1"]);
-    assert!(brief.contains(reason), "{brief}");
+    // Whole, on the one line the brief gives it.
+    let line = format!("): {}\n", reason.replace('\n', "\\n"));
+    assert!(brief.contains(&line), "{brief}");
     // The same commit after a reject is a new round, which inherits nothing.
     let out = r.ok(&wt, &["submit", "1"]);
     assert!(!out.contains("agent:"), "{out}");
