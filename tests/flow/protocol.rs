@@ -1805,7 +1805,7 @@ fn a_marker_the_hook_clears_before_the_trunk_moves_is_put_back_where_the_checkou
     let text = std::fs::read_to_string(&script).unwrap().replace(
         "\nexec ",
         &format!(
-            "\ncase \"$*\" in *' update-ref '*refs/heads/main*) (cd '{}' && 5w lint --staged && touch '{}');; esac\nexec ",
+            "\ncase \"$*\" in *' update-ref '*refs/heads/main*) (cd '{}' && 5w lint --staged && [ ! -e .git/5w-behind-main ] && [ ! -e .git/5w-missed-main ] && touch '{}');; esac\nexec ",
             r.main.display(),
             ran.display()
         ),
@@ -1844,9 +1844,12 @@ fn an_archived_row_still_staged_is_named_as_staged() {
     r.ok(&r.main, &["done", "10", "--self"]);
     let out = r.ok(&r.main, &["archive"]);
     assert!(
-        out.contains("still closed in the staged TASKS.md") && out.contains(" diff --cached main "),
+        out.contains("#1 already in DONE.md and still closed in the staged TASKS.md")
+            && out.contains(" diff --cached main "),
         "{out}"
     );
+    let staged = r.git(&r.main, &["show", ":TASKS.md"]);
+    assert!(staged.contains("#1 first"), "{staged}");
 }
 
 #[test]
