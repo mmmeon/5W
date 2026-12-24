@@ -1511,7 +1511,7 @@ which runs git inside each submodule wherever that `.git` points; a submodule wh
 `.git` directory inside the worktree is not read at all. Otherwise it refuses in one line naming the submodule, with the links
 still in place; `wt prune` instead lists such a worktree as kept, naming the submodule, and removes
 the rest. `--force` discards both the files and those commits (they stay in the object store
-until git prunes them, but nothing names them), but never a history kept in a `.git` directory
+until git prunes them, but nothing names them), but never a checked-out submodule's history kept in a `.git` directory
 inside the worktree, which may exist nowhere else: that refusal, at any depth, says what to do. It
 prints no command, because a path in a checkout is chosen by whoever wrote it and shell text built
 from one is how a message becomes an attack; the owner acts by hand, after checking with `ls -ld`
@@ -1532,7 +1532,15 @@ digits and `._+,@=:/-` becomes `\xNN` (control characters, shell-special charact
 bidirectional and zero-width characters), which stays inert if pasted into a shell. A directory
 with files in it where a submodule is not checked out (git's status does not look there) refuses a
 plain `wt rm`, `wt prune` and `ship` too, since removing the worktree would delete them; `--force`
-discards them like any uncommitted file.
+discards them like any uncommitted file. A repository nested in a worktree that git ignores — an
+embedded clone, a former submodule dropped from the index whose `.git` stayed — is found without git
+run inside it, and plain `wt rm`, `wt prune` and `ship` refuse, naming it and its way out: move it out
+of the worktree; or, for a former submodule whose commits git keeps in the worktree's own git
+directory, or elsewhere in the worktree, push them first, as they go with it; or, for a linked
+worktree, `git worktree move`. `wt rm --force` and `ship --discard-ignored` discard it with its commits, as they do any
+ignored file, and one in a `worktrees.disposable` directory is not asked about. Not found: a `.git`
+beside files the worktree tracks, a repository inside a submodule, one git cannot read, and, by
+`wt rm`, a bare one (`ship` and `wt prune` refuse its files as ignored). A gitfile over 1 MB, which git does not read, is refused unread before a rebase.
 Git's own status in a worktree is never asked to look inside a submodule either (it would run git wherever that `.git` points):
 `submit` and `ship` read each one as above, and refuse while one has uncommitted or untracked
 files, before anything lands — except one the repository asks git to ignore (`submodule.<name>.ignore`
@@ -1583,16 +1591,19 @@ which parent was meant, so the fix stays a deliberate command.
 
 A sandbox can mount `.git/config` read-only (Claude Code's does, and others do on purpose, so an
 agent cannot set `core.hooksPath`). Claude Code's protects `.git/config.lock` too: inside the sandbox
-the path is an empty read-only file or `/dev/null` mounted over it, and a file there has been seen
-to exist on disk, outside the sandbox, while sandboxed commands run, so a 5w outside then finds the
-lock taken. A plain file at `.git/config.lock` is said as what it is — another git process, or a
-sandbox's placeholder, holds the config lock: retry once it is gone, or remove it if it is stale,
-which it is only when no git process and no sandboxed command is running — not as a read-only git
-directory. There the lineage is best-effort: `wt new` still makes the
-branch and its worktree, and `ship` still lands and deletes the branch (with `update-ref -d`, since
-`git branch -D` rewrites the config too). Each prints one note naming the `5w wt reparent` that
-records the missing parent; run it where the file can be written. `wt reparent` and `wt setup`
-exist only to write the config, so there they refuse, in one line naming the same fix.
+the path is an empty read-only file or `/dev/null` mounted over it, and for that it leaves an empty
+file with no write bit on disk, which stays for as long as the sandboxed session runs, so git
+outside the sandbox finds its lock taken too. 5w tells the two apart. An empty `.git/config.lock`
+that nobody may write is the placeholder, since git's own lock is always writable by its owner: run
+the command once no sandboxed session runs in the repository, and do not remove the file before that,
+as a sandbox may be mounting over it; one still there then was left behind by a session that was
+killed, and can go. Any other plain file there is git's: retry once it is gone, or remove it if it is
+stale, which it is only when no git process is running. `5w doctor` notes either. While
+the config cannot be written the lineage is best-effort: `wt new` still makes the branch and its
+worktree, and `ship` still lands and deletes the branch (with `update-ref -d`, since `git branch -D`
+rewrites the config too). Each prints one note naming the `5w wt reparent` that records the missing
+parent; run it where the file can be written. `wt reparent` and `wt setup` exist only to write the
+config, so there they refuse, in one line naming the same fix.
 
 The same sandbox can mount `.git/worktrees` and `.git/hooks` read-only too, and what writes there
 cannot carry on without it: a worktree cannot be added or removed, nor a stale hook rewritten. So

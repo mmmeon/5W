@@ -10,6 +10,7 @@ use crate::store::Repo;
 use crate::util::Res;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// A part of the repository a command writes.
@@ -29,8 +30,11 @@ pub enum Why {
     /// The path cannot be written.
     Unwritable(PathBuf),
     /// `config.lock` is there as a plain file: another git process holds the
-    /// lock, or a sandbox's empty placeholder for it does (`config_lock`).
+    /// lock, or left it behind (`config_lock`).
     Locked(PathBuf),
+    /// `config.lock` is a sandbox's empty placeholder, seen from outside it
+    /// (`config_lock`).
+    Placeholder(PathBuf),
     /// A mount point at or under what the removal deletes.
     Mounted(PathBuf),
     /// A directory a removal deletes, in the worktree or its own git directory,
@@ -45,8 +49,12 @@ impl Why {
         match self {
             Why::Unwritable(p) => format!("{} cannot be written", p.display()),
             Why::Locked(p) => format!(
-                "{} exists — another git process, or a sandbox's placeholder, holds the config lock",
-                p.display()
+                "{} exists — another git process holds the config lock",
+                git::esc_path(p)
+            ),
+            Why::Placeholder(p) => format!(
+                "{} is a sandbox's placeholder, not git's lock, and git cannot write the config while it is there",
+                git::esc_path(p)
             ),
             Why::Mounted(m) => format!(
                 "{} is a mount point, and removing the worktree would delete through it: unmount it (`umount {}`)",
@@ -79,8 +87,11 @@ impl Why {
                 format!("{clause}; run `{rerun}` where it can be")
             }
             Why::Locked(p) => format!(
-                "{clause}; run `{rerun}` once it is gone, or `rm {}` if it is stale (no git process and no sandboxed command running)",
+                "{clause}; run `{rerun}` once it is gone, or `rm {}` if it is stale (no git process running)",
                 crate::util::shell_path(p)
+            ),
+            Why::Placeholder(_) => format!(
+                "{clause}; run `{rerun}` once no sandboxed session runs in this repository (if it is still there then, it was left behind and can go)"
             ),
             Why::Mounted(_) => format!("{clause}, or run `{rerun}` where it is not mounted"),
         }
@@ -96,8 +107,8 @@ pub fn unwritable(repo: &Repo, parts: &[Part]) -> Option<Why> {
         Part::Config => {
             // Git writes the lock beside the file and renames it over: the
             // directory has to take the lock, and git will not take one that
-            // is already there. A lock that is a plain file is another git's,
-            // or a sandbox's placeholder seen from outside it, and goes away;
+            // is already there. A plain file there is another git's lock, or a
+            // sandbox's placeholder seen from outside it, and goes away;
             // anything else there (a directory, a device, a file a sandbox
             // mounts) blocks it for good. Nor can the rename replace a mount
             // point, read-only or not.
@@ -105,8 +116,8 @@ pub fn unwritable(repo: &Repo, parts: &[Part]) -> Option<Why> {
             let lock = common.join("config.lock");
             if !can_write(common) {
                 Some(Why::Unwritable(common.clone()))
-            } else if let Some(lock) = config_lock(common) {
-                Some(Why::Locked(lock))
+            } else if let Some(why) = config_lock(common) {
+                Some(why)
             } else if lock.symlink_metadata().is_ok()
                 || mount_root(&cfg) == Some(true)
                 || access_w(&cfg).is_err_and(|e| e.kind() == ErrorKind::ReadOnlyFilesystem)
@@ -156,24 +167,46 @@ pub fn removal_blocker(wt: &Path) -> Option<Why> {
         .map(Why::Inside)
 }
 
-/// `<common>/config.lock` when it is a plain file and no mount point: a lock
-/// another git process holds, or one it left behind. A sandbox that protects
-/// `.git/config.lock` mounts an empty read-only file or `/dev/null` there
+/// What a plain file, no mount point, at `<common>/config.lock` is. A sandbox
+/// that protects the path mounts an empty read-only file or `/dev/null` there
 /// (inside the sandbox a mount root, and `/dev/null` no plain file: neither is
-/// this), and where the path did not exist an empty file is made on the disk
-/// to mount over, so seen from outside the sandbox, while a sandboxed command
-/// runs, it is this.
-pub fn config_lock(common: &Path) -> Option<PathBuf> {
+/// this), and where it did not exist an empty file with no write bit is made on
+/// the disk to mount over, which stays while the sandboxed session runs: from
+/// outside, a `Placeholder`. Any other is `Locked`: git's own lock its owner can
+/// write (but for a moment under a umask that denies it), also with `core.sharedRepository` (git refuses a value that says
+/// otherwise) and once it takes the mode of `config`, which git does not
+/// rewrite unless it can write it.
+pub fn config_lock(common: &Path) -> Option<Why> {
     let lock = common.join("config.lock");
-    let plain = lock.symlink_metadata().is_ok_and(|m| m.is_file());
-    (plain && mount_root(&lock) != Some(true)).then_some(lock)
+    let meta = lock.symlink_metadata().ok().filter(|m| m.is_file())?;
+    if mount_root(&lock) == Some(true) {
+        return None;
+    }
+    let placeholder = meta.len() == 0 && meta.permissions().mode() & 0o222 == 0;
+    Some(match placeholder {
+        true => Why::Placeholder(lock),
+        false => Why::Locked(lock),
+    })
+}
+
+/// Doctor's note of a `config.lock` in the way (`config_lock`).
+pub fn config_lock_note(common: &Path) -> Option<String> {
+    let why = config_lock(common)?;
+    let fix = match &why {
+        Why::Locked(p) => format!(
+            "`rm {}` if it is stale (no git process running)",
+            crate::util::shell_path(p)
+        ),
+        _ => "run what writes the config once no sandboxed session runs in this repository (if it is still there then, it was left behind and can go)".into(),
+    };
+    Some(format!("{}; {fix}", why.clause()))
 }
 
 /// The one line for a setting `.git/config` did not take: `what` not
 /// recorded, and `cmd`, the command that records it, to run once it can be.
 pub fn config_not_recorded(common: &Path, what: &str, cmd: &str) -> String {
     match config_lock(common) {
-        Some(lock) => format!("{what} not recorded: {}", Why::Locked(lock).refusal(cmd)),
+        Some(why) => format!("{what} not recorded: {}", why.refusal(cmd)),
         None => format!(
             "{what} not recorded: .git/config could not be written; run `{cmd}` where it can be"
         ),
@@ -618,7 +651,6 @@ mod tests {
     struct Mode(PathBuf, u32);
     impl Mode {
         fn new(p: &Path, mode: u32) -> Mode {
-            use std::os::unix::fs::PermissionsExt;
             let was = fs::metadata(p).unwrap().permissions().mode();
             fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
             Mode(p.to_path_buf(), was)
@@ -626,7 +658,6 @@ mod tests {
     }
     impl Drop for Mode {
         fn drop(&mut self) {
-            use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
         }
     }
