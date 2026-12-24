@@ -220,6 +220,13 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   Fix: since #218 the event that opened a review ends its chain, so ^trunk only saves work: a walk that ends with no opener reads that ref again without it. Or ship refuses a branch that contains a commit of refs/5w/review or refs/5w/log.
   Also, low, new with #218: (1) after a history rewrite that kept the At: text, the opener is not recognised and the walk runs on into the work, where a forged event would count for log and submits (~/r/andena has such logs, and reads right today). End also at a submit or land whose one parent is no event of the task. (2) audit: one event from a slow clock takes earlier ones across a close; say so in the comment in rounds, or accept it.
   Acceptance: the case above as a test in tests/flow/ship.rs, failing without the fix; submit 2 works after it.
+- [ ] #232 Accept by rule: a grant only the owner can write lets 5w land a reviewed, checked task on the local trunk @ship !3
+  and 5w pending lists what waits
+  Relayed by the overseeing session 2026-12-24, quoting the owner: "ah go ahead and get those built. your suggested rule is a good place to start."
+  Rule: independently reviewed, and the full check passes on the result of merging into the current trunk, means land on the local trunk. Never push.
+  5w checks the evidence itself. The row says it landed by rule. Easy to reverse. No grant: refuse, naming how the owner makes one.
+  Design note first (docs/accept-by-rule.md): how each piece of evidence is proved, and what a session could still forge.
+  Who may be granted what is the owner's: listed in the note, not settled.
 
 ## Done
 
