@@ -395,12 +395,17 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // --- preflight ------------------------------------------------------------------
     let branch_wt = git::worktree_of(p, &branch)?;
     if let Some(w) = &branch_wt {
-        // Git cannot delete the branch the primary worktree stands on, and that
-        // worktree is not ours to remove: the ship would land, then fail. Refusing
-        // here also keeps a rebase from rewriting the primary's checkout.
+        // The primary worktree is not ours to remove: the ship would land, then
+        // fail. Refusing here also keeps a rebase from rewriting its checkout.
         if w == p {
+            // A trunk checked out elsewhere cannot be switched to.
+            let to = match git::worktree_of(p, trunk)? {
+                Some(_) => "--detach",
+                None => trunk,
+            };
             bail!(
-                "{branch} is checked out in the primary worktree; `git switch {trunk}` there (or any other branch), then ship again"
+                "{branch} is checked out in the primary worktree; `git switch {to}` there, `{} add {branch}`, then ship again",
+                repo.cfg.cmd_wt
             );
         }
         wt::refuse_locked(w)?;
