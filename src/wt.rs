@@ -245,6 +245,36 @@ fn shippable_name(repo: &Repo, branch: &str) -> Res<()> {
     Ok(())
 }
 
+/// The command that deletes `branch` while it is still at `tip`, to paste.
+pub fn delete_ref_command(branch: &str, tip: &str) -> String {
+    let args = [format!("refs/heads/{branch}"), tip.to_string()];
+    writable::command_line("git update-ref -d", &args)
+}
+
+/// `branch`'s git-town keys, `(key, value)`: left by an earlier branch of the
+/// name, when there is none now. A key with no value is git's `true`.
+fn lineage_of(repo: &Repo, branch: &str) -> Vec<(String, String)> {
+    let section = format!("git-town-branch.{branch}.");
+    git::config_matching_local(&repo.primary, r"^git-town-branch\.")
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| {
+            l.strip_prefix(&section)
+                .is_some_and(|k| !k.split(' ').next().unwrap_or("").contains('.'))
+        })
+        .map(|l| l.split_once(' ').unwrap_or((l, "true")))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Put `branch`'s git-town keys back as `lineage_of` found them. Best-effort.
+fn restore_lineage(repo: &Repo, branch: &str, was: &[(String, String)]) {
+    git::config_remove_section(&repo.primary, &format!("git-town-branch.{branch}"));
+    for (k, v) in was {
+        let _ = git::config_add(&repo.primary, k, v);
+    }
+}
+
 fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     let (branch, seen, from) = flags(repo, "new", rest, &["--from", "--install"])?;
     let branch = branch.ok_or("usage: 5w wt new <branch> [--from <parent>] [--install]")?;
@@ -278,7 +308,11 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     // `git town append`: that moves the current worktree onto the child.
     // The lineage is best-effort: where `.git/config` is read-only the branch and
     // worktree are still made, and a note names the command that records it.
+    // The root first: if it cannot be made, no branch is left behind.
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     git::create_branch(&repo.primary, &branch, &parent)?;
+    let tip = git::rev(&repo.primary, &format!("refs/heads/{branch}"));
+    let before = lineage_of(repo, &branch);
     let lineage = git::config_set(
         &repo.primary,
         &format!("git-town-branch.{branch}.parent"),
@@ -291,8 +325,44 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
             "feature",
         )
     });
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    git::worktree_add(&repo.primary, &dir, &branch)?;
+    if let Err(e) = git::worktree_add(&repo.primary, &dir, &branch) {
+        // Git answers with the post-checkout hook's failure once the worktree
+        // is whole, and another process can have checked the branch out: a
+        // branch some worktree is on, or may be, is never deleted.
+        let real = root.canonicalize().map(|r| r.join(slug(&branch)));
+        let here = |at: &Path| at == dir || real.as_ref().is_ok_and(|r| at == r);
+        match git::worktree_of(&repo.primary, &branch) {
+            Ok(None) => {}
+            // A record alone, left by a worktree of the name deleted by hand:
+            // git refused over it, and names what clears it.
+            Ok(Some(at)) if here(&at) && dir.symlink_metadata().is_err() => {}
+            Ok(Some(at)) => {
+                let more = match here(&at) {
+                    true => format!(
+                        "; {branch} and its worktree {} are there all the same: `{}` links it",
+                        dir.display(),
+                        rerun(repo, "link", std::slice::from_ref(&branch))
+                    ),
+                    false => format!("; {branch} is checked out in {}", at.display()),
+                };
+                return Err(format!("{e}{more}"));
+            }
+            Err(_) => return Err(format!("{e}; the branch {branch} it made is kept")),
+        }
+        // Only the branch made above, and only while it is still where it was
+        // made. The command names that commit too: a branch moved since is
+        // not the one to delete.
+        if let Some(tip) = tip
+            && let Err(d) = git::delete_branch_at(&repo.primary, &branch, &tip)
+        {
+            return Err(format!(
+                "{e}; and the branch {branch} it made was not deleted ({d}): `{}`",
+                delete_ref_command(&branch, &tip)
+            ));
+        }
+        restore_lineage(repo, &branch, &before);
+        return Err(e);
+    }
     link(repo, &dir)?;
     if seen.iter().any(|s| s == "--install") {
         install_or_note(repo, &dir)?;

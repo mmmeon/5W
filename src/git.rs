@@ -2063,6 +2063,20 @@ pub fn config_matching(dir: &Path, pattern: &str) -> Option<String> {
     )
 }
 
+/// The same, of this repository's own config alone.
+pub fn config_matching_local(dir: &Path, pattern: &str) -> Option<String> {
+    opt(
+        dir,
+        &[
+            "config",
+            "--local",
+            "--get-regexp",
+            "--end-of-options",
+            pattern,
+        ],
+    )
+}
+
 /// Set a config key in this repository.
 pub fn config_set(dir: &Path, key: &str, value: &str) -> Res<()> {
     git(dir, &["config", "--end-of-options", key, value]).map(|_| ())

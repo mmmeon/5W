@@ -25,7 +25,7 @@ use crate::bail;
 use crate::git;
 use crate::queue::{self, State};
 use crate::store::Repo;
-use crate::util::{Res, short};
+use crate::util::{Res, shell_word, short};
 use crate::wt;
 use std::collections::HashSet;
 
@@ -737,8 +737,10 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         && let Err(e) = wt::remove(repo, &branch, false)
     {
         bail!(
-            "{branch} landed on {trunk}, but its worktree could not be removed ({e}); `{} rm {branch}` then `git update-ref -d refs/heads/{branch}`",
-            repo.cfg.cmd_wt
+            "{branch} landed on {trunk}, but its worktree could not be removed ({e}); `{} rm {}` then `{}`",
+            repo.cfg.cmd_wt,
+            shell_word(&branch),
+            wt::delete_ref_command(&branch, &tip)
         );
     }
 
@@ -768,7 +770,10 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     }
     // Not `git branch -D`: that also rewrites `.git/config`, which may be read-only.
     git::delete_branch_at(p, &branch, &tip).map_err(|e| {
-        format!("{branch} landed on {trunk}, but its branch was not deleted ({e}); `git update-ref -d refs/heads/{branch}`")
+        format!(
+            "{branch} landed on {trunk}, but its branch was not deleted ({e}); `{}`",
+            wt::delete_ref_command(&branch, &tip)
+        )
     })?;
     git::config_remove_section(p, &format!("git-town-branch.{branch}"));
     println!(

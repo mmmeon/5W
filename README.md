@@ -1364,7 +1364,10 @@ files, before anything lands — except one the repository asks git to ignore (`
 in its config or `.gitmodules`, else `diff.ignoreSubmodules`): `all` and `dirty` skip it, `untracked`
 skips its untracked files. `ship` also asks, before it lands, what the removal at its end will:
 the same refusals as `wt rm`, whatever the ignore setting. A locked worktree is refused before anything is touched, by `wt rm` and
-by `ship` before it lands (`git worktree unlock`). A worktree that only needs a submodule's files can
+by `ship` before it lands (`git worktree unlock`). So is a directory in the worktree, or in its own git directory, whose entries cannot be removed
+(`chmod 555`) or that cannot be listed, empty or not: git would delete the files it can,
+then the worktree's admin directory, and stop with the branch left. `wt rm` and `ship` refuse naming the directory, and `wt prune` keeps the
+worktree; the walk follows no symlink, and looks inside an embedded repository's `.git` too, which goes with the worktree. A worktree that only needs a submodule's files can
 skip the checkout: have `worktrees.install` export them, e.g.
 `git --git-dir=<common>/modules/<name> archive <sha> | tar -x -C <path>`.
 
@@ -1438,6 +1441,12 @@ alone refuses nothing else, as above. The probes write nothing: they ask the ker
 path is writable (`access`), and read the mount table. Without them those commands stopped halfway:
 a branch made with no worktree, so a retry said it already existed; a worktree stripped of its
 submodules and links, then kept; a branch landed and its worktree left.
+`wt new` makes the worktree root before the branch, and when `git worktree add` fails takes back the
+branch it made, with its git-town keys, so that a retry does not find it: only while the branch is
+where it was made and no worktree has it checked out. Git reports a failing `post-checkout` hook as
+its own failure once the worktree is whole; then both stay, and the refusal says so. When `ship`
+cannot delete the branch after landing, it suggests `git update-ref -d refs/heads/<branch> <tip>`
+(quoted for the shell), which deletes nothing if the branch has moved.
 
 `5w wt prune` lists the branches safe to drop, with their worktrees: no commits past the recorded
 parent (the trunk when none is recorded), no task in the queue or archive naming the branch — nor

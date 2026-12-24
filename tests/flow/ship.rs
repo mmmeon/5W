@@ -1038,6 +1038,106 @@ fn ship_refuses_a_locked_worktree_before_the_trunk_moves() {
     assert!(!r.main.join("thing.txt").exists());
 }
 
+/// What a refused ship leaves alone: trunk, branch, worktree and the task row.
+fn nothing_landed(r: &Repo, wt: &std::path::Path, trunk: &str, branch: &str, row: &str) {
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    assert_ne!(r.git(&r.main, &["branch", "--list", branch]), "");
+    assert!(wt.exists());
+    assert_eq!(r.line(1), row);
+}
+
+// A guard: #189's `submodule_blocker` already refuses this on main, so this test
+// passes without #187's changes.
+#[test]
+fn ship_refuses_a_submodule_commit_no_remote_has_before_landing() {
+    let r = Repo::new("shipsubunpushed");
+    let up = r.root.join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    r.git(&up, &["init", "-q", "-b", "main"]);
+    r.commit_in(&up, "f", "1\n");
+    let file = ["-c", "protocol.file.allow=always", "submodule"];
+    let mut add = file.to_vec();
+    add.extend(["add", "-q", up.to_str().unwrap(), "sub"]);
+    r.git(&r.main, &add);
+    r.git(&r.main, &["commit", "-qm", "add submodule"]);
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    let mut init = file.to_vec();
+    init.extend(["update", "-q", "--init", "sub"]);
+    r.git(&wt, &init);
+    r.commit_in(&wt.join("sub"), "f", "2\n");
+    r.git(&wt, &["commit", "-qam", "bump sub"]);
+    r.ok(&wt, &["submit", "1"]);
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let row = r.line(1);
+    let err = r.refuses(&r.main, &["ship", "core/thing"]);
+    assert!(
+        err.contains("submodule sub") && err.contains("commits no remote has"),
+        "{err}"
+    );
+    nothing_landed(&r, &wt, &trunk, "core/thing", &row);
+}
+
+#[test]
+fn ship_refuses_a_read_only_subdirectory_before_landing() {
+    let r = Repo::new("shiprosub");
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    std::fs::create_dir_all(wt.join("sub")).unwrap();
+    r.commit_in(&wt, "sub/f", "f\n");
+    r.commit_in(&wt, "top", "t\n");
+    r.ok(&wt, &["submit", "1"]);
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let row = r.line(1);
+    let ro = ReadOnly::new(wt.join("sub"));
+    let err = r.refuses(&r.main, &["ship", "core/thing"]);
+    assert!(
+        err.contains("sub") && err.contains("cannot be changed"),
+        "{err}"
+    );
+    nothing_landed(&r, &wt, &trunk, "core/thing", &row);
+    assert!(wt.join("top").exists() && wt.join("sub/f").exists());
+    drop(ro);
+    // Writable but not to be searched: its entries cannot be removed either.
+    // And one of the worktree's own git directory's.
+    use std::os::unix::fs::PermissionsExt;
+    let own = r.main.join(".git/worktrees/core-thing/logs");
+    for (dir, mode) in [(wt.join("sub"), 0o666), (own, 0o555)] {
+        let set = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        set(mode);
+        let o = r.cli(&r.main, &["ship", "core/thing"]);
+        set(0o755);
+        assert!(!o.status.success(), "{dir:?}: {o:?}");
+        nothing_landed(&r, &wt, &trunk, "core/thing", &row);
+    }
+    r.ok(&r.main, &["ship", "core/thing"]);
+    assert!(r.main.join("top").exists() && !wt.exists());
+}
+
+/// `git branch -D` rewrites `.git/config`; the follow-up names the ref
+/// deletion, quoted for the shell, and a name with `$` shows why.
+#[test]
+fn a_ship_that_cannot_delete_its_branch_suggests_update_ref_quoted() {
+    let r = Repo::new("shipnodel");
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "core/it$s"]);
+    let wt = r.wt("core/it$s");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    // The loose ref cannot be deleted from a directory that takes no entries.
+    let tip = r.git(&wt, &["rev-parse", "HEAD"]);
+    let ro = ReadOnly::new(r.main.join(".git/refs/heads/core"));
+    let err = r.fails(&r.main, &["ship", "core/it$s"]);
+    assert!(
+        err.contains(&format!("git update-ref -d 'refs/heads/core/it$s' {tip}`"))
+            && !err.contains("branch -D"),
+        "{err}"
+    );
+    drop(ro);
+}
+
 #[test]
 fn a_stacked_branch_changed_after_review_is_refused_once_its_parent_landed() {
     let r = Repo::new("stackdrift");
