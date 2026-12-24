@@ -1053,8 +1053,9 @@ The queue is read by agents, so every read is priced in tokens.
   their `branch:` and `reviewed:`. `5w` edits no archived row — not even where the checkout's
   `TASKS.md` still holds it; a reopen or edit of one says to move its block back by hand.
 - **Titles are short; detail is body.** Text over `title_max` (120) is split at the first sentence
-  into a title and an indented body, by `add` and, for existing rows, by `5w split`. Lists print
-  titles; `show`, `next` and `delegate` print bodies. `5w set <id> body <text|->` rewrites one whole
+  into a title and an indented body, by `add` and, for existing rows, by `5w split`. `add` refuses
+  a text whose split would leave a word in the title that reads as a field (`needs:#9;` cut at its
+  `;`). Lists print titles; `show`, `next` and `delegate` print bodies. `5w set <id> body <text|->` rewrites one whole
   — `-` reads stdin as `add --body` does — in a commit like any other re-field, refusing a closed
   row. `5w set <id> body --append <text|->` adds lines after the body the row has, so adding a
   sentence needs no read of it first: an agent that read a body with `show --json`, rebuilt it in
