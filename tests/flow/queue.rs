@@ -1810,3 +1810,138 @@ fn what_add_accepts_doctor_lint_and_ci_accept() {
         ],
     );
 }
+
+/// The lines of `5w status` under the heading `group`, up to the next one.
+fn status_group(out: &str, group: &str) -> String {
+    out.lines()
+        .skip_while(|l| !l.starts_with(group))
+        .skip(1)
+        .take_while(|l| l.starts_with('#') || l.starts_with(' '))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+#[test]
+fn status_groups_rows_by_who_they_wait_on() {
+    let r = Repo::new("status");
+    r.ok(&r.main, &["add", "submitted one", "area:s"]);
+    r.ok(&r.main, &["add", "started one", "area:s"]);
+    r.ok(&r.main, &["add", "waiting one", "area:s"]);
+    r.ok(&r.main, &["add", "blocked one", "area:s", "needs:3"]);
+    r.ok(&r.main, &["ask", "2", "which way?"]);
+    r.ok(&r.main, &["wt", "new", "s/task-1"]);
+    let one = r.wt("s/task-1");
+    r.commit_in(&one, "f", "a\n");
+    r.ok(&one, &["submit", "1", "s/task-1"]);
+    r.ok(&r.main, &["wt", "new", "s/task-2"]);
+
+    let out = r.ok(&r.main, &["status"]);
+    let you = status_group(&out, "NEEDS YOU 2");
+    assert!(
+        you.contains("submitted one") && you.contains("which way?"),
+        "{out}"
+    );
+    let motion = status_group(&out, "IN MOTION 1");
+    assert!(
+        motion.contains("started one") && motion.contains("    s/task-2 · no commits"),
+        "{out}"
+    );
+    let deck = status_group(&out, "ON DECK 1");
+    assert!(deck.contains("waiting one"), "{out}");
+    assert!(out.ends_with("1 blocked: #4\n"), "{out}");
+    assert_eq!(r.ok(&r.main, &["status", "--ids"]), "1\n5\n2\n3\n4\n");
+    // A limit cuts the rows, not the count.
+    let few = r.ok(&r.main, &["status", "--limit", "1"]);
+    assert!(
+        few.starts_with("NEEDS YOU 2\n") && few.contains("… 3 more (--limit)\n1 blocked: #4\n"),
+        "{few}"
+    );
+    let json = r.ok(&r.main, &["status", "--json"]);
+    let groups: Vec<bool> = json
+        .lines()
+        .zip(["needs_you", "needs_you", "in_motion", "on_deck", "blocked"])
+        .map(|(l, g)| l.contains(&format!("\"group\":\"{g}\"")))
+        .collect();
+    assert_eq!(groups, [true; 5], "{json}");
+    assert!(json.lines().last().unwrap().ends_with("\"git\":null}"));
+
+    // Nothing left, and a filter.
+    assert_eq!(r.ok(&r.main, &["status", "@none"]), "(nothing open)\n");
+}
+
+#[test]
+fn status_shows_what_git_holds_of_a_branch() {
+    let r = Repo::new("statusgit");
+    r.ok(&r.main, &["add", "one", "area:s"]);
+    r.ok(&r.main, &["wt", "new", "s/task-1"]);
+    let wt = r.wt("s/task-1");
+    r.commit_in(&wt, "f", "a\n");
+    r.commit_in(&wt, "f", "b\n");
+    r.commit_in(&r.main, "other", "x\n");
+    // Not submitted, with a worktree somebody left files in.
+    for f in ["f", "n1", "n2", "n3"] {
+        std::fs::write(wt.join(f), "mine\n").unwrap();
+    }
+    let out = r.ok(&r.main, &["status"]);
+    assert!(
+        out.contains(
+            "s/task-1 · 2 ahead, not merged · 1 behind · dirty: f, n1, n2 (+1 more) · last commit "
+        ) && out.contains(" ago\n"),
+        "{out}"
+    );
+    let json = r.ok(&r.main, &["status", "--json"]);
+    assert!(
+        json.contains("\"ahead\":2,\"behind\":1,\"merged\":false,")
+            && json.contains("\"dirty\":[\"f\",\"n1\",\"n2\",\"n3\"],\"review\":null"),
+        "{json}"
+    );
+    for f in ["n1", "n2", "n3"] {
+        std::fs::remove_file(wt.join(f)).unwrap();
+    }
+    r.git(&wt, &["checkout", "-q", "--", "f"]);
+
+    // Submitted, then moved; sent back.
+    r.ok(&wt, &["submit", "1", "s/task-1"]);
+    let out = r.ok(&r.main, &["status"]);
+    assert!(
+        !out.contains("dirty") && out.contains(" · submitted\n"),
+        "{out}"
+    );
+    r.commit_in(&wt, "f", "c\n");
+    let out = r.ok(&r.main, &["status"]);
+    assert!(out.contains("submitted, moved since (+1 commits)"), "{out}");
+    // Rewritten, the commits since cannot be counted; it has moved all the same.
+    let json = r.ok(&r.main, &["status", "--json"]);
+    assert!(json.contains("\"moved\":true,\"since\":1}"), "{json}");
+    r.git(&wt, &["reset", "-q", "--soft", "main~1"]);
+    r.git(&wt, &["commit", "-qm", "rewritten"]);
+    let json = r.ok(&r.main, &["status", "--json"]);
+    assert!(json.contains("\"moved\":true,\"since\":null}"), "{json}");
+    // A worktree git cannot read is not a clean one.
+    let index = PathBuf::from(r.git(&wt, &["rev-parse", "--absolute-git-dir"])).join("index");
+    let kept = std::fs::read(&index).unwrap();
+    std::fs::write(&index, "not an index").unwrap();
+    let out = r.ok(&r.main, &["status"]);
+    std::fs::write(&index, kept).unwrap();
+    assert!(out.contains("dirty: unknown"), "{out}");
+    r.ok(&r.main, &["reject", "1", "no"]);
+    let out = r.ok(&r.main, &["status"]);
+    assert!(
+        out.starts_with("IN MOTION 1\n") && out.contains(" · sent back\n"),
+        "{out}"
+    );
+
+    // Merged by hand, its row still open.
+    r.git(&r.main, &["merge", "-q", "--no-edit", "s/task-1"]);
+    let out = r.ok(&r.main, &["status"]);
+    assert!(out.contains("    merged · "), "{out}");
+    assert!(
+        r.ok(&r.main, &["status", "--json"])
+            .contains("\"ahead\":0,\"behind\":")
+    );
+    // Its branch deleted, the row that names it says so.
+    r.ok(&r.main, &["wt", "rm", "s/task-1"]);
+    r.git(&r.main, &["branch", "-D", "s/task-1"]);
+    let out = r.ok(&r.main, &["status"]);
+    assert!(out.contains("no such branch here · sent back\n"), "{out}");
+}

@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 
+mod status;
+
 pub const USAGE: &str = concat!(
     "\
 usage: 5w <command> [args]
@@ -17,6 +19,7 @@ read
   ready [filters] [out]   unblocked delegable work, easiest first (default)
   next [filters] [out]    the first ready task, with its body
   ls [filters] [out]      open and submitted tasks
+  status [filters] [out]  who each open row waits on, and the state of its branch
   blocked | levels | all  what waits on what · counts · every queued task
   show <id> [--json]      one task, archived ones included; --json: body, needs, unmet are arrays (body: one string per line)
   delegate <id> [--agent <name>] [--param <key>=<value>]...   the brief for whoever does it; flags go in it, nothing is stored
@@ -551,7 +554,7 @@ const OUT: &[&str] = &["--json", "--ids", "--limit", "--full"];
 /// `submit`) or take text that may start with `--` (`reject`, `set`).
 fn flags_of(cmd: &str) -> Option<&'static [&'static str]> {
     Some(match cmd {
-        "ready" | "next" | "ls" | "list" | "blocked" | "all" => OUT,
+        "ready" | "next" | "ls" | "list" | "blocked" | "all" | "status" => OUT,
         "show" => &["--json"],
         "review" => &["--checklist", "--json", "--ids", "--full"],
         "split" => &["--all"],
@@ -594,6 +597,7 @@ pub fn run(repo: &Repo, cmd: &str, args: &[String]) -> Res<()> {
         "ls" | "list" => ls(repo, args),
         "blocked" => blocked(repo, args),
         "levels" => levels(repo),
+        "status" => status::run(repo, args),
         "all" => all(repo, args),
         "show" => show(repo, args),
         "delegate" => delegate(repo, args),

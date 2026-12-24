@@ -294,6 +294,7 @@ cd "$(5w wt path faces/header)"
 # … work, commit (from a sandbox that cannot, hardened: 5w commit -m <msg> --all) …
 5w submit 14                    # worker: hands it back; records the tip (--agent, --model, --param: who did it)
 
+5w status                       # who each open row waits on, and the state of its branch
 5w review                       # supervisor: diffstat, drift since submit, the checklist
 5w ship faces/header            # verify, land one commit that closes the row, clean up — or:
 5w reject 14 the parser drops the | case    # back to open, reason attached
@@ -304,6 +305,19 @@ cd "$(5w wt path faces/header)"
 chained onto the one before it, and leave the row `[ ]` — `5w review`, `ready` and `delegate` read
 the ref, so the queue reads the same as it always did (*Review on a ref*). The trunk keeps a row's
 birth and its death, and nothing else.
+
+**Status is the whole queue by who it waits on.** `5w status` groups the open and submitted rows:
+*needs you* (submitted, or in a lane no agent is given: decisions, manual work, what `ask` filed),
+*in motion* (its branch exists, the one the row names or the one its brief suggests) and *on deck*
+(ready, not started). What waits on another task is one line of ids at the end. Under a row with a
+branch: commits ahead of the trunk and whether they are merged, commits behind, the files its
+worktree has uncommitted, the age of its last commit, and whether it is submitted, moved since, or
+sent back. It reads only git and the queue, so it cannot say whether an agent is still at work; the
+age is the hint. `--json` gives a row a line, with `group` and a `git` object (null with no branch):
+`name`, `tip`, `ahead`, `behind`, `merged`, `committed` (epoch seconds), `worktree`, `dirty`,
+`review`, `moved` (since the submit) and `since`, by how many commits (null when it was rewritten).
+`dirty` is null with no `worktree`, and with one that git could not read. `--json` and `--ids` list
+the waiting rows too, last, with `group` `blocked`.
 
 **Ship closes what it lands.** A branch whose row is still `[~]` is checked against what was
 submitted, landed, and *then* closed by a commit on top of it: the reviewer is whoever runs ship,

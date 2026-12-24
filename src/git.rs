@@ -1526,21 +1526,50 @@ pub fn dirty(dir: &Path) -> Res<bool> {
     Ok(recordable_change(&out, dir))
 }
 
+/// The paths `dirty` counts, escaped (`esc_bytes`), in git's order.
+pub fn dirty_paths(dir: &Path) -> Res<Vec<String>> {
+    let args = [
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+        no_sub_status(dir),
+    ];
+    let (ok, out, err) = raw_bytes(dir, &args, &[], None)?;
+    if !ok {
+        return Err(format!("git {}: {}", args.join(" "), esc_text(err.trim())));
+    }
+    Ok(changes(&out, dir).map(esc_bytes).collect())
+}
+
+/// Whether `tip` is one of the commits `branch` was itself at: on its
+/// first-parent line, not brought in by a merge.
+pub fn on_first_parents(dir: &Path, tip: &str, branch: &str) -> bool {
+    first_parents(dir, &format!("refs/heads/{branch}")).is_ok_and(|l| l.lines().any(|c| c == tip))
+}
+
 /// Whether `status --porcelain -z --untracked-files=all` output, for the work
 /// tree `dir`, lists a change git can record. Paths are bytes, as on disk.
 fn recordable_change(out: &[u8], dir: &Path) -> bool {
+    changes(out, dir).next().is_some()
+}
+
+/// The paths of the changes `recordable_change` looks for, as bytes.
+fn changes<'a>(out: &'a [u8], dir: &'a Path) -> impl Iterator<Item = &'a [u8]> {
     use std::os::unix::ffi::OsStrExt;
     let mut entries = out.split(|b| *b == 0).filter(|e| !e.is_empty());
-    while let Some(e) = entries.next() {
-        let (code, path) = e.split_at(e.len().min(3));
-        if code.starts_with(b"R") || code.starts_with(b"C") {
-            entries.next(); // the path it was renamed or copied from
+    std::iter::from_fn(move || {
+        while let Some(e) = entries.next() {
+            let (code, path) = e.split_at(e.len().min(3));
+            if code.starts_with(b"R") || code.starts_with(b"C") {
+                entries.next(); // the path it was renamed or copied from
+            }
+            if !(code == b"?? " && unrecordable(&dir.join(std::ffi::OsStr::from_bytes(path)))) {
+                return Some(path);
+            }
         }
-        if !(code == b"?? " && unrecordable(&dir.join(std::ffi::OsStr::from_bytes(path)))) {
-            return true;
-        }
-    }
-    false
+        None
+    })
 }
 
 /// A device, FIFO or socket, not followed through a symlink.
