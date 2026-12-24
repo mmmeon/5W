@@ -3138,7 +3138,8 @@ fn archive(repo: &Repo) -> Res<()> {
 }
 
 /// Shorten over-long titles into title + body, in one commit: every one of them
-/// or, when a title cannot be split without making a field of its prose, none.
+/// or, when an open row's title cannot be split without making a field of its prose,
+/// none. A closed row of which that is true is named and left as it is.
 fn split(repo: &Repo, args: &[String]) -> Res<()> {
     let all = args.iter().any(|a| a == "--all");
     let max = repo.cfg.title_max;
