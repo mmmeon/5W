@@ -354,7 +354,7 @@ fn doctor_notes_a_context_doc_briefs_leave_out_alike_whether_missing_or_outside(
     std::os::unix::fs::symlink(&probe, r.main.join("docs/x.md")).unwrap();
     let note = |d: &str, what: &str| {
         format!(
-            "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it), so briefs leave it out"
+            "delegate.context lists {d}, which is no {what} in the checkout (missing, or a link out of it or into .git), so briefs leave it out"
         )
     };
     let absent = r.ok(&r.main, &["doctor"]);
