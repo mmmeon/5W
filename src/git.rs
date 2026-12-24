@@ -3839,8 +3839,9 @@ pub fn written_parents(dir: &Path, commits: &[String]) -> Res<HashMap<String, Ve
     let parents = |text: &[u8]| {
         String::from_utf8_lossy(text)
             .lines()
-            .take_while(|l| !l.is_empty())
-            .filter_map(|l| l.strip_prefix("parent ").map(str::to_string))
+            // As git reads them: the lines right after `tree`, and no later one.
+            .skip(1)
+            .map_while(|l| l.strip_prefix("parent ").map(str::to_string))
             .collect()
     };
     let found = objects(dir, commits)?;
