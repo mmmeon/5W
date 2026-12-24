@@ -2109,23 +2109,13 @@ fn recorded_ready(r: &Repo, cwd: &std::path::Path) -> (bool, Vec<String>) {
     let mut c = Command::new(bin5w());
     c.args(["ready"]).current_dir(cwd);
     env(&mut c, &r.root);
-    let mut child = c
-        .env("PATH", &path)
+    c.env("PATH", &path)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let start = std::time::Instant::now();
-    let ok = loop {
-        if let Some(st) = child.try_wait().unwrap() {
-            break st.success();
-        }
-        if start.elapsed() > std::time::Duration::from_secs(20) {
-            let _ = child.kill();
-            panic!("5w ready in {cwd:?} hung");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
+        .stderr(std::process::Stdio::null());
+    let ok = within(20, &mut c)
+        .unwrap_or_else(|| panic!("5w ready in {cwd:?} hung"))
+        .status
+        .success();
     let calls = std::fs::read_to_string(&log).unwrap_or_default();
     (ok, calls.lines().map(str::to_string).collect())
 }
