@@ -3493,9 +3493,10 @@ pub fn head_ref(dir: &Path) -> Option<String> {
     opt(dir, &["symbolic-ref", "-q", "HEAD"])
 }
 
-/// Whether this repository has no worktree of its own.
-pub fn is_bare(dir: &Path) -> Option<String> {
-    opt(dir, &["rev-parse", "--is-bare-repository"])
+/// Whether this repository has no main work tree: the repository, found once for
+/// the run (`discover`). Asked in a linked worktree of a bare one, git says no.
+pub fn is_bare() -> Res<bool> {
+    Ok(ctx()?.bare)
 }
 
 /// The first-parent line of `commit` that touched `path`, newest first.

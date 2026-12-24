@@ -367,7 +367,7 @@ impl Repo {
         let common = PathBuf::from(common);
         // A bare repository — a git server running the pre-receive hook — has no
         // working tree; the repository directory itself is where git runs.
-        let bare = git::is_bare(&cwd).as_deref() == Some("true");
+        let bare = git::is_bare()?;
         let primary = if bare {
             common.clone()
         } else {
