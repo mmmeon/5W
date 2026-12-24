@@ -1313,6 +1313,10 @@ fn share_marker(repo: &Repo, w: &Path) {
     });
     let told = |side| matches!(undoes(repo, side, &staged), Ok(Some(_)));
     if told(Side::Files) && !told(Side::Index) {
+        // A row it has right already would vouch for the rest of a joined range.
+        if left_over(repo, w, Side::Index) {
+            clear(repo, Side::Index);
+        }
         // Both ranges, where the index has a marker already.
         let (from, last) = match read_marker(repo, Side::Index, &tip) {
             Some((f, l)) => {
@@ -1749,8 +1753,9 @@ impl Stand {
 
     /// What to do about an index edited by hand: a diff can meet the edit, and a
     /// write leaves such an index alone, so what is staged is dropped with a `git
-    /// reset`. Lines it holds that neither the working files nor the trunk's
-    /// versions before and now do would be lost: they are named, to be kept first.
+    /// reset`. What it holds that neither the working files nor the trunk's
+    /// versions before and now do would be lost, a row moved or removed there
+    /// included: it is named, to be kept first.
     fn unstage(&self, repo: &Repo) -> Option<String> {
         if !self.edited() {
             return None;
@@ -1781,20 +1786,30 @@ impl Stand {
         let staged = staged.join(" ");
         let g = format!("git -C {}", shell_word(&self.checkout.to_string_lossy()));
         let reset = format!("`{g} reset -q -- {staged}` drops what is staged there");
-        if lost.is_empty() {
-            return Some(format!("{reset}, which the files hold too"));
-        }
-        let here = [&*self.here[0], &*self.here[1]];
-        let ids: Vec<u64> = queue::parse_all(here)
-            .iter()
-            .map(|t| t.id)
+        let [here, there, after] =
+            [&self.here, &files, &self.after].map(|t| [t[0].as_str(), t[1].as_str()]);
+        let ids: Vec<u64> = changed_per_file(&self.here, &files)
+            .into_iter()
             .filter(|id| {
-                row(here, *id).is_some_and(|(_, _, r)| r.iter().any(|l| lost.contains(&**l)))
+                let r = row(here, *id);
+                // A file that is one of the trunk's versions has nothing of its own.
+                let own = |r: &(usize, Option<String>, Vec<String>)| !self.held[r.0];
+                !self.lacks.contains(id)
+                    && r != row(after, *id)
+                    && r.or_else(|| row(there, *id)).is_some_and(|r| own(&r))
             })
             .collect();
-        let what = match ids.is_empty() {
-            true => "text".to_string(),
-            false => rows(&ids),
+        let in_rows: HashSet<String> = ids
+            .iter()
+            .filter_map(|id| row(here, *id))
+            .flat_map(|(_, _, lines)| lines)
+            .collect();
+        let text = lost.iter().any(|l| !in_rows.contains(*l));
+        let what = match (ids.is_empty(), text) {
+            (true, false) => return Some(format!("{reset}, which the files hold too")),
+            (true, true) => "text".to_string(),
+            (false, false) => rows(&ids),
+            (false, true) => format!("{} and text", rows(&ids)),
         };
         Some(format!(
             "what is staged there has {what} as the files do not: `{g} diff --cached -- {staged}` shows it, copy what is to stay into the files; then {reset}"
@@ -1899,7 +1914,8 @@ pub fn behind(repo: &Repo, deep: bool) -> Option<Behind> {
     let remedy = match (&files, unstage) {
         (None, Some(u)) => u,
         (Some(st), Some(u)) => match st.apply(repo) {
-            Some(fix) if !st.edited() => format!("{u}; then `{fix}` catches the files up"),
+            // First, as the staged text copied in could meet the diff.
+            Some(fix) if !st.edited() => format!("`{fix}` catches the files up; then {u}"),
             _ => format!("{u}; then {}", st.by_hand(repo)),
         },
         // A write catches up an index with nothing of its own staged.

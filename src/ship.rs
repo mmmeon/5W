@@ -25,7 +25,7 @@ use crate::bail;
 use crate::git;
 use crate::queue::{self, State};
 use crate::store::Repo;
-use crate::util::{Res, one_line, shell_word, short};
+use crate::util::{Res, shell_word, short};
 use crate::wt;
 use std::collections::HashSet;
 
@@ -525,7 +525,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             match behind_refusal(repo) {
                 Some(why) if dirt.lines().all(|l| l.get(3..).is_some_and(ours)) => bail!("{why}"),
                 Some(why) => bail!(
-                    "{} has uncommitted tracked changes; commit or stash before {trunk} can fast-forward, but not the queue's: {why}",
+                    "{} has uncommitted tracked changes; commit or stash those outside the queue before {trunk} can fast-forward; {why}",
                     w.display()
                 ),
                 None => bail!(
@@ -762,13 +762,14 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     if let Err(e) = ff {
         if let Some(why) = behind_refusal(repo) {
             // Git's advice is to commit the file, which would undo what it missed.
+            // Its lines come joined (`one_line`).
             let reason: Vec<&str> = e
-                .lines()
+                .split("; ")
                 .filter(|l| !l.starts_with("Please commit your changes") && *l != "Aborting")
                 .collect();
             bail!(
                 "fast-forward of {trunk} to {branch} failed; nothing was changed: {} — {why}",
-                one_line(&reason.join("\n"))
+                reason.join("; ")
             );
         }
         bail!("fast-forward of {trunk} to {branch} failed; nothing was changed: {e}");
