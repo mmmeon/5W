@@ -424,6 +424,19 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     }
 
     // --- preflight ------------------------------------------------------------------
+    // `worktree_of` does not see a branch mid-rebase or bisect (its worktree
+    // shows detached), and landing it deletes the ref under the operation
+    // (#220). A safety check: --force does not skip it.
+    if let Some((w, op)) = wt::busy_branches(repo)?.get(&branch) {
+        let how = match *op {
+            "bisect" => "git bisect reset",
+            _ => "git rebase --continue|--abort",
+        };
+        bail!(
+            "{branch} is mid-{op} in {}; finish or abort it there (`{how}`), then ship again",
+            git::esc_path(w)
+        );
+    }
     let branch_wt = git::worktree_of(p, &branch)?;
     if let Some(w) = &branch_wt {
         // The primary worktree is not ours to remove: the ship would land, then

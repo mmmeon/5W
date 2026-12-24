@@ -699,7 +699,7 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         if git::count_opt(p, &range).as_deref() != Some("0") {
             continue;
         }
-        if busy.contains(b) {
+        if busy.contains_key(b) {
             kept.push((b.clone(), "a rebase or bisect is in progress on it".into()));
             continue;
         }
@@ -814,7 +814,7 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         let moved = git::rev(p, &format!("refs/heads/{b}")).as_deref() != Some(tip.as_str());
         let why = if moved {
             Some("its branch moved".to_string())
-        } else if busy_branches(repo)?.contains(b) {
+        } else if busy_branches(repo)?.contains_key(b) {
             Some("a rebase or bisect started on it".to_string())
         } else {
             w.as_deref().and_then(|d| worktree_blocker(repo, d))
@@ -863,25 +863,37 @@ fn worktree_blocker(repo: &Repo, dir: &Path) -> Option<String> {
     }
 }
 
-/// Branches a rebase or bisect in any worktree is working on. Their worktree shows
-/// detached meanwhile, so the branch would otherwise look free.
-fn busy_branches(repo: &Repo) -> Res<std::collections::BTreeSet<String>> {
+/// Branches a rebase or bisect in any worktree is working on, each with that
+/// worktree and `rebase` or `bisect`. The worktree shows detached meanwhile, so
+/// the branch would otherwise look free.
+pub fn busy_branches(
+    repo: &Repo,
+) -> Res<std::collections::BTreeMap<String, (PathBuf, &'static str)>> {
     let common = PathBuf::from(git::common_dir(&repo.primary)?);
     let mut dirs = vec![common.clone()];
     if let Ok(rd) = fs::read_dir(common.join("worktrees")) {
         dirs.extend(rd.flatten().map(|e| e.path()));
     }
-    let mut v = std::collections::BTreeSet::new();
-    for d in dirs {
-        for f in [
-            "rebase-merge/head-name",
-            "rebase-apply/head-name",
-            "BISECT_START",
+    let mut v = std::collections::BTreeMap::new();
+    for d in &dirs {
+        for (f, op) in [
+            ("rebase-merge/head-name", "rebase"),
+            ("rebase-apply/head-name", "rebase"),
+            ("BISECT_START", "bisect"),
         ] {
             // The caller may write the git dir: no link followed, no FIFO waited on.
             if let Ok(s) = crate::util::read_nofollow(&d.join(f)) {
                 let s = s.trim();
-                v.insert(s.strip_prefix("refs/heads/").unwrap_or(s).to_string());
+                let b = s.strip_prefix("refs/heads/").unwrap_or(s).to_string();
+                // A linked worktree's admin directory names its `.git` file.
+                let w = match *d == common {
+                    true => repo.primary.clone(),
+                    false => crate::util::read_nofollow(&d.join("gitdir"))
+                        .ok()
+                        .and_then(|g| d.join(g.trim()).parent().map(Path::to_path_buf))
+                        .unwrap_or_else(|| d.clone()),
+                };
+                v.entry(b).or_insert((w, op));
             }
         }
     }

@@ -1987,3 +1987,126 @@ fn ship_accepted_stops_before_a_branch_checked_out_in_the_primary_lands() {
     r.git(&r.main, &["rev-parse", "--verify", "-q", "refs/heads/s/p"]);
     assert_eq!(r.git(&r.main, &["show", "main:TASKS.md"]), tasks);
 }
+
+/// Stop an interactive rebase of the worktree at `dir` at its last commit, as
+/// an `edit` does: the worktree is detached and clean until it goes on.
+fn stop_a_rebase(r: &Repo, dir: &Path) {
+    r.git(
+        dir,
+        &[
+            "-c",
+            "sequence.editor=sed -i 1s/pick/edit/",
+            "rebase",
+            "-qi",
+            "HEAD~1",
+        ],
+    );
+    assert_eq!(r.git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+}
+
+/// Each of `runs` is refused in one line naming the worktree and the operation,
+/// with the trunk, the branch, the row and the detached checkout as they were.
+fn busy_refusal(r: &Repo, dir: &Path, op: &str, runs: &[&[&str]]) {
+    let state = || {
+        [
+            r.git(&r.main, &["rev-parse", "main"]),
+            r.git(&r.main, &["rev-parse", "refs/heads/s/p"]),
+            r.git(&r.main, &["show", "main:TASKS.md"]),
+            r.ok(&r.main, &["review", "--ids"]),
+            r.git(dir, &["rev-parse", "HEAD"]),
+            r.git(dir, &["status"]),
+        ]
+    };
+    let before = state();
+    let at = std::fs::canonicalize(dir).unwrap();
+    for args in runs {
+        let out = r.refuses(&r.main, args);
+        assert!(
+            out.contains(&format!("s/p is mid-{op} in {}", at.display()))
+                && out.contains("finish or abort it"),
+            "{args:?}: {out}"
+        );
+        assert_eq!(state(), before, "{args:?}");
+    }
+}
+
+/// #220: `git worktree list` shows a worktree mid-rebase as detached, so the
+/// branch looked free: ship landed the tip from before the rebase and deleted
+/// the ref the rebase was to write.
+#[test]
+fn ship_refuses_a_branch_mid_rebase_in_the_primary_worktree() {
+    let r = branch_in_the_primary("busyprimary", false);
+    stop_a_rebase(&r, &r.main);
+    busy_refusal(
+        &r,
+        &r.main,
+        "rebase",
+        &[
+            &["ship", "s/p"],
+            &["ship", "s/p", "--sync"],
+            &["ship", "s/p", "--force"],
+        ],
+    );
+    r.git(&r.main, &["rebase", "--abort"]);
+    r.git(&r.main, &["switch", "-q", "main"]);
+    r.ok(&r.main, &["ship", "s/p"]);
+    assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+}
+
+/// A submitted `s/p` in its own worktree, two commits on the trunk.
+fn branch_in_a_worktree(name: &str) -> (Repo, PathBuf) {
+    let r = Repo::new(name);
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "s/p"]);
+    let wt = r.wt("s/p");
+    r.commit_in(&wt, "first.txt", "first\n");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    (r, wt)
+}
+
+/// #220. Behind the trunk too: `--sync` asked for a worktree the branch already
+/// has, instead of naming the rebase.
+#[test]
+fn ship_refuses_a_branch_mid_rebase_in_a_linked_worktree() {
+    let (r, wt) = branch_in_a_worktree("busylinked");
+    r.commit_in(&r.main, "later.txt", "later\n");
+    stop_a_rebase(&r, &wt);
+    busy_refusal(
+        &r,
+        &wt,
+        "rebase",
+        &[
+            &["ship", "s/p", "--sync"],
+            &["ship", "s/p"],
+            &["ship", "s/p", "--force"],
+        ],
+    );
+    r.git(&wt, &["rebase", "--abort"]);
+    r.ok(&r.main, &["ship", "s/p", "--sync"]);
+    assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+}
+
+/// #220: a bisect detaches the worktree the same way, and --force is no way past.
+#[test]
+fn ship_force_refuses_a_branch_being_bisected() {
+    let (r, wt) = branch_in_a_worktree("busybisect");
+    r.git(&wt, &["bisect", "start", "HEAD", "HEAD~2"]);
+    assert_eq!(r.git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+    busy_refusal(&r, &wt, "bisect", &[&["ship", "s/p", "--force"]]);
+    r.git(&wt, &["bisect", "reset"]);
+    r.ok(&r.main, &["ship", "s/p"]);
+    assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+}
+
+/// #220, the run over every accepted branch.
+#[test]
+fn ship_accepted_stops_before_a_branch_mid_rebase_lands() {
+    let (r, wt) = branch_in_a_worktree("busyaccepted");
+    r.ok(&r.main, &["accept", "1"]);
+    stop_a_rebase(&r, &wt);
+    busy_refusal(&r, &wt, "rebase", &[&["ship", "--accepted"]]);
+    r.git(&wt, &["rebase", "--abort"]);
+    r.ok(&r.main, &["ship", "--accepted"]);
+    assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+}
