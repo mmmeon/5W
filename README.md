@@ -1263,7 +1263,7 @@ The queue is read by agents, so every read is priced in tokens.
   whole directory. The area is the key: a task that needs another section names its file in the body
   (`auth.md §3`), and the `refs:` line cites it inside the directory (`plan/auth.md §3`). `doctor`
   measures what an entry resolves to against `doc_max_kb`. Where to cut the prose is the project's
-  call; `5w` splits nothing. Docs resolve against the primary checkout, so a branch cut before the
+  call; `5w` splits nothing. Docs resolve against the primary checkout (a bare repository: the trunk's tip), so a branch cut before the
   split may lack a cited file: the brief then adds `rebase: <branch> lacks plan/faces.md — git
   rebase main in its worktree first`. A brief cites nothing outside the checkout: a citation in a
   task's text that is absolute, holds `..`, or leads out through a symlink is left out, and so is a

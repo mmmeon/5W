@@ -1458,12 +1458,8 @@ fn doctor(repo: &Repo) -> Res<()> {
 /// `/`: no directory) where briefs read it (`Docs`), which leave it out. Missing
 /// and leading out of the checkout read alike (`inside`), so the note
 /// never tells whether a path outside exists. An entry that is outside by its
-/// text is `skipped_doc_notes`'s. None in a bare repository with no worktree,
-/// a server: nobody is briefed from it.
+/// text is `skipped_doc_notes`'s.
 fn missing_context_notes(repo: &Repo) -> Vec<String> {
-    if repo.bare && !git::has_linked_worktree(&repo.primary).unwrap_or(false) {
-        return vec![];
-    }
     let at = Docs::of(repo);
     let place = match repo.bare {
         true => format!("{}'s commit", crate::git::esc_text(&repo.trunk)),
@@ -1550,7 +1546,7 @@ fn heavy_doc_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
     notes
 }
 
-/// What the section citations of open tasks resolve to in the checkout: one note
+/// What the section citations of open tasks resolve to where briefs read them (`Docs`): one note
 /// per cited section that no heading has, or that several share (a brief takes
 /// the first); one per doc cited by section with no id-shaped heading at all, in
 /// place of a note per citation. Ids nothing cites may repeat freely — a doc may
@@ -1820,9 +1816,12 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::git::inner_entry_notes(&repo.wt_root_named().0));
     notes.extend(crate::writable::open_worktree_notes(&repo.common));
     notes.extend(skipped_doc_notes(&repo.cfg));
-    notes.extend(heavy_doc_notes(repo, &tasks));
-    notes.extend(missing_context_notes(repo));
-    notes.extend(section_notes(repo, &tasks));
+    // Nobody is briefed from a server, a bare repository with no worktree.
+    if !repo.bare || git::has_linked_worktree(&repo.primary).unwrap_or(false) {
+        notes.extend(heavy_doc_notes(repo, &tasks));
+        notes.extend(missing_context_notes(repo));
+        notes.extend(section_notes(repo, &tasks));
+    }
     if long > 0 {
         notes.push(format!(
             "{long} open titles over {} chars — `5w split`",

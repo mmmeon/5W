@@ -620,6 +620,11 @@ fn doctor_in_a_worktree_of_a_bare_repository_notes_a_skipped_hook_of_either_kind
     let doc = r.ok(&work, &["doctor"]);
     assert!(doc.contains("the pre-receive hook "), "{doc}");
     assert!(doc.contains("the pre-commit hook "), "{doc}");
+
+    // Its record alone is no worktree.
+    std::fs::remove_dir_all(&work).unwrap();
+    let doc = r.ok(&hub, &["doctor"]);
+    assert!(!doc.contains("the pre-commit hook "), "{doc}");
 }
 
 #[test]
