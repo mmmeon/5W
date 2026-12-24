@@ -149,6 +149,8 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   - Cost: one model run per landing. A cap per day in the grant.
   - Does it replace the "another session" proof, or sit beside it; what the record says about which route was used.
   - The supervisor's own review subagent stays its choice, and is not evidence.
+- [ ] #257 Decide: one rule for who may land reviewed work, the same in every repository @ship
+  From the overseeing session in ~/r/llm, 2026-12-24; the owner said "file all 4" of its leftover findings, this is one (weakness 42 of ~/r/llm/research/oversight-log.md). The same standing instruction gave three outcomes in one night: 5w and sub forbid accepting your own work, so 19 branches waited; way and everything landed reviewed work on local main themselves; pud did on the overseer's say. The owner had no single place that says which it is. #256 (5w starts the reviewer) and the grant may settle it: if so, say here that accept --by-rule is the one route and what each repository's own rules should then say.
 
 ## Done
 
