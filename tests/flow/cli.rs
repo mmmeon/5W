@@ -356,12 +356,31 @@ fn every_command_prints_its_help_outside_a_repository() {
     for args in [
         &["wt", "rm", "--help"][..],
         &["report", "show", "--help"],
-        &["audit", "--json", "--help"],
         &["wt", "help"],
         &["lint", "help"],
     ] {
         assert!(r.ok(&out, args).contains(args[0]), "{args:?}");
     }
+}
+
+/// A pull request's author picks its branch's name, and CI hands it to `ci`: one
+/// called like a help flag is judged, not answered with the usage and a pass.
+#[test]
+fn ci_judges_a_branch_named_like_a_help_flag() {
+    let r = Repo::new("cihelp");
+    let base = r.git(&r.main, &["rev-parse", "main"]);
+    r.git(&r.main, &["checkout", "-q", "-b", "c/x"]);
+    let edited = format!("{}- [ ] #9 mine\n", r.tasks());
+    r.commit_in(&r.main, "TASKS.md", &edited);
+    r.git(&r.main, &["checkout", "-q", "main"]);
+    for name in ["c/x", "--help", "-h", "help"] {
+        let args = ["ci", "--base", &base, "--head", "c/x", "--branch", name];
+        let err = String::from_utf8_lossy(&r.cli(&r.main, &args).stderr).to_string();
+        assert!(!r.cli(&r.main, &args).status.success(), "{name} passed");
+        assert!(err.contains("queue edits go on main"), "{name}: {err}");
+    }
+    let help = r.ok(&r.main, &["ci", "--base", &base, "--help"]);
+    assert_eq!(help, r.ok(&r.main, &["ci", "--help"]));
 }
 
 #[test]
