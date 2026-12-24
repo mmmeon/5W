@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 // `O_PATH | O_CLOEXEC` on Linux: O_PATH so a directory above that can be passed
@@ -69,7 +70,11 @@ impl Dir {
     /// Open `path`, absolute and with no symlink in it (`fs::canonicalize`'s
     /// answer): one that has a symlink by now fails as not a directory.
     pub fn open(path: &Path) -> Result<Dir> {
-        let mut at = Dir(File::open("/")?);
+        let root = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(DIR_FLAGS)
+            .open("/")?;
+        let mut at = Dir(root);
         for part in path.components() {
             match part {
                 Component::RootDir => {}
