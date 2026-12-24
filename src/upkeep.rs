@@ -302,18 +302,52 @@ impl HookAt {
         }
     }
 
-    /// Whether the hook has an execute bit: git skips one that has none.
-    pub fn is_executable(&self) -> bool {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(self.real()).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    /// `mode` with execute wherever it gives read, and for the owner: git asks
+    /// whether the user running it may execute the hook, not whether anyone
+    /// may, and on a server that is whoever pushes.
+    fn with_execute(mode: u32) -> u32 {
+        mode | ((mode & 0o444) >> 2) | 0o100
     }
 
-    /// Make the hook executable. Judged first, so no link is followed in a checkout.
+    /// Whether everyone who can read the hook, and its owner, can run it: git
+    /// skips a hook the user running it cannot.
+    pub fn is_executable(&self) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(self.real()).is_ok_and(|m| {
+            let mode = m.permissions().mode();
+            Self::with_execute(mode) == mode
+        })
+    }
+
+    /// Make the hook executable, by the handle it was opened with: in a
+    /// checkout never through a link, one put there since it was judged
+    /// included.
     pub fn make_executable(&self) -> Res<()> {
         use std::os::unix::fs::PermissionsExt;
         self.judge()?;
-        fs::set_permissions(self.real(), fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("cannot make {} executable: {e}", self.path.display()))
+        let f = match &self.root {
+            Some(_) => crate::util::open_nofollow(&self.real()),
+            None => fs::File::open(&self.path),
+        };
+        f.and_then(|f| {
+            let m = f.metadata()?;
+            if !m.is_file() {
+                return Err(std::io::Error::other("not a regular file"));
+            }
+            f.set_permissions(fs::Permissions::from_mode(Self::with_execute(
+                m.permissions().mode() & 0o7777,
+            )))
+        })
+        .map_err(|e| {
+            format!(
+                "cannot make {} executable, and git ignores it as it is: {e}; its owner runs `{}`",
+                self.path.display(),
+                crate::writable::command_line(
+                    "chmod",
+                    &["a+rx".into(), self.path.display().to_string()]
+                )
+            )
+        })
     }
 
     /// Write `script` as the hook, executable. In a checkout judged first and

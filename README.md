@@ -852,8 +852,8 @@ trunk whose `.5w.toml` names another trunk is refused, naming both and the pin t
 (`FIVEW_TRUNK` when that is the pin, since `git config` cannot outrank it) — renaming the trunk on a
 server is its admin's step. `5w hook install pre-receive` records `5w.trunk` when it is unset or empty (a re-install too), from
 `FIVEW_TRUNK` when that is set, else from `HEAD` (a config that cannot be written is refused before
-the hook is written; a 5w hook that lost its execute bit, which git then ignores, is made executable
-again by the install) —
+the hook is written; a 5w hook that not everyone who can read it can run, which git ignores for those
+who cannot, is made executable again by the install) —
 set it by hand if the trunk is renamed. `HEAD` itself is no pin (a stale one would refuse every push):
 while `gate_trunk` is on and nothing pins the trunk, every push warns, naming `git config 5w.trunk
 <HEAD's branch>`, and a push to `HEAD`'s branch whose `.5w.toml` renames the trunk away from it is
