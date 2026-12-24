@@ -111,6 +111,14 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   From the review of #220, 2026-12-24, reproduced by the reviewer; on main before it. With main stopped in a git rebase in the primary, 5w finds no trunk worktree (it shows detached), and "ship s/p --sync" moves refs/heads/main with update-ref and exits 0. git rebase --continue then fails: cannot lock ref refs/heads/main. The landing is kept. A bisect of the trunk is harmless.
   Fix: ship's preflight also asks busy_branches for the trunk, for a rebase only. Look at the other commands that commit to the trunk (add, set, accept, submit's row): they may do the same.
   Acceptance: a test with main mid-rebase; trunk, branch and row unchanged, one line; fails without the fix.
+- [ ] #237 The allowlist loses a listed repository's worktrees when its root is chmod 000 @vcs !2 needs:217 from:#217
+  or when their record is spelled through a symlink
+  From the security review of #217, 2026-12-24, both reproduced there with scratch repositories; both on main before it. Effect: as #217, 5w runs in a repository the owner did not list. Both need a worktree added by hand outside the default worktree root, and an entry in it or through it.
+  (1) territory() in src/git.rs takes any error on <root>/.git for "no .git" and reads no worktree records. The caller owns the root, so chmod 000 <root> drops the claim. Fix: only NotFound means none; any other error there, or on reading the worktrees directory, means the territory is unknown: refuse, naming that root. Taken on recommendation, owner can reverse: it lets a caller switch 5w off for the whole list with one chmod, but the README already accepts that a caller can have other entries refused, and the alternative admits a repository nobody listed.
+  (2) Worktree records are compared as spelled only. With trees/x recorded and trees since replaced by a symlink to data, an entry through data/x is admitted. Fix: claim the real path of each record as well, as is done for the roots.
+  (3) doctor flags an entry under a configured 5w.worktreeRoot by its real path only, so after a swap the note goes away. Test the steps too, or say in the README that a symlink through such a root is neither refused nor reliably flagged.
+  Nits: rewrap the doc comment of inner_entry_notes; an entry that passes through one listed repository and lies inside a second is reported only as passing through the first.
+  Acceptance: a test for (1) and (2) that ends in a refusal, failing without the fix; modes restored at the end.
 
 ## Done
 
