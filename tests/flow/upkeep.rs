@@ -1056,7 +1056,13 @@ fn self_update_installs_only_a_signed_matching_release() {
     // every such file is refused whole.
     let good_sums = std::fs::read_to_string(&sums).unwrap();
     let line = good_sums.trim_end();
+    let also = |target: &str| format!("{good_sums}{}  5w-{FAKE}-{target}\n", "0".repeat(64));
     for bad in [
+        also("x86_64-pc-windows-msvc"),
+        also("x86_64-unknown-linux-gnu"),
+        also("x86_64-apple-ios"),
+        also("-apple-darwin"),
+        also("x86_64-apple-darwin.sig"),
         format!("{good_sums}\n"),
         format!("{good_sums}# note\n"),
         format!("{good_sums}{good_sums}"),
@@ -1165,7 +1171,20 @@ fn self_update_installs_only_a_signed_matching_release() {
     assert!(!ok && out.contains("is not a 5w SHA256SUMS"), "{out}");
     std::fs::write(&latest, good_latest).unwrap();
     std::fs::write(&asset, &good).unwrap();
-    std::fs::write(&sums, &good_sums).unwrap();
+    // From here on the release lists binaries for the other systems too.
+    let others = format!(
+        "{good_sums}{}",
+        ["riscv64-unknown-linux-musl", "riscv64-apple-darwin"]
+            .map(|t| format!("{}  5w-{FAKE}-{t}\n", "0".repeat(64)))
+            .concat()
+    );
+    std::fs::write(&sums, &others).unwrap();
+    std::fs::write(&latest, &others).unwrap();
+    let (ok, out) = rel.run(&rel.root, &path, &["version", "--latest"]);
+    assert!(
+        ok && out.contains(&format!("newest release {FAKE}")),
+        "{out}"
+    );
 
     // Signed, but the binary is not the one the sums name.
     sign(&release);
