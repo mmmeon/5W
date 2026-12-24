@@ -912,9 +912,7 @@ Hand edits are checked, not trusted:
   Where `5w` is not installed the hook lets the commit through with a warning to follow
   PROTOCOL.md; `5w lint <range>` catches what that let through, later.
   `hook install` writes only where there is no hook or 5w's own: a hook it cannot read, a FIFO or a
-  directory is refused, and any other hook, text or not, is left as it is. In `.git/hooks`, a hook
-  that is a symlink is written through, but not one that leads into a checkout or the git directory,
-  where whoever runs 5w could turn it anywhere: that one is left alone. The new hook is written
+  directory is refused, and any other hook, text or not, is left as it is. The new hook is written
   beside the old one and renamed over it, so an install cut short leaves what was there. `doctor`
   notes a 5w hook that is not executable, which git skips, and one it cannot read; `update-files`
   and `hook install` mend the former. A hook holding 5w's mark (`# installed by 5w`) is 5w's and is
@@ -1987,7 +1985,9 @@ folder on the way, so a path that reaches a checkout through a linked parent (a 
 projects folder, `/tmp` on macOS, `~` under a linked `HOME`) is judged as that checkout. Only
 `<common git dir>/hooks`, or a `core.hooksPath` outside every checkout, is the repository owner's,
 and a hook there may be a link on purpose: it is written where the link points (the same through
-`<link>/.git/hooks`).
+`<link>/.git/hooks`). Where a link of the owner's, at the hook or its folder, leads into a checkout,
+the rule holds from there on: a script the project tracks is kept current, and no symlink in the
+checkout is followed.
 
 5w installs the hook where `core.hooksPath` leads from the primary checkout, whatever worktree you
 run it in. A relative `core.hooksPath` is read by git from the worktree a commit runs in, so a

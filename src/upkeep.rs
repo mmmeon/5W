@@ -132,14 +132,14 @@ pub struct HookAt {
     pub path: PathBuf,
     /// The checkout, worktree or git directory it lies in, resolved, and the
     /// hook's place below it: `core.hooksPath` pointing into the tree
-    /// (`.githooks`, `.husky`) or into `.git` outside `<common>/hooks`, which
-    /// whoever runs 5w may write. None: the owner's (`<common>/hooks`, or a
-    /// path outside every checkout), where a hook may be a link on purpose.
+    /// (`.githooks`, `.husky`) or into `.git` outside `<common>/hooks`, or a link
+    /// of the owner's that leads there. Whoever runs 5w may write what is below,
+    /// so no link is followed there. None: the owner's all the way
+    /// (`<common>/hooks`, or a path outside every checkout), where a hook may be a
+    /// link on purpose.
     root: Option<(PathBuf, PathBuf)>,
-    /// Every checkout, worktree and git directory, resolved, and `<common>/hooks`,
-    /// the one place among them that is the owner's.
-    roots: Vec<PathBuf>,
-    owner: PathBuf,
+    /// The hook itself is a link in the owner's place, wherever it leads.
+    linked: bool,
 }
 
 impl HookAt {
@@ -162,16 +162,16 @@ impl HookAt {
                 }
                 d
             }
-            None => PathBuf::from(
-                git::hooks_dir(&repo.primary).ok_or("cannot find the hooks directory")?,
-            ),
+            // Not git's own answer, which hides where a linked folder leads.
+            None => repo.common.join("hooks"),
         };
         let path = dir.join(kind);
-        // Which tree the path lies in is decided from the top down: each prefix
-        // is resolved, and the first that is a checkout, a worktree or the git
-        // directory is the root, the rest being what a caller may have planted
-        // links in. A path that reaches a checkout through a link above it
-        // (a linked home, `/tmp` on macOS) lands in that checkout all the same.
+        // Which tree the path lies in is decided from the top down, a part at a time
+        // as the kernel does, following links: the first checkout, worktree or git
+        // directory it comes into is the root, the rest being what a caller may have
+        // planted links in. A path that reaches a checkout through a link above it
+        // (a linked home, `/tmp` on macOS, a link at the hook or its folder) lands
+        // in that checkout all the same.
         // The worktree root folder too, ahead of every worktree below it: a
         // worktree replaced by a link (or gone, its place taken by one) is
         // then a link below a root, which `judge` refuses, not a root of its own.
@@ -187,38 +187,82 @@ impl HookAt {
                 .map(|w| w.path),
         );
         let roots: Vec<PathBuf> = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
-        let mut prefix = PathBuf::new();
-        let mut found = None;
-        for c in path.components() {
-            prefix.push(c);
-            if let Ok(real) = prefix.canonicalize()
-                && roots.contains(&real)
-            {
-                let rel = path.strip_prefix(&prefix).unwrap_or(&path).to_path_buf();
-                found = Some((real, rel));
-                break;
-            }
-        }
         // Only `<common>/hooks` is the owner's: the rest of `.git` (`.git/5w`
         // among it) is written by the caller.
-        let owner = repo
-            .common
-            .canonicalize()
-            .unwrap_or_else(|_| repo.common.clone())
-            .join("hooks");
-        let root = found.filter(|(r, rel)| !r.join(rel).starts_with(&owner));
-        Ok(HookAt {
-            path,
-            root,
-            roots,
-            owner,
-        })
+        let common = repo.common.canonicalize();
+        let common = common.unwrap_or_else(|_| repo.common.clone());
+        let owner = common.join("hooks");
+        let from = match path.strip_prefix(&repo.common) {
+            Ok(rel) => common.join(rel),
+            Err(_) => path.clone(),
+        };
+        let (root, linked) = Self::place(&from, &roots, &owner);
+        Ok(HookAt { path, root, linked })
+    }
+
+    /// `path` walked to the first of `roots` it comes into outside `owner`, with what
+    /// is left of it below that root; and whether its last part is a link met before.
+    fn place(path: &Path, roots: &[PathBuf], owner: &Path) -> (Option<(PathBuf, PathBuf)>, bool) {
+        use std::path::Component;
+        let parts = |p: &Path| -> Vec<PathBuf> {
+            let part = |c: Component| PathBuf::from(c.as_os_str());
+            p.components().rev().map(part).collect()
+        };
+        let (mut at, mut left) = (PathBuf::new(), parts(path));
+        let (mut links, mut whole, mut linked) = (0, true, false);
+        while let Some(part) = left.pop() {
+            match part.components().next() {
+                Some(Component::ParentDir) => {
+                    at.pop();
+                    continue;
+                }
+                Some(Component::Normal(_) | Component::RootDir) => at.push(&part),
+                _ => continue,
+            }
+            let rest: PathBuf = left.iter().rev().collect();
+            // The outermost, so that a link anywhere below it is seen.
+            let root = roots
+                .iter()
+                .filter(|r| at.starts_with(r))
+                .min_by_key(|r| r.as_os_str().len());
+            let owners = (owner.starts_with(&at) || at.starts_with(owner))
+                && git::lexical(&at.join(&rest)).starts_with(owner);
+            if let Some(r) = root
+                && !owners
+            {
+                let below = at.strip_prefix(r).unwrap_or(&at);
+                // A plain join would end an empty rest with a slash.
+                let rel = below.components().chain(rest.components()).collect();
+                return (Some((r.clone(), rel)), linked);
+            }
+            if let Ok(to) = fs::read_link(&at) {
+                links += 1;
+                // A loop: `target` and `read` say so.
+                if links > 40 {
+                    break;
+                }
+                linked |= whole && left.is_empty();
+                at.pop();
+                left.extend(parts(&to));
+            }
+            whole &= !left.is_empty();
+        }
+        (None, linked)
     }
 
     /// In the owner's place (`<common>/hooks`, or outside every checkout and
-    /// the git directory): a hook there is one no caller wrote.
+    /// the git directory), or a link there: the one who set it up is the owner.
     pub fn owners(&self) -> bool {
-        self.root.is_none()
+        self.root.is_none() || self.linked
+    }
+
+    /// The hook as a message names it: as configured, or, where that is a link into
+    /// a checkout, the file it leads to, which is what is wrong there.
+    fn shown(&self) -> PathBuf {
+        match self.root.is_some() && self.linked {
+            true => self.real(),
+            false => self.path.clone(),
+        }
     }
 
     /// The hook's place for reading and writing: below the resolved root, so
@@ -230,64 +274,16 @@ impl HookAt {
         }
     }
 
-    /// Where the owner's hook, a symlink, first comes into a caller's hands: a
-    /// symlink on the way, or the file at the end, that lies in a checkout or the
-    /// git directory, and so can be made to lead anywhere.
-    fn led_inside(&self) -> Option<PathBuf> {
-        use std::path::Component;
-        let caller =
-            |p: &Path| self.roots.iter().any(|r| p.starts_with(r)) && !p.starts_with(&self.owner);
-        let to = fs::read_link(&self.path).ok()?;
-        // Walked a part at a time, as the kernel does: a path resolved whole would
-        // not show the links it went through.
-        let mut at = self.path.parent()?.canonicalize().ok()?;
-        let parts = |p: &Path| -> Vec<PathBuf> {
-            p.components()
-                .rev()
-                .map(|c| PathBuf::from(c.as_os_str()))
-                .collect()
-        };
-        let mut left = parts(&to);
-        let mut links = 0;
-        while let Some(part) = left.pop() {
-            match part.components().next()? {
-                Component::ParentDir => {
-                    at.pop();
-                }
-                Component::CurDir => {}
-                _ => at.push(&part),
-            }
-            if let Ok(to) = fs::read_link(&at) {
-                links += 1;
-                if caller(&at) || links > 40 {
-                    return Some(at);
-                }
-                at.pop();
-                left.extend(parts(&to));
-            }
-        }
-        caller(&at).then_some(at)
-    }
-
     /// In a checkout or the git directory, refuse a symlink at the hook's path
     /// or on the way to it below the root, and anything there but a regular
-    /// file; in the owner's place, a symlink that leads into one. Every message
-    /// names the path as configured.
+    /// file.
     pub fn judge(&self) -> Res<()> {
         let Some((root, rel)) = &self.root else {
-            if let Some(at) = self.led_inside() {
-                bail!(
-                    "{} is a symlink that leads through {}, in a checkout or the git directory, which 5w neither reads nor writes through — call 5w from the script it points at, or remove the link (`rm {}`)",
-                    self.path.display(),
-                    at.display(),
-                    crate::util::shell_path(&self.path)
-                );
-            }
             return Ok(());
         };
         crate::util::refuse_linked_dirs(root, &rel.to_string_lossy())?;
-        let real = self.real();
-        let (p, q) = (self.path.display(), crate::util::shell_path(&self.path));
+        let (real, shown) = (self.real(), self.shown());
+        let (p, q) = (shown.display(), crate::util::shell_path(&shown));
         self.not_a_dir()?;
         match fs::symlink_metadata(&real) {
             Ok(m) if m.file_type().is_symlink() => bail!(
@@ -333,10 +329,9 @@ impl HookAt {
     /// at calls 5w cannot be said.
     pub fn skipped(&self, kind: &str) -> Option<String> {
         let left = |e: String| format!("the {kind} hook is left as it is: {e}");
-        let Some((root, rel)) = &self.root else {
-            return self.judge().err().map(left);
-        };
-        let p = self.path.display();
+        let (root, rel) = self.root.as_ref()?;
+        let shown = self.shown();
+        let p = shown.display();
         if let Err(e) = crate::util::refuse_linked_dirs(root, &rel.to_string_lossy()) {
             return Some(left(e));
         }
@@ -443,9 +438,9 @@ impl HookAt {
     /// Remove the hook: in the owner's place a link there, not what it leads to.
     pub fn remove(&self) -> Res<()> {
         self.judge()?;
-        let done = match &self.root {
-            None => fs::remove_file(&self.path),
-            Some(_) => match self.folder(false)? {
+        let done = match self.owners() {
+            true => fs::remove_file(&self.path),
+            false => match self.folder(false)? {
                 Some((dir, name)) => dir.unlink(&name),
                 None => Ok(()),
             },
@@ -545,7 +540,6 @@ impl HookAt {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         self.judge()?;
-        let target = self.target()?;
         let Some((dir, name)) = self.folder(true)? else {
             bail!("cannot write {}: its folder is gone", self.path.display());
         };
@@ -562,14 +556,7 @@ impl HookAt {
                     f.sync_all()
                 })
                 .map_err(cannot)?;
-            // Looked at again by the same handle; the owner's link where it led.
-            self.judge()?;
-            if self.target()? != target {
-                bail!(
-                    "{} changed while 5w wrote it — run this again",
-                    self.path.display()
-                );
-            }
+            // Looked at again, by the same handle.
             let there = match dir.file(&name) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 f => Some(self.bytes(f.map_err(|e| self.unread(e))?)?),
@@ -856,7 +843,8 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
     for (kind, hook, _) in rewrite {
         match hook.write(&hook_script(repo, kind)) {
             Ok(()) => changed.push(format!("{kind} hook")),
-            Err(e) => refused = refused.and(Err(e)),
+            Err(e) if refused.is_ok() => refused = Err(e),
+            Err(e) => notes.push(e),
         }
     }
 
