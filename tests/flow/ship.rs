@@ -2065,13 +2065,14 @@ fn branch_in_a_worktree(name: &str) -> (Repo, PathBuf) {
     (r, wt)
 }
 
-/// #220. Behind the trunk too: `--sync` asked for a worktree the branch already
-/// has, instead of naming the rebase.
+/// #220. First level with the trunk, where only the rebase stops the landing;
+/// then behind it, where `--sync` asked for a worktree the branch already has.
 #[test]
 fn ship_refuses_a_branch_mid_rebase_in_a_linked_worktree() {
     let (r, wt) = branch_in_a_worktree("busylinked");
-    r.commit_in(&r.main, "later.txt", "later\n");
     stop_a_rebase(&r, &wt);
+    busy_refusal(&r, &wt, "rebase", &[&["ship", "s/p"]]);
+    r.commit_in(&r.main, "later.txt", "later\n");
     busy_refusal(
         &r,
         &wt,
@@ -2104,9 +2105,113 @@ fn ship_force_refuses_a_branch_being_bisected() {
 fn ship_accepted_stops_before_a_branch_mid_rebase_lands() {
     let (r, wt) = branch_in_a_worktree("busyaccepted");
     r.ok(&r.main, &["accept", "1"]);
+    // The accept moved the trunk: level again, or the run stops for --sync.
+    r.git(&wt, &["rebase", "-q", "main"]);
     stop_a_rebase(&r, &wt);
     busy_refusal(&r, &wt, "rebase", &[&["ship", "--accepted"]]);
     r.git(&wt, &["rebase", "--abort"]);
     r.ok(&r.main, &["ship", "--accepted"]);
     assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+}
+
+/// #220: `rebase --update-refs` rewrites every branch in its range at the end,
+/// each named only in `rebase-merge/update-refs`.
+#[test]
+fn ship_refuses_a_branch_a_stacked_rebase_is_to_update() {
+    let r = Repo::new("busyupdaterefs");
+    r.ok(&r.main, &["add", "below"]);
+    r.ok(&r.main, &["wt", "new", "a/p"]);
+    let a = r.wt("a/p");
+    r.commit_in(&a, "a.txt", "a\n");
+    r.ok(&a, &["submit", "1"]);
+    r.ok(&r.main, &["wt", "new", "b/p", "--from", "a/p"]);
+    let b = r.wt("b/p");
+    r.commit_in(&b, "b.txt", "b\n");
+    r.ok(&r.main, &["wt", "rm", "a/p"]);
+    r.git(
+        &b,
+        &[
+            "-c",
+            "sequence.editor=sed -i 1s/pick/edit/",
+            "rebase",
+            "-qi",
+            "--update-refs",
+            "HEAD~2",
+        ],
+    );
+    let state = || {
+        [
+            r.git(&r.main, &["rev-parse", "main", "refs/heads/a/p"]),
+            r.git(&r.main, &["show", "main:TASKS.md"]),
+        ]
+    };
+    let before = state();
+    let out = r.refuses(&r.main, &["ship", "a/p"]);
+    let at = std::fs::canonicalize(&b).unwrap();
+    assert!(
+        out.contains(&format!("a/p is mid-rebase in {}", at.display())),
+        "{out}"
+    );
+    assert_eq!(state(), before);
+    r.git(&b, &["rebase", "--continue"]);
+    r.ok(&r.main, &["ship", "a/p"]);
+    assert_eq!(r.git(&r.main, &["show", "main:a.txt"]), "a");
+}
+
+/// The commands a refusal puts in backticks, run in order where it says.
+fn run_the_named(r: &Repo, out: &str) -> Vec<String> {
+    let cmds: Vec<String> = out
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(String::from)
+        .collect();
+    for c in &cmds {
+        let words: Vec<&str> = c.split(' ').collect();
+        assert_eq!(words[0], "git", "{out}");
+        r.git(&r.main, &words[1..]);
+    }
+    cmds
+}
+
+/// #220: with the worktree's directory gone there is nowhere to finish or abort
+/// the rebase: what is left of it is pruned, after an unlock if it is locked.
+#[test]
+fn ship_names_the_prune_for_a_rebase_in_a_worktree_that_is_gone() {
+    for (name, locked) in [("busygone", false), ("busygonelocked", true)] {
+        let (r, wt) = branch_in_a_worktree(name);
+        stop_a_rebase(&r, &wt);
+        let at = std::fs::canonicalize(&wt).unwrap();
+        if locked {
+            r.git(&r.main, &["worktree", "lock", at.to_str().unwrap()]);
+        }
+        std::fs::remove_dir_all(&wt).unwrap();
+        let trunk = r.git(&r.main, &["rev-parse", "main"]);
+        let out = r.refuses(&r.main, &["ship", "s/p"]);
+        assert!(out.contains("s/p is mid-rebase in "), "{out}");
+        assert!(!out.contains("abort it there"), "{out}");
+        assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+        let mut want = vec![];
+        if locked {
+            want.push(format!("git worktree unlock {}", at.display()));
+        }
+        want.push("git worktree prune".to_string());
+        assert_eq!(run_the_named(&r, &out), want, "{out}");
+        r.ok(&r.main, &["ship", "s/p"]);
+        assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+    }
+}
+
+/// #220: `worktree.useRelativePaths` records the worktree relative to its admin
+/// directory; the refusal names the directory itself.
+#[test]
+fn ship_names_a_busy_worktree_recorded_by_a_relative_path() {
+    let (r, wt) = branch_in_a_worktree("busyrelative");
+    stop_a_rebase(&r, &wt);
+    let at = std::fs::canonicalize(&wt).unwrap();
+    let admin = PathBuf::from(r.git(&wt, &["rev-parse", "--absolute-git-dir"]));
+    let up = "../".repeat(admin.components().count() - 1);
+    let rel = format!("{up}{}/.git\n", at.strip_prefix("/").unwrap().display());
+    std::fs::write(admin.join("gitdir"), rel).unwrap();
+    busy_refusal(&r, &wt, "rebase", &[&["ship", "s/p"]]);
 }
