@@ -168,6 +168,13 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   From the review of #222, 2026-12-24, by reading only, and on main before it. split drops the punctuation it cuts at ("; ", ", ", ": "); words() in src/lint.rs, which decides that a closed row was only reflowed, keeps punctuation inside a word, so "limit;" and "limit" differ and 5w lint should say a closed row changed. The existing test covers only a cut at the end of a sentence.
   Settle it first: split --all on such a closed row, then lint.
   Acceptance: if it holds, a test for each of the three cuts, failing without the fix.
+- [ ] #245 Small leftovers of the reviews of #228, #229, #222 and #234 @wt !4 needs:228,229,222,234 from:#228
+  From the last reviews, 2026-12-24.
+  wt new (src/wt.rs, shown with plain git): over a dead record elsewhere with a dangling symlink at its path the refusal names no fix, and each retry fails alike; name git worktree prune. With the dangling symlink at the new path git says only that it exists; say to delete it, then prune. Where a record may be a moved worktree, name git worktree repair <its new path> beside the remove, as ship does.
+  doctor (src/tasks.rs): on a server skipped_doc_notes still speaks of briefs; move it under the same condition, or say why not.
+  split --all: one closed row that is refused keeps every other closed row long; skip and name it instead.
+  Tests: the comment on the first loop of the ci help test (tests/flow/cli.rs) names a case it no longer reaches. Rewrap the long README lines and the doc comment in tests/flow/queue.rs.
+  Acceptance: a test for each of the wt new messages, whose named commands clear the way.
 
 ## Done
 
