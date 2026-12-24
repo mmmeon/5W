@@ -1680,6 +1680,19 @@ fn a_server_hook_install_never_leaves_a_hook_git_would_ignore() {
     assert_eq!(mode(&hook), 0o755);
     let out = r.ok(&server, &["hook", "install", "pre-receive"]);
     assert!(!out.contains("not executable"), "{out}");
+    // Git asks for the user running it: a bit for others does not count. What
+    // read the mode gives stays what it was.
+    for (was, now) in [
+        (0o654, 0o755),
+        (0o600, 0o700),
+        (0o444, 0o555),
+        (0o700, 0o700),
+    ] {
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(was)).unwrap();
+        r.ok(&server, &["hook", "install", "pre-receive"]);
+        assert_eq!(mode(&hook), now, "{was:o}");
+    }
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     // Unpinned again and the config unwritable: the repair still happens, for a hook
     // from another version too.
@@ -1689,8 +1702,21 @@ fn a_server_hook_install_never_leaves_a_hook_git_would_ignore() {
     for text in [current.clone(), format!("{current}# older\n")] {
         std::fs::write(&hook, &text).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
-        r.refuses(&server, &["hook", "install", "pre-receive"]);
+        let err = r.fails(&server, &["hook", "install", "pre-receive"]);
+        assert!(err.contains("run `5w hook install pre-receive`"), "{err}");
         assert_eq!(mode(&hook), 0o755);
         assert_eq!(std::fs::read_to_string(&hook).unwrap(), text);
     }
+    std::fs::remove_dir(server.join("config.lock")).unwrap();
+
+    // A config file git will not rewrite, which no probe foresees: no hook.
+    std::fs::remove_file(&hook).unwrap();
+    let ro = ReadOnly::new(server.join("config"));
+    let o = r.cli(&server, &["hook", "install", "pre-receive"]);
+    if !o.status.success() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("run `5w hook install pre-receive`"), "{err}");
+        assert!(!hook.exists(), "{err}");
+    }
+    drop(ro);
 }
