@@ -2899,7 +2899,7 @@ fn swapping_git(r: &Repo, call: &str, dir: &Path, victim: &Path) -> String {
             "\ncase \"$*\" in *{call}) [ -L '{d}' ] || {{ mv '{d}' '{d}.real'; ln -s '{v}' '{d}'; }};; esac\nexec "
         ),
     );
-    std::fs::write(&script, text).unwrap();
+    write_script(&script, &text);
     path
 }
 
@@ -2908,6 +2908,17 @@ fn cli_on(r: &Repo, path: &str, args: &[&str]) -> std::process::Output {
     c.args(args).current_dir(&r.main);
     env(&mut c, &r.root);
     c.env("PATH", path).output().unwrap()
+}
+
+/// The swap of `swapping_git` was made: if not, what 5w said tells why.
+fn swapped(wt: &Path, o: &Output) {
+    assert!(
+        wt.is_symlink(),
+        "no swap was made ({}): {}{}",
+        o.status,
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
 }
 
 /// #202: the worktree directory swapped for a symlink once it was checked, here
@@ -2926,8 +2937,8 @@ fn a_worktree_swapped_for_a_symlink_mid_link_has_no_link_made_outside() {
     );
     let wt = r.wt("s/a");
     let path = swapping_git(&r, "one", &wt, &victim);
-    cli_on(&r, &path, &["wt", "link", "s/a"]);
-    assert!(wt.is_symlink(), "no swap was made");
+    let o = cli_on(&r, &path, &["wt", "link", "s/a"]);
+    swapped(&wt, &o);
     assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0);
 }
 
@@ -2946,7 +2957,7 @@ fn a_worktree_swapped_for_a_symlink_mid_run_has_no_install_run_outside() {
     let wt = r.root.join("wt/s-a");
     let path = swapping_git(&r, "one", &wt, &victim);
     let o = cli_on(&r, &path, &["wt", "new", "s/a", "--install"]);
-    assert!(wt.is_symlink(), "no swap was made");
+    swapped(&wt, &o);
     assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0);
     assert!(!o.status.success());
 }
@@ -2966,8 +2977,8 @@ fn a_worktree_swapped_for_a_symlink_mid_removal_has_no_link_removed_outside() {
     std::fs::create_dir(&victim).unwrap();
     std::os::unix::fs::symlink(r.main.join("one"), victim.join("one")).unwrap();
     let path = swapping_git(&r, "5w.link", &wt, &victim);
-    cli_on(&r, &path, &["wt", "rm", "s/a", "--force"]);
-    assert!(wt.is_symlink(), "no swap was made");
+    let o = cli_on(&r, &path, &["wt", "rm", "s/a", "--force"]);
+    swapped(&wt, &o);
     assert!(victim.join("one").is_symlink(), "removed outside");
 }
 
