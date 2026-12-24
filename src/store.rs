@@ -1394,9 +1394,22 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
     let name_w = shell_word(name);
     let trunk = &repo.trunk;
     let named = tracked_target(repo, checkout, old, &at);
+    // A queue by its content too: `README.md` is one the trunk tracks as well.
+    let is_queue = |blob: &str| {
+        git::blob(&repo.primary, blob).is_ok_and(|t| {
+            !queue::parse(&t).is_empty()
+                || t.lines()
+                    .any(|l| l == repo.cfg.open_section || l == repo.cfg.done_section)
+        })
+    };
     let queue = named
         .as_ref()
-        .filter(|(p, _)| Path::new(p).extension().is_some_and(|e| e == "md"));
+        .filter(|(p, blob)| Path::new(p).extension().is_some_and(|e| e == "md") && is_queue(blob));
+    // With no checkout of the trunk, the commands would act on another branch.
+    let place = match checkout {
+        Some(_) => String::new(),
+        None => format!(" at the top of a checkout of {trunk}"),
+    };
     let Some((from, blob)) = queue else {
         let shown = crate::util::shown(&at.to_string_lossy(), 120);
         let what = match named {
@@ -1421,7 +1434,7 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
             )
         }
         bail!(
-            "{name} is a symlink on {trunk} to {shown}, {what}; restore the file from before {by}, which set the link (`{git_c} checkout {before} -- {name_w}`), and commit — rows added since are not in it"
+            "{name} is a symlink on {trunk} to {shown}, {what}; restore the file from before {by}, which set the link (`{git_c} checkout {before} -- {name_w}`{place}), and commit — rows added since are not in it"
         )
     };
     // The blob the trunk tracks, not a copy of the working file, which can be
@@ -1432,7 +1445,7 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
         "{git_c} update-index --cacheinfo 100644,{blob},{name_w} && {git_c} checkout -- {name_w}"
     );
     bail!(
-        "{name} is a symlink on {trunk} to {}; replace it with the file as {trunk} has it (`{fix}`) and commit — 5w edits the queue file itself",
+        "{name} is a symlink on {trunk} to {}; replace it with the file as {trunk} has it (`{fix}`{place}) and commit — 5w edits the queue file itself",
         crate::util::shown(from, 120)
     )
 }
