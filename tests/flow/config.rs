@@ -1627,7 +1627,7 @@ fn with_an_allowlist_a_chain_of_symlinks_through_a_listed_checkout_admits_nothin
 }
 
 /// The control: an owner's symlinks that pass through no listed checkout
-/// admit as ever, and an entry in a loop refuses none beside it.
+/// admit as ever.
 #[test]
 fn with_an_allowlist_an_owners_symlink_outside_every_listed_checkout_admits() {
     use std::os::unix::fs::symlink;
@@ -1643,7 +1643,6 @@ fn with_an_allowlist_an_owners_symlink_outside_every_listed_checkout_admits() {
     symlink("../ext/./n", links.join("two")).unwrap();
     symlink(r.root.join("ext"), links.join("dir")).unwrap();
     symlink("../links/dir/../ext/n", links.join("back")).unwrap();
-    symlink("loop", links.join("loop")).unwrap();
     // Main listed twice, by itself and by a link to it: one repository.
     symlink(&r.main, links.join("main")).unwrap();
     for name in ["one", "two", "dir/n", "back"] {
@@ -1653,13 +1652,306 @@ fn with_an_allowlist_an_owners_symlink_outside_every_listed_checkout_admits() {
             &[
                 r.main.to_str().unwrap(),
                 links.join("main").to_str().unwrap(),
-                links.join("loop").to_str().unwrap(),
                 entry.to_str().unwrap(),
             ],
         );
         for dir in [&ext, &entry, &r.main] {
             r.ok(dir, &["ready"]);
         }
+    }
+}
+
+/// #237: a repository of the caller's at `evil`, led to by a symlink in a
+/// worktree of main's that the owner added at `trees/x`, outside every
+/// worktree root; and `a`, the owner's symlink through that worktree.
+fn entry_through_a_hand_made_worktree(r: &Repo) -> (PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::symlink;
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(r, &evil);
+    let tree = r.root.join("trees/x");
+    r.git(
+        &r.main,
+        &["worktree", "add", "-q", "-b", "x", tree.to_str().unwrap()],
+    );
+    symlink(&evil, tree.join("n")).unwrap();
+    let a = r.root.join("a");
+    symlink(tree.join("n"), &a).unwrap();
+    (evil, marker, a)
+}
+
+/// Another listed repository, that has nothing to do with main.
+fn bystander(r: &Repo) -> PathBuf {
+    let other = r.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    r.git(&other, &["init", "-q", "-b", "main"]);
+    r.commit_in(&other, "f", "1\n");
+    r.ok(&other, &["init"]);
+    other
+}
+
+/// Whether `out` says that `what` cannot be read, by a real path or the scratch
+/// directory's own, which differ where the temporary directory is a symlink.
+fn names_unread(r: &Repo, out: &str, what: &std::path::Path) -> bool {
+    let tail = what.strip_prefix(&r.root).unwrap().display();
+    out.contains("it cannot read ") && out.contains(&format!("/{tail} ("))
+}
+
+/// `entry` is refused from `dir` since main's territory is unknown: the
+/// refusal names main and what cannot be read.
+fn refused_as_unknown(
+    r: &Repo,
+    dir: &std::path::Path,
+    entry: &std::path::Path,
+    what: &std::path::Path,
+) {
+    let err = refused_before_git(r, dir, &["ready"]);
+    assert!(
+        err.contains(&format!("{} is in", entry.display()))
+            && err.contains(&format!("but so is {},", r.main.display()))
+            && names_unread(r, &err, what),
+        "{dir:?}: {err}"
+    );
+}
+
+/// The caller owns the checkout: with it unreadable, its worktrees are not
+/// known, and that is not the same as none.
+#[test]
+fn with_an_allowlist_a_root_made_unreadable_does_not_drop_its_worktrees() {
+    let r = Repo::new("root000");
+    let (evil, marker, a) = entry_through_a_hand_made_worktree(&r);
+    let other = bystander(&r);
+    r.git(
+        &other,
+        &["worktree", "add", "-q", "-b", "o", "../other-tree"],
+    );
+    let entries = [&r.main, &a, &other].map(|p| p.to_str().unwrap());
+    allowlist(&r, &entries);
+    let err = refused_before_git(&r, &evil, &["ready"]);
+    assert!(err.contains("passes through"), "{err}");
+    let dotgit = r.main.join(".git");
+    {
+        let Some(_mode) = ReadOnly::unreadable(r.main.clone()) else {
+            eprintln!("skipped: root reads a directory whatever its mode");
+            return;
+        };
+        refused_as_unknown(&r, &evil, &a, &dotgit);
+        refused_as_unknown(&r, &a, &a, &dotgit);
+        // So is every other entry, one that has nothing to do with it too,
+        // and from its worktree as well.
+        refused_as_unknown(&r, &other, &other, &dotgit);
+        refused_as_unknown(&r, &r.root.join("other-tree"), &other, &dotgit);
+        let out = r.ok(&other, &["pending"]);
+        for e in [&a, &other] {
+            assert!(
+                out.contains(&format!("not read: {} is in", e.display())),
+                "{out}"
+            );
+        }
+        assert!(!out.contains("nothing waits"), "{out}");
+    }
+    r.ok(&other, &["ready"]);
+    r.ok(&r.main, &["ready"]);
+    assert!(!marker.exists());
+}
+
+/// No mode is involved, so this holds for root too: worktree records that
+/// cannot be read, for any reason but that they are not there.
+#[test]
+fn with_an_allowlist_worktree_records_that_cannot_be_read_refuse_the_other_entries() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("records");
+    let (evil, marker, a) = entry_through_a_hand_made_worktree(&r);
+    allowlist(&r, &[r.main.to_str().unwrap(), a.to_str().unwrap()]);
+    let records = r.main.join(".git/worktrees");
+    let gitdir = records.join("x/gitdir");
+    let kept = r.root.join("kept");
+    // One record.
+    std::fs::rename(&gitdir, &kept).unwrap();
+    symlink("gitdir", &gitdir).unwrap();
+    refused_as_unknown(&r, &evil, &a, &gitdir);
+    // Main runs, and its doctor says so.
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(
+        out.contains(&format!("note: {} is in", a.display())) && names_unread(&r, &out, &gitdir),
+        "{out}"
+    );
+    std::fs::remove_file(&gitdir).unwrap();
+    // One that would hang the read.
+    mkfifo(&gitdir);
+    let err = refusal(&r.cli_within(20, &evil, &["ready"]), &["ready"]);
+    assert!(names_unread(&r, &err, &gitdir), "{err}");
+    std::fs::remove_file(&gitdir).unwrap();
+    // One left empty, as by a full disk, and one cut short.
+    for text in ["\n", "/tre"] {
+        std::fs::write(&gitdir, text).unwrap();
+        refused_as_unknown(&r, &evil, &a, &gitdir);
+    }
+    std::fs::remove_file(&gitdir).unwrap();
+    std::fs::rename(&kept, &gitdir).unwrap();
+    // All of them.
+    std::fs::rename(&records, &kept).unwrap();
+    symlink("worktrees", &records).unwrap();
+    refused_as_unknown(&r, &evil, &a, &records);
+    std::fs::remove_file(&records).unwrap();
+    std::fs::rename(&kept, &records).unwrap();
+    let err = refused_before_git(&r, &evil, &["ready"]);
+    assert!(err.contains("passes through"), "{err}");
+    assert!(!marker.exists());
+}
+
+/// A bare repository's records are in it, not in a `.git`.
+#[test]
+fn with_an_allowlist_a_bare_repository_whose_records_cannot_be_read_refuses_the_other_entries() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("barerecords");
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    let bare = r.root.join("server.git");
+    let (main, to) = (r.main.to_str().unwrap(), bare.to_str().unwrap());
+    r.git(&r.root, &["clone", "-q", "--bare", main, to]);
+    let tree = r.root.join("trees/x");
+    r.git(
+        &bare,
+        &["worktree", "add", "-q", "-b", "x", tree.to_str().unwrap()],
+    );
+    symlink(&evil, tree.join("n")).unwrap();
+    let entry = tree.join("n");
+    allowlist(&r, &[to, entry.to_str().unwrap()]);
+    let err = refused_before_git(&r, &evil, &["ready"]);
+    assert!(err.contains("lies inside"), "{err}");
+    let records = bare.join("worktrees");
+    std::fs::rename(&records, r.root.join("kept")).unwrap();
+    symlink("worktrees", &records).unwrap();
+    let err = refused_before_git(&r, &evil, &["ready"]);
+    assert!(
+        err.contains(&format!("but so is {to},")) && names_unread(&r, &err, &records),
+        "{err}"
+    );
+    assert!(!marker.exists());
+}
+
+/// The record names `trees/x`; `trees` is since a symlink to `data`.
+#[test]
+fn with_an_allowlist_a_worktree_is_claimed_where_its_record_leads_too() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("recordlink");
+    let (evil, marker, _) = entry_through_a_hand_made_worktree(&r);
+    let data = r.root.join("data");
+    std::fs::rename(r.root.join("trees"), &data).unwrap();
+    let hop = r.root.join("hop");
+    std::fs::create_dir_all(&hop).unwrap();
+    symlink(&data, hop.join("to")).unwrap();
+    symlink("hop/to", r.root.join("trees")).unwrap();
+    let b = r.root.join("b");
+    symlink(data.join("x/n"), &b).unwrap();
+    refused_through_main(&r, &b, &evil);
+    // An entry in it that is no symlink.
+    let inside = data.join("x/inner");
+    let inner_marker = fsmonitor_repo(&r, &inside);
+    allowlist(&r, &[r.main.to_str().unwrap(), inside.to_str().unwrap()]);
+    let err = refused_before_git(&r, &inside, &["ready"]);
+    assert!(err.contains("lies inside"), "{err}");
+    // Where it leads is hidden by the mode of a directory on the way.
+    allowlist(&r, &[r.main.to_str().unwrap(), b.to_str().unwrap()]);
+    match ReadOnly::unreadable(hop) {
+        Some(_mode) => {
+            let tree = r.root.join("trees/x");
+            refused_as_unknown(&r, &evil, &b, &tree);
+        }
+        None => eprintln!("skipped the mode: root reads a directory whatever its mode"),
+    }
+    assert!(!marker.exists() && !inner_marker.exists());
+}
+
+/// Linux alone: macOS's filesystems hold no such name.
+#[cfg(target_os = "linux")]
+#[test]
+fn with_an_allowlist_a_worktree_whose_path_is_not_utf8_is_claimed() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("recordbytes");
+    let (evil, marker, _) = entry_through_a_hand_made_worktree(&r);
+    let tree = r
+        .root
+        .join("trees")
+        .join(std::ffi::OsStr::from_bytes(b"\xff"));
+    std::fs::rename(r.root.join("trees/x"), &tree).unwrap();
+    let mut record = tree.join(".git").as_os_str().as_bytes().to_vec();
+    record.push(b'\n');
+    std::fs::write(r.main.join(".git/worktrees/x/gitdir"), record).unwrap();
+    let b = r.root.join("b");
+    symlink(tree.join("n"), &b).unwrap();
+    allowlist(&r, &[r.main.to_str().unwrap(), b.to_str().unwrap()]);
+    let err = refused_before_git(&r, &evil, &["ready"]);
+    assert!(
+        err.contains(&format!("passes through {},", r.main.display())),
+        "{err}"
+    );
+    assert!(!marker.exists());
+}
+
+/// The control: what is not there refuses no other entry — a listed repository
+/// that was removed, a worktree whose directory was, also with a file where its
+/// parent was, a file among the records.
+/// An entry that is a symlink loop is there, and leads nowhere 5w can tell.
+#[test]
+fn with_an_allowlist_a_listed_repository_that_is_gone_refuses_no_other() {
+    let r = Repo::new("gone");
+    let other = bystander(&r);
+    let tree = r.root.join("trees/x");
+    r.git(
+        &r.main,
+        &["worktree", "add", "-q", "-b", "x", tree.to_str().unwrap()],
+    );
+    std::fs::remove_dir_all(r.root.join("trees")).unwrap();
+    std::fs::create_dir_all(r.main.join(".git/worktrees/empty")).unwrap();
+    std::fs::write(r.main.join(".git/worktrees/stray"), "").unwrap();
+    let gone = r.root.join("mnt/gone");
+    let entries = [&r.main, &other, &gone].map(|p| p.to_str().unwrap());
+    allowlist(&r, &entries);
+    r.ok(&other, &["ready"]);
+    r.ok(&r.main, &["ready"]);
+    std::fs::write(r.root.join("trees"), "").unwrap();
+    r.ok(&other, &["ready"]);
+    // Its mount point, with nothing mounted.
+    std::fs::create_dir_all(&gone).unwrap();
+    r.ok(&other, &["ready"]);
+    std::fs::remove_dir(&gone).unwrap();
+    std::os::unix::fs::symlink("gone", &gone).unwrap();
+    let err = refused_before_git(&r, &other, &["ready"]);
+    assert!(
+        err.contains(&format!("but so is {},", gone.display())) && names_unread(&r, &err, &gone),
+        "{err}"
+    );
+}
+
+/// Through main and into `ext`, both listed: inside is what is said, and the
+/// doctor of each names the entry.
+#[test]
+fn with_an_allowlist_an_entry_through_one_checkout_and_inside_another_is_named_for_both() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("twoouters");
+    let ext = bystander(&r);
+    let n = ext.join("n");
+    let marker = fsmonitor_repo(&r, &n);
+    symlink(&n, r.main.join("link")).unwrap();
+    let a = r.root.join("a");
+    symlink(r.main.join("link"), &a).unwrap();
+    let entries = [&r.main, &ext, &a].map(|p| p.to_str().unwrap());
+    allowlist(&r, &entries);
+    let err = refused_before_git(&r, &a, &["ready"]);
+    assert!(
+        err.contains(&format!("lies inside {},", ext.display())),
+        "{err}"
+    );
+    assert!(!marker.exists());
+    for (outer, how) in [(&r.main, "passes through"), (&ext, "lies inside")] {
+        let out = r.ok(outer, &["doctor"]);
+        assert!(
+            out.contains(&format!("note: {} in", a.display()))
+                && out.contains(&format!("{how} this checkout")),
+            "{outer:?}: {out}"
+        );
     }
 }
 
@@ -2216,6 +2508,36 @@ fn with_an_allowlist_an_entry_in_the_configured_worktree_root_is_noted_by_doctor
     // Unlisted, the note goes.
     allowlist(&r, &[r.main.to_str().unwrap()]);
     doctor(false);
+    assert!(!marker.exists());
+}
+
+/// The note does not go away when the entry is swapped for a symlink out of
+/// that root, and an owner's symlink through the root has one too.
+#[test]
+fn with_an_allowlist_an_entry_through_the_configured_worktree_root_is_noted_by_doctor() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("cfgrootsteps");
+    let evil = r.root.join("evil");
+    let marker = fsmonitor_repo(&r, &evil);
+    r.git(&r.main, &["config", "5w.worktreeRoot", "../elsewhere"]);
+    let n = r.root.join("elsewhere/n");
+    std::fs::create_dir_all(r.root.join("elsewhere")).unwrap();
+    symlink(&evil, &n).unwrap();
+    let a = r.root.join("a");
+    symlink(&n, &a).unwrap();
+    for (entry, how) in [(&n, "lies inside"), (&a, "passes through")] {
+        allowlist(&r, &[r.main.to_str().unwrap(), entry.to_str().unwrap()]);
+        let out = r.ok_with_relative_wt(&r.main, &["doctor"]);
+        assert!(
+            out.contains(&format!("note: {} in", entry.display()))
+                && out.contains(&format!("{how} this repository's worktree root")),
+            "{out}"
+        );
+    }
+    // One that never enters it has none.
+    allowlist(&r, &[r.main.to_str().unwrap(), evil.to_str().unwrap()]);
+    let out = r.ok_with_relative_wt(&r.main, &["doctor"]);
+    assert!(!out.contains("this repository's worktree root"), "{out}");
     assert!(!marker.exists());
 }
 
