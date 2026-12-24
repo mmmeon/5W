@@ -1437,6 +1437,24 @@ fn the_fix_for_a_linked_queue_copies_what_the_trunk_tracks_not_the_disk() {
     }
 }
 
+/// A tracked `.md` file that is no queue is not offered as one, and with the
+/// trunk checked out nowhere the fix says where to run it.
+#[test]
+fn the_fix_for_a_queue_linked_to_a_tracked_document_restores_the_rows() {
+    let r = Repo::new("queue-link-document");
+    r.ok(&r.main, &["add", "first"]);
+    let queue = r.tasks();
+    commit_queue_link(&r, std::path::Path::new("PROTOCOL.md"));
+    r.git(&r.main, &["checkout", "-q", "--detach"]);
+    let err = r.refuses(&r.main, &["ls"]);
+    assert!(err.contains("at the top of a checkout of main"), "{err}");
+    r.git(&r.main, &["checkout", "-q", "main"]);
+    let err = r.refuses(&r.main, &["ls"]);
+    assert!(err.contains("not a queue file"), "{err}");
+    follow_fix(&r, &err);
+    assert_eq!(r.tasks(), queue, "{err}");
+}
+
 /// A link that reaches a tracked queue by another spelling of the checkout's
 /// path, or through a linked folder in it, keeps the rows added since.
 #[test]
