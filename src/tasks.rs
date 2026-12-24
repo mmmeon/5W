@@ -1102,7 +1102,7 @@ fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
         .map(String::as_str)
         .chain(["README.md", "index.md"])
         .map(|f| format!("{dir}/{f}"))
-        .find(|f| root.join(f).is_file())
+        .find(|f| inside(root, f) && root.join(f).is_file())
 }
 
 /// Whether a brief may cite `rel` in `root`: a path inside it by its text and,
@@ -1110,7 +1110,14 @@ fn resolve_doc(root: &Path, path: &str, area: Option<&str>) -> Option<String> {
 fn inside(root: &Path, rel: &str) -> bool {
     // Not there, or a link to nothing, reads as outside: not cited, so a
     // brief never tells whether a path outside exists.
-    crate::config::doc_path_ok(rel) && crate::util::resolved_inside(root, rel).is_some()
+    // Judged again where it leads: a link in the checkout can lead into `.git`.
+    crate::config::doc_path_ok(rel)
+        && crate::util::resolved_inside(root, rel)
+            .zip(root.canonicalize().ok())
+            .is_some_and(|(p, r)| {
+                p.strip_prefix(r)
+                    .is_ok_and(|p| crate::config::doc_path_ok(&p.to_string_lossy()))
+            })
 }
 
 /// The docs a brief for a task in `area` cites whole, resolved against `root`:
@@ -1123,7 +1130,12 @@ fn cited_docs(root: &Path, cfg: &crate::config::Config, area: Option<&str>) -> V
         .filter(|f| inside(root, f) && root.join(f).is_file())
         .collect();
     if let Some(a) = area {
-        for d in &cfg.area_docs {
+        // The entry itself is judged: joined to the area, `/x` reads as inside.
+        for d in cfg
+            .area_docs
+            .iter()
+            .filter(|d| crate::config::doc_path_ok(d))
+        {
             if let Some(f) = resolve_doc(root, &format!("{a}/{d}"), area)
                 .filter(|f| inside(root, f) && root.join(f).is_file() && !docs.contains(f))
             {
@@ -1146,7 +1158,7 @@ fn task_refs(repo: &Repo, area: Option<&str>, text: &str) -> Vec<String> {
         .chain(area.into_iter().flat_map(|a| {
             cfg.area_docs
                 .iter()
-                .filter(|d| d.ends_with('/'))
+                .filter(|d| d.ends_with('/') && crate::config::doc_path_ok(d))
                 .map(move |d| format!("{a}/{d}"))
         }))
         .collect();
@@ -1204,7 +1216,9 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
             docs.iter()
                 .map(String::as_str)
                 .chain(refs.iter().filter_map(|r| r.split(' ').next()))
-                .filter(|f| repo.primary.join(f).is_file() && !w.join(f).is_file())
+                .filter(|f| {
+                    repo.primary.join(f).is_file() && !(inside(w, f) && w.join(f).is_file())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1252,7 +1266,7 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         let _ = writeln!(
             out,
             "rebase: {branch} lacks {} — git rebase {} in its worktree first",
-            missing.join(", "),
+            crate::git::esc_text(&missing.join(", ")),
             repo.trunk
         );
     }
@@ -1396,7 +1410,7 @@ fn skipped_doc_notes(cfg: &crate::config::Config) -> Vec<String> {
     .filter(|(_, d)| !crate::config::doc_path_ok(d))
     .map(|(k, d)| {
         format!(
-            "{k} entry \"{}\" is not a relative path inside the checkout, so no brief cites it — name a path inside it (copy the doc in)",
+            "{k} entry \"{}\" is skipped by every brief: not a relative path inside the checkout free of .., .git and control characters — fix it or drop it",
             crate::util::shown(d, 120)
         )
     })
@@ -1432,7 +1446,8 @@ fn heavy_doc_notes(repo: &Repo, tasks: &[Task]) -> Vec<String> {
         let kb = m.len() / 1024;
         if m.is_file() && kb > cfg.doc_max_kb as u64 && seen.insert(d.clone()) {
             notes.push(format!(
-                "{d} is {kb} KB and every brief cites it whole (limit {} KB, delegate.doc_max_kb) — cut it down, split it into a directory (an entry ending / cites <dir>/<area>.md, else its README.md or index.md), or drop it from delegate.context/area_docs",
+                "{} is {kb} KB and every brief cites it whole (limit {} KB, delegate.doc_max_kb) — cut it down, split it into a directory (an entry ending / cites <dir>/<area>.md, else its README.md or index.md), or drop it from delegate.context/area_docs",
+                crate::git::esc_text(&d),
                 cfg.doc_max_kb
             ));
         }

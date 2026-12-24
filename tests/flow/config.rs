@@ -808,7 +808,7 @@ fn a_doc_outside_the_checkout_is_skipped_and_noted_not_refused() {
     assert!(!doctor.contains("OUTSIDE-SECRET-CONTENT"), "{doctor}");
     let notes: Vec<&str> = doctor
         .lines()
-        .filter(|l| l.contains("is not a relative path inside the checkout"))
+        .filter(|l| l.contains("is skipped by every brief"))
         .collect();
     assert_eq!(notes.len(), 7, "{doctor}");
     for (k, v) in [
@@ -817,7 +817,9 @@ fn a_doc_outside_the_checkout_is_skipped_and_noted_not_refused() {
         ("delegate.context", ".git/config".to_string()),
         ("delegate.area_docs", "../shared/ABS.md".to_string()),
     ] {
-        let want = format!("{k} entry \"{v}\" is not a relative path inside the checkout");
+        // A long path is cut short in the note.
+        let v: String = v.chars().take(100).collect();
+        let want = format!("{k} entry \"{v}");
         assert!(notes.iter().any(|l| l.contains(&want)), "{want}: {doctor}");
     }
     std::fs::remove_dir_all(&out).unwrap();
@@ -841,8 +843,6 @@ fn a_doc_outside_the_checkout_is_skipped_and_noted_not_refused() {
 fn the_skipped_doc_note_escapes_the_value() {
     let r = Repo::new("config-outside-docs-esc");
     let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
-    // A control character in a value is a parse refusal; a format character is
-    // read and escaped in the note.
     std::fs::write(
         r.main.join(".5w.toml"),
         cfg.replace("context = []", "context = [\"../a\\u202eb.md\"]"),
@@ -878,6 +878,23 @@ fn the_repair_message_says_upgrade_only_for_a_break_a_newer_5w_could_read() {
         ),
         (cfg.replace("title_max = 120", "title_max = \"x\""), false),
         (cfg.clone() + "future_key = true\n", false),
+        // The advice is for the error quoted, the first one, not for whatever
+        // else is wrong in the file.
+        (
+            cfg.clone() + "[future]\ntext = \"\"\"a\nb\"\"\"\nlist = [\"a\\tb\"]\n",
+            false,
+        ),
+        (
+            "future_key = true\n".to_string()
+                + &cfg.replace("archive = \"DONE.md\"", "archive = \"/tmp/DONE.md\""),
+            false,
+        ),
+        // The archive's default is a name the file may not take either.
+        (
+            cfg.replace("file = \"TASKS.md\"", "file = \"DONE.md\"")
+                .replace("archive = \"DONE.md\"\n", ""),
+            true,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -927,7 +944,7 @@ fn a_doc_entry_with_a_control_character_is_skipped_not_refused() {
     let doctor = r.ok(&r.main, &["doctor"]);
     let notes: Vec<&str> = doctor
         .lines()
-        .filter(|l| l.contains("is not a relative path"))
+        .filter(|l| l.contains("is skipped by every brief"))
         .collect();
     assert_eq!(notes.len(), 3, "{doctor}");
     assert!(
@@ -943,6 +960,51 @@ fn a_doc_entry_with_a_control_character_is_skipped_not_refused() {
     )
     .unwrap();
     r.refuses(&r.main, &["ready"]);
+}
+
+/// #201: an entry `doctor` says no brief cites is cited by none: judged as
+/// written, not once joined to the area. Nor does a link lead a brief to `.git`,
+/// or tell whether a file outside is there.
+#[test]
+fn an_area_doc_is_judged_as_written_and_a_link_by_where_it_leads() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new("config-area-docs");
+    let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let text = cfg
+        .replace("context = []", "context = [\"gl/config\", \"docs/\"]")
+        .replace(
+            "area_docs = [\"README.md\", \"DESIGN.md\"]",
+            "area_docs = [\"/shared/ABS.md\", \"/\", \"\", \"DESIGN.md\"]",
+        );
+    assert_ne!(text, cfg);
+    std::fs::write(r.main.join(".5w.toml"), text).unwrap();
+    for d in ["core/shared", "docs"] {
+        std::fs::create_dir_all(r.main.join(d)).unwrap();
+    }
+    for f in [
+        "core/shared/ABS.md",
+        "core/README.md",
+        "core/DESIGN.md",
+        "docs/index.md",
+    ] {
+        std::fs::write(r.main.join(f), "x\n").unwrap();
+    }
+    symlink(".git", r.main.join("gl")).unwrap();
+    let outside = r.root.join("outside.md");
+    symlink(&outside, r.main.join("docs/README.md")).unwrap();
+    r.git(&r.main, &["add", "-A"]);
+    r.git(&r.main, &["commit", "-qm", "docs"]);
+    r.ok(&r.main, &["add", "w", "area:core"]);
+    let brief = r.ok(&r.main, &["delegate", "1"]);
+    assert!(
+        brief.contains("docs: docs/index.md, core/DESIGN.md\n"),
+        "{brief}"
+    );
+    std::fs::write(&outside, "x\n").unwrap();
+    assert_eq!(r.ok(&r.main, &["delegate", "1"]), brief);
+    let doctor = r.ok(&r.main, &["doctor"]);
+    let skipped = doctor.matches("is skipped by every brief").count();
+    assert_eq!(skipped, 3, "{doctor}");
 }
 
 /// #201: a brief escapes the doc paths it prints, and a task's body never cites
