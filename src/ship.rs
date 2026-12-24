@@ -1027,19 +1027,25 @@ pub fn say_embedded(repos: &[String]) -> (String, &'static str) {
     (format!("embedded {noun} {shown}{more}"), them)
 }
 
-/// Repositories nested in a worktree, untracked or gitignored (an embedded
-/// repository, a former submodule git no longer tracks), each as its printable
+/// Repositories nested in a worktree (an embedded repository, a former submodule
+/// git no longer tracks, a bare one), each as its printable
 /// name and what keeps it (`git::embedded_way_out`): removing the worktree deletes
 /// their history too. Not those under a `worktrees.disposable` name, as
 /// `ignored_files`.
 pub fn embedded_repos(repo: &Repo, w: &std::path::Path) -> Res<Vec<String>> {
-    Ok(git::embedded_repos(w)?
-        .into_iter()
-        .filter(|f| {
-            let f = String::from_utf8_lossy(f);
-            !repo.cfg.disposable.iter().any(|d| in_disposable(d, &f))
+    let disposable = |f: &[u8]| {
+        let f = String::from_utf8_lossy(f);
+        repo.cfg.disposable.iter().any(|d| in_disposable(d, &f))
+    };
+    Ok(git::embedded_repos(w, disposable)?
+        .iter()
+        .map(|f| {
+            format!(
+                "{} ({})",
+                git::esc_bytes(&f.path),
+                git::embedded_way_out(w, f)
+            )
         })
-        .map(|f| format!("{} ({})", git::esc_bytes(&f), git::embedded_way_out(w, &f)))
         .collect())
 }
 

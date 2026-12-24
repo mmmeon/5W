@@ -3484,6 +3484,14 @@ fn a_former_submodule_kept_in_the_worktrees_git_directory_is_not_to_be_moved_out
         "{err}"
     );
     assert!(wt.join("sub/unpushed").exists());
+    // Named once, by its files; and an explicit discard discards it.
+    assert!(!err.contains("modules/sub"), "{err}");
+    r.ok(&r.main, &["add", "thing"]);
+    let ship = ["ship", "--force", "--sync", "core/thing"];
+    let err = r.refuses(&r.main, &ship);
+    assert!(err.contains("embedded repository sub/ (its"), "{err}");
+    r.ok(&r.main, &[&ship[..], &["--discard-ignored"]].concat());
+    assert!(!wt.exists());
 }
 
 /// So does one whose git directory is elsewhere in the worktree. Each of several
@@ -3516,6 +3524,228 @@ fn several_embedded_repositories_are_listed_each_with_its_way_out() {
     }
     let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
     assert!(err.contains("(+2 more)"), "{err}");
+}
+
+/// #258: what git's status does not list as a repository.
+#[test]
+fn plain_wt_rm_and_ship_refuse_a_nested_repository_status_does_not_list() {
+    let (r, wt) = worktree_ignoring("nestedunlisted", "ign/\n");
+    r.ok(&r.main, &["add", "thing"]);
+    std::fs::create_dir_all(wt.join("tracked")).unwrap();
+    r.commit_in(&wt, "tracked/f", "1\n");
+    let refused = |what: &str| {
+        for args in [
+            &["wt", "rm", "core/thing"][..],
+            &["ship", "--force", "core/thing"],
+        ] {
+            let err = r.refuses(&r.main, args);
+            assert!(err.contains(what), "{args:?}: {err}");
+        }
+    };
+
+    // A `.git` beside files the worktree tracks: status is empty.
+    let git = wt.join("tracked/.git");
+    r.git(&wt, &["init", "-q", "-b", "main", "tracked"]);
+    assert_eq!(r.git(&wt, &["status", "--porcelain", "--ignored"]), "");
+    refused("embedded repository tracked/ (its .git is beside files the worktree tracks: move");
+    // Empty, it is no repository.
+    std::fs::remove_dir_all(&git).unwrap();
+    std::fs::create_dir(&git).unwrap();
+
+    // One git cannot read, its objects there.
+    embedded_repo(&r, &wt, "ign/broken");
+    std::fs::remove_file(wt.join("ign/broken/.git/HEAD")).unwrap();
+    refused("embedded repository ign/broken/ (move it out");
+    std::fs::remove_dir_all(wt.join("ign/broken")).unwrap();
+
+    // A bare one that names itself its git directory.
+    r.git(&wt, &["init", "-q", "--bare", "ign/self"]);
+    std::fs::write(wt.join("ign/self/.git"), "gitdir: .\n").unwrap();
+    refused("embedded repository ign/self/ (");
+    std::fs::remove_dir_all(wt.join("ign/self")).unwrap();
+
+    // Whatever its `.git` is: a FIFO is not opened.
+    std::fs::create_dir_all(wt.join("ign/fifo")).unwrap();
+    let mut c = Command::new("mkfifo");
+    assert!(c.arg(wt.join("ign/fifo/.git")).status().unwrap().success());
+    refused("embedded repository ign/fifo/ (move it out");
+    std::fs::remove_dir_all(wt.join("ign/fifo")).unwrap();
+
+    // A bare one, unless its files are the project's own.
+    r.git(&wt, &["init", "-q", "--bare", "ign/bare"]);
+    refused("embedded repository ign/bare/ (a bare repository: move it out");
+    // Without the empty directories a copy drops, and without what git reads first.
+    std::fs::remove_dir_all(wt.join("ign/bare/refs")).unwrap();
+    std::fs::remove_file(wt.join("ign/bare/HEAD")).unwrap();
+    refused("embedded repository ign/bare/ (a bare");
+    // `wt prune` asks the same.
+    r.git(&wt, &["rebase", "-q", "main"]);
+    r.git(&r.main, &["merge", "-q", "--ff-only", "core/thing"]);
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(out.contains("embedded repository ign/bare/"), "{out}");
+    std::fs::remove_dir_all(wt.join("ign")).unwrap();
+    r.git(&wt, &["init", "-q", "--bare", "fixture"]);
+    std::fs::write(wt.join("fixture/refs/keep"), "").unwrap();
+    std::fs::write(wt.join("fixture/objects/keep"), "").unwrap();
+    r.git(&wt, &["add", "-f", "fixture"]);
+    r.git(&wt, &["commit", "-qm", "a bare repository to test with"]);
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
+}
+
+/// #258: nor one the ignore rules of a submodule hide.
+#[test]
+fn plain_wt_rm_refuses_a_repository_ignored_inside_a_submodule() {
+    let (r, wt, _) = worktree_with_submodule("nestedinsub");
+    let sub = wt.join("sub");
+    let ignore = std::path::PathBuf::from(r.git(
+        &sub,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ],
+    ));
+    std::fs::create_dir_all(ignore.parent().unwrap()).unwrap();
+    std::fs::write(&ignore, "hidden/\n").unwrap();
+    embedded_repo(&r, &sub, "hidden");
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(
+        err.contains("embedded repository sub/hidden/ (move it out"),
+        "{err}"
+    );
+    assert!(sub.join("hidden/mine").exists());
+    std::fs::remove_dir_all(sub.join("hidden")).unwrap();
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+}
+
+/// `worktree_with_submodule`, `sub` given a commit no remote has and then removed with
+/// `git rm`; and the git directory that leaves in the worktree's own.
+fn removed_submodule(name: &str) -> (Repo, std::path::PathBuf, std::path::PathBuf) {
+    let (r, wt, _) = worktree_with_submodule(name);
+    r.commit_in(&wt.join("sub"), "f", "2\n");
+    r.git(&wt, &["commit", "-qam", "bump sub"]);
+    r.git(&wt, &["rm", "-q", "sub"]);
+    r.git(&wt, &["commit", "-qm", "drop sub"]);
+    r.ok(&r.main, &["add", "thing"]);
+    let gd = r.git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    let left = std::path::PathBuf::from(gd).join("modules/sub");
+    assert!(left.join("HEAD").exists());
+    (r, wt, left)
+}
+
+/// #258: `git rm` of a submodule leaves its git directory in the worktree's own.
+#[test]
+fn a_removed_submodules_commits_no_remote_has_are_not_deleted_with_the_worktree() {
+    let (r, wt, left) = removed_submodule("subremoved");
+    for args in [
+        &["wt", "rm", "core/thing"][..],
+        &["ship", "--force", "core/thing"],
+    ] {
+        let err = r.refuses(&r.main, args);
+        assert!(
+            err.contains("modules/sub (a submodule no longer checked out left it, with commits"),
+            "{args:?}: {err}"
+        );
+    }
+    // Pushed as the refusal says, they are safe, and it goes.
+    let gd = format!("--git-dir={}", left.display());
+    let push = [
+        "--work-tree=.",
+        "push",
+        "-q",
+        "origin",
+        "HEAD:refs/heads/keep",
+    ];
+    r.git(&wt, &[&[gd.as_str()][..], &push].concat());
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
+
+    // Discarded, it goes too.
+    let (r, wt, _) = removed_submodule("subremovedforce");
+    r.ok(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(!wt.exists());
+    let (r, wt, _) = removed_submodule("subremovedship");
+    let ship = [
+        "ship",
+        "--force",
+        "--sync",
+        "core/thing",
+        "--discard-ignored",
+    ];
+    r.ok(&r.main, &ship);
+    assert!(!wt.exists());
+}
+
+/// #258: so does `deinit`, for a submodule still in the index; nor does one git cannot
+/// read go unasked, one inside another's, or a bare one, but for a disposable name.
+#[test]
+fn what_a_deinitialised_submodule_leaves_is_asked_about() {
+    let (r, wt, _) = worktree_with_submodule("subdeinit");
+    r.commit_in(&wt.join("sub"), "f", "2\n");
+    r.git(&wt, &["commit", "-qam", "bump sub"]);
+    r.git(&wt, &["submodule", "--quiet", "deinit", "-f", "sub"]);
+    let rm = ["wt", "rm", "core/thing"];
+    let err = r.refuses(&r.main, &rm);
+    assert!(err.contains("modules/sub (a submodule no longer"), "{err}");
+    let gd = r.git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    let left = std::path::PathBuf::from(gd).join("modules/sub");
+    let inner = left.join("modules/inner");
+    r.git(&wt, &["init", "-q", "--bare", inner.to_str().unwrap()]);
+    std::fs::remove_file(inner.join("HEAD")).unwrap();
+    let err = r.refuses(&r.main, &rm);
+    assert!(
+        err.contains("modules/sub/modules/inner (a submodule")
+            && err.contains("git cannot read it"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&left).unwrap();
+    // `target` is disposable by default.
+    let exclude = r.git(
+        &wt,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ],
+    );
+    std::fs::write(&exclude, "target/\nother/\n").unwrap();
+    r.git(&wt, &["init", "-q", "--bare", "other/bare"]);
+    r.git(&wt, &["init", "-q", "--bare", "target/bare"]);
+    let err = r.refuses(&r.main, &rm);
+    assert!(
+        err.contains("embedded repository other/bare/ (") && !err.contains("target/bare"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(wt.join("other")).unwrap();
+    r.ok(&r.main, &rm);
+    assert!(!wt.exists());
+}
+
+/// #258: what looks like such a directory and has nothing to lose stops nothing.
+#[test]
+fn a_submodule_named_objects_or_never_committed_to_does_not_stop_wt_rm() {
+    let r = Repo::new("subobjects");
+    let up = r.root.join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    r.git(&up, &["init", "-q", "-b", "main"]);
+    r.commit_in(&up, "f", "1\n");
+    let allow = ["-c", "protocol.file.allow=always", "submodule"];
+    let add = ["add", "-q", up.to_str().unwrap()];
+    for at in ["objects", "vendor/objects"] {
+        r.git(&r.main, &[&allow[..], &add, &[at]].concat());
+    }
+    r.git(&r.main, &["commit", "-qm", "add submodules"]);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    r.git(&wt, &[&allow[..], &["update", "-q", "--init"]].concat());
+    let gd = r.git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    let unborn = format!("{gd}/modules/unborn");
+    r.git(&wt, &["init", "-q", "--bare", &unborn]);
+    r.ok(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(!wt.exists());
 }
 
 #[test]
