@@ -2866,3 +2866,34 @@ fn a_link_reached_through_a_symlinked_parent_is_not_removed() {
     r.ok(&r.main, &["wt", "rm", "s/a", "--force"]);
     assert!(victim.join("one").is_symlink(), "removed outside");
 }
+
+/// #220: a branch a `rebase --update-refs` is to rewrite is checked out nowhere
+/// and may be empty, but the rebase cannot finish without its ref.
+#[test]
+fn prune_keeps_a_branch_a_stacked_rebase_is_to_update() {
+    let r = Repo::new("pruneupdaterefs");
+    r.ok(&r.main, &["wt", "new", "b/p"]);
+    let b = r.wt("b/p");
+    r.commit_in(&b, "a.txt", "a\n");
+    r.git(&b, &["branch", "a/p"]);
+    r.git(&r.main, &["merge", "-q", "--ff-only", "a/p"]);
+    r.commit_in(&b, "b.txt", "b\n");
+    r.git(
+        &b,
+        &[
+            "-c",
+            "sequence.editor=sed -i 1s/pick/edit/",
+            "rebase",
+            "-qi",
+            "--update-refs",
+            "HEAD~2",
+        ],
+    );
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(
+        out.contains("kept a/p — a rebase or bisect is in progress on it"),
+        "{out}"
+    );
+    r.git(&r.main, &["rev-parse", "--verify", "-q", "refs/heads/a/p"]);
+    r.git(&b, &["rebase", "--continue"]);
+}

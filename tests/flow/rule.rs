@@ -582,3 +582,29 @@ fn a_decision_and_a_gated_trunk_stay_the_owners() {
     r.commit_in(&r.main, ".5w.toml", &gated);
     no(&r, "x", BY_RULE, "gate_trunk is on");
 }
+
+/// #220: a landing by rule goes through ship's preflight, before the check runs.
+#[test]
+fn a_branch_mid_rebase_does_not_land_by_rule() {
+    if !testable() {
+        return;
+    }
+    let (r, w) = submitted("rule-busy", PASS, "");
+    ok(&r, "reviewer", &["reviewed", "1", "--at", &tip(&r)]);
+    let (before, at) = (trunk(&r), tip(&r));
+    r.git(
+        &w,
+        &[
+            "-c",
+            "sequence.editor=sed -i 1s/pick/edit/",
+            "rebase",
+            "-qi",
+            "HEAD~1",
+        ],
+    );
+    no(&r, "x", BY_RULE, "f/x is mid-rebase in ");
+    assert_eq!((trunk(&r), tip(&r)), (before, at));
+    assert!(r.line(1).starts_with("- [ ]"), "{}", r.line(1));
+    let log = std::fs::read_to_string(r.root.join("records/r/1")).unwrap();
+    assert!(!log.contains("using"), "{log}");
+}
