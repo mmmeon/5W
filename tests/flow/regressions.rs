@@ -443,17 +443,21 @@ fn a_test_that_times_out_leaves_no_grandchild() {
     c.args(["-c", "sleep 60 & echo $! > \"$1\"; wait", "sh"])
         .arg(&pid);
     assert!(within(1, &mut c).is_none());
-    let pid = std::fs::read_to_string(pid).unwrap();
+    let pid: u32 = std::fs::read_to_string(pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
     // Killed, it may stay a zombie until its new parent waits for it.
     let gone = (0..100).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(20));
         let o = Command::new("ps")
-            .args(["-o", "stat=", "-p", pid.trim()])
+            .args(["-o", "stat=", "-p", &pid.to_string()])
             .output()
             .unwrap();
         let stat = String::from_utf8_lossy(&o.stdout).trim().to_string();
         stat.is_empty() || stat.starts_with('Z')
     });
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(gone, "{} still runs", pid.trim());
+    assert!(gone, "{pid} still runs");
 }
