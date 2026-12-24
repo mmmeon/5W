@@ -128,6 +128,9 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   From the review of #191, 2026-12-24; on main before it, reproduced by the reviewer. Queue::split_title (src/queue.rs) cuts the title where the next word then ends it, and a title's trailing words are read as fields. An open row by hand, "this one waits on needs:#99; then <long text>", becomes one that needs #99, and doctor fails; "... handed to >owner; then <long text>" moves from >agent to >owner, 5w ready no longer shows it and doctor says ok. #191 stops this in add only.
   Fix: split runs #191's field_word (move it to queue.rs) on the new title before writing, against the row's own fields so that real ones pass, and refuses that row in one line naming its id.
   Acceptance: a test for both rows, nothing committed; fails without the fix.
+- [ ] #223 Help gaps left by #165: a refused set does not name its help, and five commands need a repository to print theirs @queue !3
+  From the review of #165, 2026-12-24; on main before it, reproduced by the reviewer. (1) 5w set 2 --help, or any malformed set, prints a usage line that does not say - reads stdin for body and clears the other fields, nor names 5w set --help. (2) Outside a repository, audit, lint, ci, wt and report refuse --help and -h; every other command prints its help there.
+  Acceptance: the usage line names 5w set --help; all commands print help outside a repository, exit 0; a test for each that fails without the fix.
 
 ## Done
 
