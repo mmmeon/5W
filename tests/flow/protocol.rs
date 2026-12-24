@@ -3384,32 +3384,38 @@ fn a_closed_row_is_immutable_but_may_be_reflowed_or_archived() {
 /// `split` drops the punctuation it cuts a title at: no rewording of a closed row.
 #[test]
 fn a_closed_row_split_at_any_punctuation_is_reflowed_and_not_changed() {
-    let tail = "and then a good deal more text, long enough to run past the limit a title has in this queue";
+    let tail = "and then a good deal more text that runs on, with no stop in it, and well past the limit a title has";
     for (name, sep) in [("semicolon", ";"), ("comma", ","), ("colon", ":")] {
         let r = Repo::new(&format!("split-closed-{name}"));
-        // No other comma: the last one before the limit is where the cut goes.
-        let text = format!(
-            "- [ ] #1 The first part of a title without a stop{sep} {}",
-            tail.replace(',', "")
-        );
+        // The cut goes at the last separator before the limit: this one, as the
+        // tail has none. The comma before it stays in the title.
+        let tail = tail.replace(',', "");
+        let title = format!("The first, short part of a title without a stop etc…{sep} {tail}");
         r.ok(&r.main, &["add", "short"]);
-        hand_edit(&r, "- [ ] #1 short", &text);
+        hand_edit(&r, "- [ ] #1 short", &format!("- [ ] #1 {title}"));
         r.git(&r.main, &["commit", "-qam", "chore(tasks): set #1 title"]);
         r.ok(&r.main, &["done", "1", "--self"]);
         r.ok(&r.main, &["split", "--all"]);
         assert!(
-            r.tasks()
-                .contains("#1 The first part of a title without a stop via:self"),
+            r.line(1)
+                .contains("The first, short part of a title without a stop etc… via:self"),
             "{name}: {}",
             r.tasks()
         );
         r.ok(&r.main, &["lint", "HEAD"]);
 
-        // The same punctuation taken from within a title is a change.
-        hand_edit(&r, "The first part", "The first, part");
+        // Punctuation taken from within the title is a change.
+        hand_edit(&r, "The first, short", "The first short");
         let err = r.fails(&r.main, &["lint"]);
         assert!(err.contains("a closed row changed"), "{name}: {err}");
     }
+    // So is the separator taken where no text moved to the body.
+    let r = Repo::new("split-closed-unmoved");
+    r.ok(&r.main, &["add", "One part of it; another"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    hand_edit(&r, "One part of it; another", "One part of it another");
+    let err = r.fails(&r.main, &["lint"]);
+    assert!(err.contains("a closed row changed"), "{err}");
 }
 
 #[test]
