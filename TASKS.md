@@ -102,6 +102,11 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   Fix: drop that block; own_help already answers ci --help, -h and help when they come first. A later one is then refused naming `5w ci --help`. The last assertion of the test (`ci --base … --help`) changes with it.
   Nits from the same review: `5w audit --json --help` outside a repository fails again (src/main.rs:112); README.md:1102 and the take_no_color comment are not rewrapped.
   #208 (6e6be3a), nits: src/tasks/status.rs:123 reports moved:true for an ambiguous submitted: prefix, where README says rewritten; README does not say that moved and since are null on a row not submitted.
+- [ ] #235 A grant whose path runs through a directory a session can write can be swapped to give another listed repository the @ship !3 needs:217 from:#217
+  grant
+  From the work on #217, 2026-12-24, by reading only, not reproduced. of() in src/rule.rs matches a grant's repository by where its path leads now. If any step of that path lies in a checkout a session writes, the session can turn it into a symlink to another repository on the allowlist, which then lands by rule although the owner granted it nothing. A repository not on the allowlist is still refused.
+  Fix: judge a grant's path as #217 judges an allowlist entry (walk() in src/git.rs): a step in any listed checkout's territory makes the grant count for nothing, and the refusal says so.
+  Acceptance: a test that makes the swap, failing without the fix; a grant naming the real path still works.
 
 ## Done
 
