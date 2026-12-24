@@ -1026,19 +1026,105 @@ fn hardened_no_command_writes_a_ref_reflog_or_object_through_a_symlink() {
     }
 }
 
+/// Files git or 5w writes directly in the git directory: a rebase puts the
+/// commit's message, the caller's text, in MERGE_MSG.
+#[test]
+fn hardened_nothing_directly_in_the_git_dir_is_written_through_a_symlink() {
+    for name in ["MERGE_MSG", "COMMIT_EDITMSG", "index", "5w-tree-index1"] {
+        let r = Repo::new(&format!("hard-toplink-{name}"));
+        r.ok(&r.main, &["add", "one"]);
+        harden(&r);
+        let outside = r.root.join("outside");
+        let at = r.main.join(".git").join(name);
+        if at.exists() {
+            std::fs::rename(&at, &outside).unwrap();
+        } else {
+            std::fs::write(&outside, "theirs\n").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, &at).unwrap();
+        // So that a status would refresh the index.
+        let f = r.main.join("TASKS.md");
+        let text = std::fs::read(&f).unwrap();
+        std::fs::write(&f, text).unwrap();
+        let (was, inode) = (std::fs::read(&outside).unwrap(), inode_of(&outside));
+        r.ok(&r.main, &["ready"]);
+        r.ok(&r.main, &["doctor"]);
+        let err = r.refuses(&r.main, &["add", "two"]);
+        assert!(err.contains(&format!(".git/{name} is a symlink")), "{err}");
+        assert_eq!(std::fs::read(&outside).unwrap(), was, "{name}");
+        assert_eq!(inode_of(&outside), inode, "{name}");
+    }
+}
+
+fn inode_of(p: &Path) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap())
+}
+
+/// Git needs only to search a directory to follow a link in it.
+#[test]
+fn hardened_a_refs_or_logs_directory_that_cannot_be_listed_is_refused() {
+    let r = Repo::new("hard-unlisted");
+    r.ok(&r.main, &["add", "one"]);
+    harden(&r);
+    let outside = r.root.join("outside");
+    link_dir(&r, "logs/refs", &outside);
+    let before = contents(&outside);
+    let logs = r.main.join(".git/logs");
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o333)).unwrap();
+    let o = r.cli(&r.main, &["add", "two"]);
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = refusal(&o, &["add"]);
+    assert!(err.contains("make it readable"), "{err}");
+    assert_eq!(contents(&outside), before);
+}
+
+/// Refused before a removal takes the worktree's links out, or init writes.
+#[test]
+fn hardened_a_planted_link_refuses_a_removal_or_init_before_it_starts() {
+    let r = Repo::new("hard-half");
+    r.commit_in(&r.main, ".gitignore", "cache\n");
+    std::fs::write(r.main.join("cache"), "x\n").unwrap();
+    r.git(&r.main, &["config", "5w.link", "cache"]);
+    harden(&r);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let link = r.wt("s/a").join("cache");
+    assert!(link.is_symlink());
+    let outside = r.root.join("outside");
+    link_dir(&r, "logs", &outside);
+    for args in [&["wt", "rm", "s/a"][..], &["wt", "prune", "--yes"]] {
+        let o = r.cli(&r.main, args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains("is a symlink"), "{err}");
+        assert!(link.is_symlink(), "{args:?} took the link out");
+    }
+    std::fs::remove_file(r.main.join("PROTOCOL.md")).unwrap();
+    r.fails(&r.main, &["init"]);
+    assert!(!r.main.join("PROTOCOL.md").exists());
+}
+
 /// Git waits on a FIFO among the refs forever: hardened, no command starts it.
 #[test]
 fn hardened_a_fifo_among_the_refs_is_refused_not_waited_on() {
-    let (r, _) = with_worktree("hard-reffifo", "s/ff");
-    let fifo = r.main.join(".git/refs/heads/s/zz");
-    mkfifo(&fifo);
-    for args in [&["ready"][..], &["wt", "ls"], &["add", "x"]] {
-        let o = r.cli_within(10, &r.main, args);
-        let err = String::from_utf8_lossy(&o.stderr).into_owned();
-        assert!(
-            !o.status.success() && err.contains("refs/heads/s/zz is not a regular file"),
-            "{args:?}: {err}"
-        );
+    for rel in [
+        "refs/heads/s/zz",
+        "HEAD",
+        "shallow",
+        "info/exclude",
+        "objects/info/alternates",
+    ] {
+        let (r, _) = with_worktree(&format!("hard-fifo-{}", rel.replace('/', "-")), "s/ff");
+        let fifo = r.main.join(".git").join(rel);
+        std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&fifo);
+        mkfifo(&fifo);
+        for args in [&["ready"][..], &["wt", "ls"], &["add", "x"]] {
+            let o = r.cli_within(10, &r.main, args);
+            let err = String::from_utf8_lossy(&o.stderr).into_owned();
+            assert!(
+                !o.status.success() && err.contains(&format!("{rel} is not a regular file")),
+                "{rel} {args:?}: {err}"
+            );
+        }
     }
 }
 
