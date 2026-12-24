@@ -29,6 +29,8 @@ mod queue;
 mod regressions;
 #[path = "flow/report.rs"]
 mod report;
+#[path = "flow/rule.rs"]
+mod rule;
 #[path = "flow/ship.rs"]
 mod ship;
 #[path = "flow/upkeep.rs"]

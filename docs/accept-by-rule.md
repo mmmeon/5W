@@ -9,7 +9,8 @@ reviewed, and the full check passes on the result of merging into the current tr
 Agents run as the owner's user. Two cases:
 
 - **Sandboxed**, with 5w let out as a bare call (`5w *` in `excludedCommands`): the session writes
-  its checkout, its worktrees and the repository's refs and objects, and nothing else. The
+  its checkout, its worktrees and the repository's refs and objects (`main` included), and nothing
+  else. The
   environment of a bare call is the harness's: a `VAR=x 5w …` is not bare, and runs inside.
 - **Not sandboxed**: the session writes everything the owner's user can: `~/.config`, `~/.local`,
   the installed `5w`, `main` itself.
@@ -27,9 +28,10 @@ or `TASKS.md` field. And in the second case nothing owned by the user is evidenc
 | Nothing else lands with it | the landed commit's files are compared with the checked ones, the queue files aside | no | no |
 
 **In a repository whose sessions are not sandboxed, the rule stops mistakes, not a session that sets
-out to forge.** It gives away nothing new there: such a session can already run
-`git update-ref refs/heads/main`. 5w's own repository is one today
-(`.claude/settings.local.json` turns the sandbox off).
+out to forge.** 5w's own repository is one today (`.claude/settings.local.json` turns the sandbox
+off). The rule gives away nothing new in either case: a session that can commit can already move
+the local `main` without 5w. What it adds is that 5w does not land unproved work, and that a landing
+5w did not make can be told apart: each one 5w makes is a `landed` line in the records.
 
 ## What stays forgeable even when sandboxed
 
@@ -40,6 +42,9 @@ out to forge.** It gives away nothing new there: such a session can already run
   count. That is on purpose, and it excludes the usual practice (below).
 - **The check is only as good as the tests, and the branch can change the tests.** That is what the
   review is for. `owner_paths` keeps named files for the owner.
+- **A submit made before the grant has no session on record.** Submitting again at the same commit
+  records one, and whoever does that stands as the author.
+- **`by:rule` in `TASKS.md`** is text in a file sessions edit. The `landed` line is the proof.
 - **A program the caller may run outside its sandbox** and that writes files where it is told can
   write the records. Whoever lists such commands decides that.
 
@@ -54,7 +59,6 @@ session_env = "CLAUDE_CODE_SESSION_ID"        # the harness's variable naming th
 path = "/home/me/r/5w"
 rule = "reviewed-and-checked"
 check = "/usr/bin/pud run-jailed --on desktop --timeout 3600 --offline --clean -C {dir} -- 'cargo test'"
-max_level = 2                                 # optional
 owner_paths = ["ci", "SIGNING_KEY.asc"]       # optional; .5w.toml always is one
 ```
 
@@ -63,7 +67,7 @@ owner_paths = ["ci", "SIGNING_KEY.asc"]       # optional; .5w.toml always is one
   `sudo 5w grant` is not offered: it would run as root a binary the user's sessions may be able to
   replace.
 - **The check is in the grant**, never in `.5w.toml`, which a branch changes. Its program is an
-  absolute path, so `PATH` does not pick it.
+  absolute path, so `PATH` does not pick it. It runs in the merged checkout; `{dir}` is its path.
 - **Withdraw it:** `sudo rm /etc/5w/grants`. 5w reads it on every run.
 
 ## The commands
@@ -79,8 +83,9 @@ owner_paths = ["ci", "SIGNING_KEY.asc"]       # optional; .5w.toml always is one
 
 ## The record, and undoing it
 
-The row closes `via:review by:rule`, and the landing's message names the reviewing session, the
-check and the result. A close without `by:rule` is an accept someone made by hand. An older 5w
+The row closes `via:review by:rule`, and the landing's message ends `Landed-by: rule
+reviewed-and-checked`. The sessions and the check's log stay in the records: a message is pushed
+one day, and a check can name machines. A close without `by:rule` is an accept someone made by hand. An older 5w
 reads `by:rule` as a word of the title and refuses the close, so the project's `requires` must be
 raised before a landing by rule is pushed.
 
@@ -100,7 +105,8 @@ then `5w reopen <id>`. The branch's own commits stay on `refs/5w/log/<id>`.
    built they do not count, so each waiting branch needs a verdict from another session.
 3. **Which sessions may review.** As built, any other one. A list of named reviewers is possible
    only where the harness gives a name that a session cannot choose.
-4. **Limits:** a highest level, and which paths stay with the owner.
+4. **Which paths stay with the owner.** A highest level is not offered: any session can change a
+   task's level, so it would prove nothing.
 5. **Who may run `--by-rule`.** As built, any session, the author included: the evidence decides.
 6. **Should 5w start the reviewer itself**, from a command in the grant, as it does the check? That
    would prove that the review happened with the owner's prompt, at the cost of a model run each time.

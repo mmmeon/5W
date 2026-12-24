@@ -21,6 +21,7 @@ read
   show <id> [--json]      one task, archived ones included
   delegate <id> [--agent <name>] [--param <key>=<value>]...   the brief for whoever does it; flags go in it, nothing is stored
   review [--checklist] [--json|--ids]   submitted work, with drift since submit
+  pending                 what waits for the owner, in every repository the allowlist names
   doctor                  check the file
   audit [--since <rev|date>] [--json]   how this repository has used 5W, from its history
 
@@ -30,12 +31,15 @@ write (a queue edit commits itself to the trunk, and only itself)
   set <id> <area|level|lane|needs|from|branch|body> <value|->   body also --append <text|-> | --clear
   submit <id> [branch] [--agent <name>] [--model <id>] [--param <key>=<value>]...   worker: hand it back, saying who did it (writes the review ref, not a commit)
   accept <id>... [--at <rev>] [--force]   several ids: one commit; a refusal accepts none
+  accept --by-rule <id> [--dry-run]   land it if the owner's grant and the evidence say so
+  reviewed <id> --at <commit>   reviewer, in another session than the author's: say that commit is good
   reject <id> <reason>    send it back (writes the review ref, not a commit)
   done <id> --<close> [answer]   close without review; flag per lane (--self, --decided <answer>)
   open <id>
   archive                 move closed tasks to the archive file
   split [--all]           shorten over-long titles into title + body
   batch                   write commands from stdin, one per line: one commit, or none if any refuses
+  grant <repo>... --check <command> [--owner-path <path>]...   print the grant accept --by-rule needs, for the owner to install
 
 protocol (PROTOCOL.md — the rules, for editing without the tool)
   lint [--staged | <rev> | <a>..<b>]   check queue edits follow it
@@ -443,6 +447,9 @@ impl<'a> Q<'a> {
             if let Some(a) = &t.answer {
                 out += &format!(",\"answer\":{}", js(a));
             }
+            if let Some(b) = &t.by {
+                out += &format!(",\"by\":{}", js(b));
+            }
             out += &self.worker_json(t);
         }
         out + "}"
@@ -605,6 +612,8 @@ pub fn run(repo: &Repo, cmd: &str, args: &[String]) -> Res<()> {
         "submit" => submit(repo, args),
         "review" => review(repo, args),
         "accept" => accept(repo, args),
+        "reviewed" => crate::rule::reviewed(repo, args),
+        "pending" => crate::rule::pending_here(repo),
         "reject" => reject(repo, args),
         "done" => done(repo, args),
         "open" | "reopen" => reopen(repo, arg(args, 0, "open <id>")?),
@@ -937,6 +946,9 @@ fn print_task(q: &Q, t: &Task) {
     }
     if let Some(v) = &t.via {
         facts.push(format!("via:{v}"));
+    }
+    if let Some(v) = &t.by {
+        facts.push(format!("by:{v}"));
     }
     if !facts.is_empty() {
         println!("{}", facts.join(" · "));
@@ -2099,6 +2111,15 @@ pub fn submit_at(
     {
         worker = p.worker.corrected(&worker);
         if worker == p.worker {
+            // The same commit again, only to say which session submits it.
+            if crate::rule::unrecorded(repo, id, tip) {
+                crate::rule::submitted(repo, id, tip);
+                println!(
+                    "  #{id} already submitted at {}; session recorded",
+                    short(tip)
+                );
+                return Ok(());
+            }
             bail!("#{id} is already submitted at {}", short(tip));
         }
         params_fit(&worker)?;
@@ -2120,6 +2141,7 @@ pub fn submit_at(
         },
         prev.as_ref(),
     )?;
+    crate::rule::submitted(repo, id, &sha);
     println!(
         "  #{id} submitted — {branch} at {}{}",
         short(&sha),
@@ -2251,7 +2273,10 @@ fn review(repo: &Repo, args: &[String]) -> Res<()> {
 }
 
 fn accept(repo: &Repo, args: &[String]) -> Res<()> {
-    let usage = "usage: 5w accept <id>... [--at <rev>] [--force]";
+    if args.iter().any(|a| a == "--by-rule") {
+        return crate::rule::accept(repo, args);
+    }
+    let usage = "usage: 5w accept <id>... [--at <rev>] [--force] | --by-rule <id> [--dry-run]";
     let mut ids = Vec::new();
     let mut at = None;
     let mut force = false;
@@ -2288,7 +2313,7 @@ fn accept(repo: &Repo, args: &[String]) -> Res<()> {
     if ids.len() > 1 && !store::batching() {
         return store::batch(repo, || {
             for &id in &ids {
-                accept_one(repo, id, at.as_deref(), force, None, false)
+                accept_one(repo, id, at.as_deref(), force, None, false, None)
                     .map(|_| ())
                     .map_err(|e| format!("{e}; nothing accepted"))?;
             }
@@ -2296,7 +2321,7 @@ fn accept(repo: &Repo, args: &[String]) -> Res<()> {
         });
     }
     for &id in &ids {
-        accept_one(repo, id, at.as_deref(), force, None, false)?;
+        accept_one(repo, id, at.as_deref(), force, None, false, None)?;
     }
     Ok(())
 }
@@ -2346,6 +2371,7 @@ pub fn accept_one(
     force: bool,
     trailer: Option<&str>,
     fold: bool,
+    by: Option<&str>,
 ) -> Res<Option<(String, String)>> {
     let tasks = &repo.cfg.cmd_tasks;
     let q = Q::load(repo)?;
@@ -2497,6 +2523,7 @@ pub fn accept_one(
                 let l = queue::set_mark(l, State::Done);
                 let l = queue::set_field(&l, Kind::Rework, None);
                 let l = queue::set_field(&l, Kind::Via, Some("review"));
+                let l = queue::set_field(&l, Kind::By, by);
                 // The close is where the review lands in the file: the ref
                 // carried `submitted:` while the row was `[ ]`.
                 let l = queue::set_field(&l, Kind::Submitted, sub.as_deref());
@@ -2640,6 +2667,9 @@ fn reject(repo: &Repo, args: &[String]) -> Res<()> {
         },
         prev.as_ref(),
     )?;
+    if let Some(at) = q.get(id)?.submitted.as_deref() {
+        crate::rule::rejected(repo, id, at);
+    }
     println!("  #{id} sent back");
     if let Some(h) = review::push_hint(repo, id) {
         println!("{h}");
@@ -2770,6 +2800,7 @@ fn reopen(repo: &Repo, id: &str) -> Res<()> {
                 |l| {
                     let l = queue::set_mark(l, State::Open);
                     let l = queue::set_field(&l, Kind::Via, None);
+                    let l = queue::set_field(&l, Kind::By, None);
                     let l = queue::set_field(&l, Kind::Answer, None);
                     let l = queue::set_field(&l, Kind::Reviewed, None);
                     queue::set_field(&l, Kind::Submitted, None)
