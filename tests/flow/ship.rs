@@ -1784,7 +1784,7 @@ fn the_pre_commit_hook_lints_under_a_commit_run_with_dash_c() {
 }
 
 /// A submitted (or accepted) branch, its worktree removed and the branch checked out
-/// in the primary worktree: what no ship can finish, since git will not delete it.
+/// in the primary worktree: what no ship can finish, since that one is not removed.
 fn branch_in_the_primary(name: &str, accept: bool) -> Repo {
     let r = Repo::new(name);
     r.ok(&r.main, &["add", "thing"]);
@@ -1834,6 +1834,30 @@ fn ship_refuses_a_branch_checked_out_in_the_primary_before_the_trunk_moves() {
         let tip = r.git(&r.main, &["rev-parse", "s/p"]);
         nothing_moved(&r, &args, &trunk, &tasks);
         assert_eq!(r.git(&r.main, &["rev-parse", "s/p"]), tip);
+    }
+}
+
+/// The steps the refusal names work as written, with the trunk free and with it
+/// checked out in another worktree, where it cannot be switched to.
+#[test]
+fn the_steps_out_of_the_primary_worktree_let_the_branch_ship() {
+    for (name, elsewhere) in [("primaryfix", false), ("primaryfixelse", true)] {
+        let r = branch_in_the_primary(name, true);
+        if elsewhere {
+            let wt = r.root.join("trunk");
+            r.git(
+                &r.main,
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+            );
+        }
+        let out = r.refuses(&r.main, &["ship", "s/p"]);
+        let to = if elsewhere { "--detach" } else { "main" };
+        let steps = format!("`git switch {to}` there, `5w wt add s/p`, then ship again");
+        assert!(out.contains(&steps), "{out}");
+        r.git(&r.main, &["switch", "-q", to]);
+        r.ok(&r.main, &["wt", "add", "s/p"]);
+        r.ok(&r.main, &["ship", "s/p"]);
+        assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
     }
 }
 
