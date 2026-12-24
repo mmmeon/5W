@@ -670,6 +670,9 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
                 shown(file)
             ));
         }
+        // Any git call, one that only reads config too, waits on a FIFO at
+        // HEAD.
+        planted_in(&common, false)?;
         // Admitted: from here git may read its config.
         let get = |key: &str, bool: bool| {
             let mut c = git_cmd();
@@ -1060,6 +1063,11 @@ fn command_at(at: &Loc, args: &[&str], env: &[(&str, &str)]) -> Command {
     // before anything runs; `lint --staged` hands GIT_INDEX_FILE back explicitly.
     for k in SCOPE {
         c.env_remove(k);
+    }
+    // `status` and `diff` otherwise rewrite the index to refresh it, through a
+    // link planted there: a write `writes` does not count.
+    if hardened().is_some() {
+        c.env("GIT_OPTIONAL_LOCKS", "0");
     }
     // A pre-receive hook reads the pushed objects from git's quarantine, which
     // git names in these two; outside one they are cleared like the rest.
@@ -3921,56 +3929,104 @@ fn writes(args: &[&str]) -> bool {
     }
 }
 
-/// Hardened, refuse what a caller planted where git reads and writes refs: a
-/// sandbox leaves the common git directory writable but for `config`, `hooks`
-/// and `worktrees`. Before the first git call, anything under `refs`, `logs` or
-/// `reftable`, or a file git keeps beside them, that is a FIFO, socket or
-/// device: git waits on one forever. Before each call that `write`s, a symlink
-/// there too, or as the object store or directly in it: git follows it and
-/// writes outside the repository. Check-then-use, as `refuse_linked_ref`.
+/// Hardened, before each call that writes: refuse a symlink a caller planted
+/// where git writes (`planted_in`). A FIFO is looked for once, before the first
+/// git call of all (`discover_listed`), and here again.
 fn planted(write: bool) -> Res<()> {
-    static READ: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if (!write && READ.get().is_some()) || hardened().is_none() {
+    if !write || hardened().is_none() {
         return Ok(());
     }
-    let common = &ctx()?.common;
-    let mut todo: Vec<PathBuf> = [
-        "HEAD",
-        "ORIG_HEAD",
-        "FETCH_HEAD",
-        "packed-refs",
-        "index",
-        "refs",
-        "logs",
-        "reftable",
-    ]
-    .iter()
-    .map(|n| common.join(n))
-    .collect();
-    while let Some(p) = todo.pop() {
-        // Gone, or never there: git makes it, or another git run took its lock back.
-        let Ok(t) = p.symlink_metadata().map(|m| m.file_type()) else {
-            continue;
+    planted_in(&ctx()?.common, true)
+}
+
+/// The same, asked by a command before it changes anything itself, so that it
+/// is not refused halfway at its first git write.
+pub fn refuse_planted() -> Res<()> {
+    planted(true)
+}
+
+/// Refuse what a caller planted in the common git directory: a sandbox leaves
+/// it writable but for `config`, `hooks` and `worktrees`. A FIFO directly in
+/// it, or anything but a file or directory under `refs`, `logs`, `reftable`,
+/// `info` or `objects/info`: git waits on one forever. With `write`, a symlink
+/// at any of those too, or as the object store or directly in it: git follows
+/// it and writes outside the repository, a commit message of the caller's
+/// included (`MERGE_MSG`). Every entry directly in the directory is asked of,
+/// not a list of names, as git and 5w keep more files there than a list would
+/// hold; but for the protected ones, which a sandbox may mount a stub or
+/// `/dev/null` over, and `lfs`, which git does not write and some link
+/// elsewhere on purpose. A directory that cannot be listed is refused: git
+/// passes through one it can only search. Check-then-use, as
+/// `refuse_linked_ref`.
+fn planted_in(common: &Path, write: bool) -> Res<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let cannot = |p: &Path, e: std::io::Error| {
+        format!(
+            "{}: {e}; 5w looks through it for symlinks before git runs — make it readable, then run again",
+            esc_path(p)
+        )
+    };
+    let list = |p: &Path| -> Res<Vec<PathBuf>> {
+        let mut all = Vec::new();
+        match std::fs::read_dir(p) {
+            Err(e) if gone(&e) => {}
+            Err(e) => return Err(cannot(p, e)),
+            Ok(dir) => {
+                for e in dir {
+                    all.push(e.map_err(|e| cannot(p, e))?.path());
+                }
+            }
+        }
+        Ok(all)
+    };
+    let mut todo: Vec<(PathBuf, bool)> = list(common)?
+        .into_iter()
+        .filter(|p| {
+            let n = p.file_name().unwrap_or_default();
+            ![
+                "config",
+                "config.lock",
+                "config.worktree",
+                "hooks",
+                "worktrees",
+                "lfs",
+            ]
+            .iter()
+            .any(|k| n == *k)
+        })
+        .map(|p| (p, true))
+        .collect();
+    todo.push((common.join("objects/info"), false));
+    while let Some((p, top)) = todo.pop() {
+        // Gone since it was listed: another git run took its lock back.
+        let t = match p.symlink_metadata() {
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(cannot(&p, e)),
+            Ok(m) => m.file_type(),
         };
         if t.is_symlink() {
             if write {
                 return Err(format!(
-                    "{} is a symlink; 5w writes refs, reflogs and the index only through real files and directories — replace the link with what it points at, then run again",
+                    "{} is a symlink; 5w lets git write in the git directory only through real files and directories — replace the link with what it points at, then run again",
                     esc_path(&p)
                 ));
             }
         } else if t.is_dir() {
-            if let Ok(dir) = std::fs::read_dir(&p) {
-                todo.extend(dir.flatten().map(|e| e.path()));
+            let walked = ["refs", "logs", "reftable", "info"]
+                .iter()
+                .any(|k| p == common.join(k));
+            if !top || walked {
+                todo.extend(list(&p)?.into_iter().map(|p| (p, false)));
             }
-        } else if !t.is_file() {
+        // Directly in it a socket is git's own (`fsmonitor--daemon.ipc`).
+        } else if t.is_fifo() || (!top && !t.is_file()) {
             return Err(format!(
                 "{} is not a regular file (a FIFO, socket or device); remove it, then run again",
                 esc_path(&p)
             ));
         }
     }
-    let _ = READ.set(());
     if write {
         refuse_linked_objects(common)?;
     }
