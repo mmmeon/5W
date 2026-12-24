@@ -208,6 +208,10 @@ pub fn config_lock_note(common: &Path) -> Option<String> {
 pub fn config_fix(repo: &Repo, cmd: &str) -> String {
     match unwritable(repo, &[Part::Config]) {
         None | Some(Why::Locked(_)) => format!("`{cmd}`"),
+        // Seen from outside the sandbox, by whoever would run it.
+        Some(Why::Placeholder(_)) => {
+            format!("run `{cmd}` once no sandboxed session runs in this repository")
+        }
         Some(_) => format!(
             "the owner runs `{cmd}` outside the sandbox (.git/config cannot be written here)"
         ),
