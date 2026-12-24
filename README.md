@@ -1637,8 +1637,8 @@ branch and its worktree, and `ship` still lands and deletes the branch (with `up
 records the missing parent; run it where the file can be written. `wt reparent` and `wt setup` exist
 only to write the config, so there they refuse, in one line naming the same fix. The notes on a
 remote not fetched for review refs and on a branch stacked on another but recorded on the trunk, and
-the refusal of a worktree root set in git config, say there who runs the `git config` command they
-name, and where.
+the refusal of a worktree root that `5w.worktreeRoot` would mend, say there who runs the `git
+config` command they name, and where.
 
 The same sandbox can mount `.git/worktrees` and `.git/hooks` read-only too, and what writes there
 cannot carry on without it: a worktree cannot be added or removed, nor a stale hook rewritten. So
