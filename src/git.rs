@@ -3485,12 +3485,13 @@ pub fn reset_hard(dir: &Path, sha: &str) {
     );
 }
 
-/// Fast-forward the checked-out branch to `commit`, or fail saying why.
+/// Fast-forward the checked-out branch to `commit`, or fail saying why, in git's
+/// own English: ship leaves its advice out.
 pub fn ff_merge(dir: &Path, commit: &str) -> Res<Out> {
     raw(
         dir,
         &["merge", "--ff-only", "--quiet", "--end-of-options", commit],
-        &[],
+        &[("LC_ALL", "C")],
         None,
     )
 }

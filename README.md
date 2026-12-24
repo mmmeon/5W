@@ -595,7 +595,28 @@ the files restored), the marker is left over and a deliberate unarchive staged a
 limit is a row the missed commits archived themselves, which reads as the miss while the marker
 stands (`5w lint --staged` before staging that unarchive clears it). A write that catches the checkout up or updates its index removes `5w-missed-<trunk>`, and so does the hook
 (`5w lint --staged`) once it no longer stands; `5w doctor` names what catches it up while it stands and notes
-one left over, removing nothing. While the queue or archive is in conflict in the trunk checkout
+one left over, removing nothing.
+
+The working files lag the same way, and `git commit -am` stages them. So on the trunk the hook
+refuses to commit an older copy of its queue or archive while a marker stands, naming the rows it
+would undo and what catches the checkout up: either file, byte for byte, one of the trunk's versions
+back to the marker's commit; or a pair edited by hand on top of one, where all that the missed
+commits changed on a row (its fields, title, body, place) still reads as before them, whatever else
+was edited there: a row reworded in the old copy is refused until its branch, say, is the trunk's.
+Where any of it reads as the trunk has it the copy is taken to have caught up, and what reads as
+neither tells nothing. So these undoings pass: an old copy brought only part of the way and then
+edited, a missed change edited to a third value, and a row added by hand under the id of a missed
+`add`, which cannot be told from that row reworded. An old copy that was staged is still known once
+the files have caught up: the hook, or a write, then leaves the index's own marker. Where an edit
+was staged on an old copy, the fix is to unstage it and let a write take the missed rows in (files
+that are plain old copies are caught up first); what is staged that the files lack is named before
+that, to be copied there. The limit is an older version, or a
+single missed change, put back on purpose over a left-over marker, which reads as the miss: `5w lint
+--staged` before making that edit clears the marker, as any commit with the hook does, and `5w set`
+makes the change without it. A commit that leaves both files alone, one on another
+branch, and one with a detached HEAD (a rebase) are not judged by this.
+
+While the queue or archive is in conflict in the trunk checkout
 (unmerged, mid-merge), writes refuse until it is resolved and `git add`ed: one would collapse the
 conflict to a single entry and leave the markers in the file. `5w doctor` names such a conflict, a git conflict
 marker line in either file (outside ``` fences), and an id repeated within the archive as well as
@@ -751,7 +772,11 @@ from the worktree's root. A file so named, or a sibling like `app/build2`, is st
 `--discard-ignored` accepts the loss.
 
 **The trunk moves first.** The fast-forward to what lands happens before the worktree is removed or
-the branch touched, so a fast-forward git refuses leaves everything exactly as it was.
+the branch touched, so a fast-forward git refuses leaves everything exactly as it was. Where git
+refuses it and the trunk checkout's queue is behind the trunk (it missed a queue edit), the refusal
+gives git's reason and what catches the checkout up, not git's advice to commit the file, which
+would undo that edit. Only where a row reads as neither side has it is a commit the way on, once it
+is settled by hand.
 
 **Ship squashes unless told `--ff`.** By default what lands is one commit: the branch's tree, its
 message composed from the branch's commits (or `-m`), and — ungated — the row's close in it, so the
