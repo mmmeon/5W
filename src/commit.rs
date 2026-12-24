@@ -30,6 +30,7 @@ owner keeps ~/.config/5w/repos (hardened).
 
   -m <message>   the message; given again, another paragraph (as git commit -m)
   --all          every change: tracked files, and untracked ones not ignored
+                (a sandbox's empty placeholders are left out, and counted)
   -- <path>...   only these, relative to where you stand inside the worktree,
                  else to its top; read literally (no globs or pathspec magic)
 
@@ -227,8 +228,8 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         if !wanted(path) {
             continue;
         }
-        // Named, it is committed as any file is.
-        if named.is_none()
+        // Named itself, not only its directory, it is committed as any file is.
+        if !named.as_ref().is_some_and(|n| n.contains(path))
             && !index.contains_key(path)
             && git::placeholder(&top.join(OsStr::from_bytes(path)))
         {
@@ -299,7 +300,9 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         }
     }
     if set.is_empty() && staged.is_empty() {
-        bail!("nothing to commit in {shown}");
+        let left = git::say_placeholders(passed)
+            .map(|s| format!(" ({s} left out; one named after -- is committed)"));
+        bail!("nothing to commit in {shown}{}", left.unwrap_or_default());
     }
     let info = |list: &[Change]| {
         let mut out = Vec::new();
