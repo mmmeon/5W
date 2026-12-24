@@ -325,6 +325,20 @@ fn a_subcommand_help_prints_only_that_command() {
 }
 
 #[test]
+fn set_and_show_help_say_what_the_body_is() {
+    let r = Repo::new("helpshape");
+    let set = r.ok(&r.main, &["set", "--help"]);
+    for want in ["body - reads stdin", "--clear", "other fields: - clears"] {
+        assert!(set.contains(want), "{set}");
+    }
+    let show = r.ok(&r.main, &["show", "--help"]);
+    assert!(
+        show.contains("body, needs, unmet are arrays (body: one string per line)"),
+        "{show}"
+    );
+}
+
+#[test]
 fn symlinked_as_tasks_wt_ship() {
     let r = Repo::new("argv0");
     let bin = r.root.join("bin");

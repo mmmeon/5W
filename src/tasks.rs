@@ -18,7 +18,7 @@ read
   next [filters] [out]    the first ready task, with its body
   ls [filters] [out]      open and submitted tasks
   blocked | levels | all  what waits on what · counts · every queued task
-  show <id> [--json]      one task, archived ones included
+  show <id> [--json]      one task, archived ones included; --json: body, needs, unmet are arrays (body: one string per line)
   delegate <id> [--agent <name>] [--param <key>=<value>]...   the brief for whoever does it; flags go in it, nothing is stored
   review [--checklist] [--json|--ids]   submitted work, with drift since submit
   doctor                  check the file
@@ -27,7 +27,7 @@ read
 write (a queue edit commits itself to the trunk, and only itself)
   add <text> [fields] [--body <text>|-]   over-long text is split into title + body
   ask <from-id> <text> [--rec <text>]   worker: file an owner question linked to the task that raised it
-  set <id> <area|level|lane|needs|from|branch|body> <value|->   body also --append <text|-> | --clear
+  set <id> <area|level|lane|needs|from|branch|body> <value|->   body also --append <text|-> | --clear; body - reads stdin; other fields: - clears
   submit <id> [branch] [--agent <name>] [--model <id>] [--param <key>=<value>]...   worker: hand it back, saying who did it (writes the review ref, not a commit)
   accept <id>... [--at <rev>] [--force]   several ids: one commit; a refusal accepts none
   reject <id> <reason>    send it back (writes the review ref, not a commit)
