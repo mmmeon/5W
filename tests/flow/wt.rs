@@ -2452,6 +2452,65 @@ fn raw_path(b: &[u8]) -> std::path::PathBuf {
     std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b))
 }
 
+/// #250: a worktree's path is read whole, as bytes: a newline in it starts no field and
+/// no record, and one that is not UTF-8 is not printed as another path.
+#[test]
+fn a_worktree_path_with_a_newline_plants_no_record() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("wtnewline");
+    let add = |branch: &str, at: &Path| {
+        let mut c = Command::new("git");
+        c.args(["worktree", "add", "-q", "-b", branch])
+            .arg(at)
+            .current_dir(&r.main);
+        env(&mut c, &r.root);
+        assert!(c.output().unwrap().status.success());
+    };
+    r.git(&r.main, &["branch", "s/b"]);
+    add("raw", &r.root.join(raw_path(b"raw\xff")));
+    // Names a worktree for s/b, which has none, at a path of the namer's choosing.
+    let planted = r.root.join("w\n\nworktree /planted\nbranch refs/heads/s/b");
+    std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+    add("nl", &planted);
+    let none = |out: &str| assert!(out.contains("no worktree for s/b"), "{out}");
+    none(&r.refuses(&r.main, &["wt", "path", "s/b"]));
+    for b in ["nl", "raw"] {
+        let err = r.refuses(&r.main, &["wt", "path", b]);
+        assert!(err.contains("cannot be printed as it is"), "{b}: {err}");
+    }
+
+    // A git with no `-z` there: refused while such a path is about, then as ever.
+    let path = std::env::var("PATH").unwrap();
+    let git = std::env::split_paths(&path)
+        .map(|d| d.join("git"))
+        .find(|g| g.is_file())
+        .unwrap();
+    let bin = r.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("git"),
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *'worktree list --porcelain -z') echo 'error: unknown switch' >&2; exit 129;; esac\nexec '{}' \"$@\"\n",
+            git.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old = || {
+        let args = ["wt", "path", "s/b"];
+        let mut c = Command::new(bin5w());
+        c.args(args).current_dir(&r.main);
+        env(&mut c, &r.root);
+        c.env("PATH", format!("{}:{path}", bin.display()));
+        refusal(&c.output().unwrap(), &args)
+    };
+    let err = old();
+    assert!(err.contains("has a newline in its path"), "{err}");
+    std::fs::remove_dir_all(r.root.join("w\n\nworktree ")).unwrap();
+    r.git(&r.main, &["worktree", "prune"]);
+    none(&old());
+}
+
 #[test]
 fn a_submodule_whose_path_is_not_utf8_is_still_found_and_its_history_kept() {
     let r = Repo::new("rawpath");

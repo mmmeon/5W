@@ -1729,33 +1729,75 @@ pub struct Worktree {
     pub locked: bool,
 }
 
+/// The repository's worktrees, the main one first. Paths are the bytes git gives, and
+/// a line in one is part of it, not a field of the record.
 pub fn worktrees(dir: &Path) -> Res<Vec<Worktree>> {
-    let out = git(dir, &["worktree", "list", "--porcelain"])?;
+    let list = ["worktree", "list", "--porcelain", "-z"];
+    let (ok, out, err) = raw_bytes(dir, &list, &[], None)?;
+    if ok {
+        return Ok(records(&out, 0));
+    }
+    // Before 2.36 git has no `-z` there (129: usage). By lines, a path with a newline
+    // in it cannot be told from more fields, so there it is refused.
+    let (ok, out, _) = raw_bytes(dir, &list[..3], &[], None)?;
+    if !ok {
+        return Err(format!("git {}: {}", list.join(" "), err.trim()));
+    }
+    for at in gitdirs(&PathBuf::from(common_dir(dir)?)) {
+        if at.contains(&b'\n') {
+            return Err(format!(
+                "the worktree at {} has a newline in its path, which this git cannot list — move it (`git worktree move`), or use git 2.36 or later",
+                esc_bytes(&at)
+            ));
+        }
+    }
+    Ok(records(&out, b'\n'))
+}
+
+/// The path of every linked worktree as its record under `common` has it.
+fn gitdirs(common: &Path) -> Vec<Vec<u8>> {
+    use std::io::Read;
+    let Ok(rd) = std::fs::read_dir(common.join("worktrees")) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter_map(|e| {
+            let mut b = Vec::new();
+            let f = crate::util::open_nofollow(&e.path().join("gitdir")).ok()?;
+            if !f.metadata().ok()?.is_file() {
+                return None;
+            }
+            f.take(1 << 16).read_to_end(&mut b).ok()?;
+            Some(b.trim_ascii_end().to_vec())
+        })
+        .collect()
+}
+
+/// `git worktree list --porcelain`'s text, each line of it ended by `end`.
+fn records(out: &[u8], end: u8) -> Vec<Worktree> {
+    use std::os::unix::ffi::OsStrExt;
     let mut v: Vec<Worktree> = Vec::new();
-    for line in out.lines() {
-        if let Some(p) = line.strip_prefix("worktree ") {
+    for line in out.split(|b| *b == end) {
+        if let Some(p) = line.strip_prefix(b"worktree ") {
             v.push(Worktree {
-                path: PathBuf::from(p),
+                path: PathBuf::from(std::ffi::OsStr::from_bytes(p)),
                 branch: None,
                 held: false,
                 locked: false,
             });
-        } else if let Some(b) = line.strip_prefix("branch refs/heads/")
-            && let Some(w) = v.last_mut()
-        {
-            w.branch = Some(b.to_string());
-        } else if (line == "locked" || line.starts_with("locked "))
-            && let Some(w) = v.last_mut()
-        {
+            continue;
+        }
+        let Some(w) = v.last_mut() else { continue };
+        if let Some(b) = line.strip_prefix(b"branch refs/heads/") {
+            w.branch = Some(String::from_utf8_lossy(b).into_owned());
+        } else if line == b"locked" || line.starts_with(b"locked ") {
             w.held = true;
             w.locked = true;
-        } else if line.starts_with("prunable")
-            && let Some(w) = v.last_mut()
-        {
+        } else if line.starts_with(b"prunable") {
             w.held = true;
         }
     }
-    Ok(v)
+    v
 }
 
 /// Whether there is a worktree beside the main one: git lists that first, the
@@ -3223,11 +3265,9 @@ pub fn esc_bytes(mut b: &[u8]) -> String {
     }
 }
 
-/// Error text from git or the OS made harmless to print: control characters
-/// (newline as `\n`, ESC as `\x1b`), line separators and the Unicode format
-/// characters (U+200B-U+200F, U+202A-U+202E, U+2066-U+2069, U+FEFF) escaped
-/// (`out::unseen`), the rest left readable. A path in it that git quoted is its own; none is built into a
-/// command.
+/// Error text from git or the OS made harmless to print: the characters `out::unseen`
+/// lists escaped (newline as `\n`, ESC as `\x1b`), the rest left readable. A path in it
+/// that git quoted is its own; none is built into a command.
 pub fn esc_text(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
