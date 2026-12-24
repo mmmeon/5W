@@ -1231,7 +1231,7 @@ fn wt_prune_keeps_a_worktree_outside_the_worktree_root() {
     );
     let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
     assert!(
-        out.contains("kept manual/keep — worktree outside worktrees.root"),
+        out.contains("kept manual/keep — worktree outside the worktree root (FIVEW_WT_ROOT)"),
         "{out}"
     );
     assert!(manual.exists());

@@ -301,24 +301,26 @@ fn normalize(p: &Path) -> PathBuf {
 }
 
 /// `p` (already `normalize`d) through every symlink: its longest existing
-/// prefix canonicalized, the rest appended as written. `None` when a prefix is
-/// there but cannot be followed: a symlink to nothing (or a loop).
-fn resolve(p: &Path) -> Option<PathBuf> {
+/// prefix canonicalized, the rest appended as written. The error when a prefix
+/// is there but cannot be followed: `NotFound` for a symlink to nothing, another
+/// kind for one whose target cannot be reached (a loop, a directory not searchable).
+fn resolve(p: &Path) -> std::io::Result<PathBuf> {
     let mut head = p.to_path_buf();
     let mut tail = Vec::new();
     loop {
-        if let Ok(real) = fs::canonicalize(&head) {
-            return Some(tail.iter().rev().fold(real, |acc, n| acc.join(n)));
-        }
+        let e = match fs::canonicalize(&head) {
+            Ok(real) => return Ok(tail.iter().rev().fold(real, |acc, n| acc.join(n))),
+            Err(e) => e,
+        };
         if head.symlink_metadata().is_ok() {
-            return None;
+            return Err(e);
         }
         match (head.file_name().map(|n| n.to_os_string()), head.parent()) {
             (Some(n), Some(up)) => {
                 tail.push(n);
                 head = up.to_path_buf();
             }
-            _ => return Some(p.to_path_buf()),
+            _ => return Ok(p.to_path_buf()),
         }
     }
 }
@@ -727,7 +729,8 @@ impl Repo {
     /// Hardened (`git::hardened`), the checkout's `worktrees.root` is not read — a branch
     /// landed with `ship --force` could move it.
     pub fn wt_root_named(&self) -> (PathBuf, Option<&'static str>) {
-        // An empty or blank value counts as unset: joined on, it would put worktrees in the primary.
+        // An empty or blank value, from any of the three, counts as unset: joined on, it
+        // would put worktrees in the primary.
         let set = |r: &str| !r.trim().is_empty();
         let (root, from) = match std::env::var_os("FIVEW_WT_ROOT") {
             Some(r) if set(&r.to_string_lossy()) => (self.primary.join(r), Some("FIVEW_WT_ROOT")),
@@ -736,7 +739,7 @@ impl Repo {
                     Some(r) => (self.primary.join(r), Some("5w.worktreeRoot")),
                     None => (self.default_wt_root(), None),
                 },
-                None => match &self.cfg.wt_root {
+                None => match self.cfg.wt_root.as_deref().filter(|r| set(r)) {
                     Some(r) => (self.primary.join(r), Some("worktrees.root")),
                     None => (self.default_wt_root(), None),
                 },
@@ -746,8 +749,8 @@ impl Repo {
     }
 
     /// The root `wt new` and `wt add` create worktrees under, refused in one line naming
-    /// the fix when it is `/`, or leads through a symlink to nothing (neither can hold a
-    /// worktree). Hardened, also unless it is a directory directly inside the repository's
+    /// the fix when it is `/`, or leads through a symlink to nothing or one that cannot be
+    /// followed (none can hold a worktree). Hardened, also unless it is a directory directly inside the repository's
     /// parent directory — `..` taken by name, then symlinks resolved — and not the
     /// repository itself. The refusal echoes the root, which comes from git config, the
     /// environment, or (not hardened) the checkout's own config.
@@ -756,10 +759,13 @@ impl Repo {
         let hardened = git::hardened().is_some();
         let parent = self.primary.parent().unwrap_or(&self.primary);
         let why = match resolve(&root) {
-            None => "leads through a symlink to nothing",
-            Some(real) if real.parent().is_none() => "is the filesystem root",
-            Some(real) if hardened && real == self.primary => "is the repository itself",
-            Some(real) if hardened && real.parent() != Some(parent) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                "leads through a symlink to nothing"
+            }
+            Err(_) => "leads through a symlink that cannot be followed",
+            Ok(real) if real.parent().is_none() => "is the filesystem root",
+            Ok(real) if hardened && real == self.primary => "is the repository itself",
+            Ok(real) if hardened && real.parent() != Some(parent) => {
                 "is not a directory directly inside the repository's parent directory"
             }
             _ => return Ok(root),
