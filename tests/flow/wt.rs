@@ -340,6 +340,44 @@ fn wt_new_whose_post_checkout_hook_fails_keeps_the_branch_and_worktree() {
     r.ok(&r.main, &["wt", "link", "s/a"]);
 }
 
+/// The same where the worktree root is a symlink: git names the real path.
+#[test]
+fn wt_new_whose_hook_fails_says_so_under_a_symlinked_root_too() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("newhooklink");
+    let real = r.root.join("real-wt");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, r.root.join("wt")).unwrap();
+    let hook = r.main.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 2\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = r.refuses(&r.main, &["wt", "new", "s/a"]);
+    assert!(err.contains("are there all the same"), "{err}");
+}
+
+/// Git still has the record of a worktree whose directory and branch were
+/// deleted by hand: nothing is there to keep, so the branch goes again.
+#[test]
+fn wt_new_over_the_record_of_a_deleted_worktree_leaves_no_branch() {
+    let r = Repo::new("newstale");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let wt = r.wt("s/a");
+    std::fs::remove_dir_all(&wt).unwrap();
+    r.git(&r.main, &["update-ref", "-d", "refs/heads/s/a"]);
+    r.git(
+        &r.main,
+        &["config", "--remove-section", "git-town-branch.s/a"],
+    );
+    let err = r.fails(&r.main, &["wt", "new", "s/a"]);
+    assert!(!err.contains("all the same"), "{err}");
+    assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
+    let config = std::fs::read_to_string(r.main.join(".git/config")).unwrap();
+    assert!(!config.contains("s/a"), "{config}");
+    r.git(&r.main, &["worktree", "remove", wt.to_str().unwrap()]);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+}
+
 /// Keys an earlier branch of the name left come back as they were.
 #[test]
 fn a_failed_wt_new_puts_back_the_lineage_it_found() {

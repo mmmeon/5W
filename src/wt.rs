@@ -252,17 +252,17 @@ pub fn delete_ref_command(branch: &str, tip: &str) -> String {
 }
 
 /// `branch`'s git-town keys, `(key, value)`: left by an earlier branch of the
-/// name, when there is none now.
+/// name, when there is none now. A key with no value is git's `true`.
 fn lineage_of(repo: &Repo, branch: &str) -> Vec<(String, String)> {
     let section = format!("git-town-branch.{branch}.");
-    git::config_matching(&repo.primary, r"^git-town-branch\.")
+    git::config_matching_local(&repo.primary, r"^git-town-branch\.")
         .unwrap_or_default()
         .lines()
         .filter(|l| {
             l.strip_prefix(&section)
                 .is_some_and(|k| !k.split(' ').next().unwrap_or("").contains('.'))
         })
-        .filter_map(|l| l.split_once(' '))
+        .map(|l| l.split_once(' ').unwrap_or((l, "true")))
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
 }
@@ -329,10 +329,15 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
         // Git answers with the post-checkout hook's failure once the worktree
         // is whole, and another process can have checked the branch out: a
         // branch some worktree is on, or may be, is never deleted.
+        let real = root.canonicalize().map(|r| r.join(slug(&branch)));
+        let here = |at: &Path| at == dir || real.as_ref().is_ok_and(|r| at == r);
         match git::worktree_of(&repo.primary, &branch) {
             Ok(None) => {}
+            // A record alone, left by a worktree of the name deleted by hand:
+            // git refused over it, and names what clears it.
+            Ok(Some(at)) if here(&at) && dir.symlink_metadata().is_err() => {}
             Ok(Some(at)) => {
-                let more = match at == dir {
+                let more = match here(&at) {
                     true => format!(
                         "; {branch} and its worktree {} are there all the same: `{}` links it",
                         dir.display(),
