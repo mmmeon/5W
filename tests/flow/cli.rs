@@ -418,8 +418,9 @@ fn ci_judges_a_branch_named_like_a_help_flag() {
     }
     let err = r.refuses(&r.main, &["ci", "--head", "c/x", "--branch"]);
     assert!(err.contains("--branch needs a value"), "{err}");
-    // An unquoted empty `$B`: `--base` takes `--branch`, and the name stands
-    // where a flag belongs. Refused, not answered with the usage and a pass.
+    // A name standing where a flag belongs, as after an unquoted empty `$B`, is
+    // refused, not answered with the usage and a pass: after `--base`, which does
+    // not take `--branch` as its value, and after a whole `--head`.
     for name in ["help", "--help", "-h"] {
         let args = ["ci", "--head", "c/x", "--base", "--branch", name];
         let err = r.refuses(&r.main, &args);

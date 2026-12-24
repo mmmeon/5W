@@ -84,27 +84,33 @@ fn split_refuses_a_title_that_would_make_a_field_of_prose() {
     }
 }
 
-/// A closed row is not reworded, and opening it would drop how it was closed: the
-/// refusal names the split that passes it by.
+/// A closed row is not reworded, and opening it would drop how it was closed: it is
+/// named and left long, and every other row, closed ones too, is split.
 #[test]
-fn split_all_names_the_split_that_leaves_a_closed_row_it_refuses() {
+fn split_all_names_a_closed_row_it_cannot_split_and_splits_the_rest() {
     let r = Repo::new("splitclosed");
     commit_rows(
         &r,
         &format!(
-            "- [x] #1 this one waited on needs:#99; {CUT_TAIL}\n- [ ] #2 an open one; {CUT_TAIL}\n"
+            "- [x] #1 this one waited on needs:#99; {CUT_TAIL}\n- [ ] #2 an open one; {CUT_TAIL}\n- [x] #3 a closed one; {CUT_TAIL}\n"
         ),
     );
-    let tasks = r.tasks();
-    let err = r.refuses(&r.main, &["split", "--all"]);
+    let out = r.ok(&r.main, &["split", "--all"]);
     assert!(
-        err.contains("#1 ") && err.contains("split` without --all") && !err.contains("open 1"),
-        "{err}"
+        out.contains("#1 is closed and stays long") && out.contains("split 2 titles"),
+        "{out}"
     );
-    assert_eq!(r.tasks(), tasks);
-    r.ok(&r.main, &["split"]);
     assert!(r.line(1).contains(CUT_TAIL), "{}", r.tasks());
     assert!(!r.line(2).contains(CUT_TAIL), "{}", r.tasks());
+    assert!(!r.line(3).contains(CUT_TAIL), "{}", r.tasks());
+    // With only that one left, nothing is written.
+    let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+    let out = r.ok(&r.main, &["split", "--all"]);
+    assert!(
+        out.contains("#1 is closed") && out.contains("no other titles over"),
+        "{out}"
+    );
+    assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), head);
 }
 
 /// A field of the row's own comes after the title, so the same word before it
@@ -490,7 +496,8 @@ fn a_directory_context_entry_without_a_slash_is_not_cited() {
     assert!(!brief.contains("docs:"), "{brief}");
 }
 
-/// A bare repository has no checkout for an entry to be missing from.
+/// A bare repository has no checkout for an entry to be missing from, and with no
+/// worktree nobody to brief: no note speaks of briefs.
 #[test]
 fn doctor_in_a_bare_repository_notes_no_missing_context_doc() {
     let r = Repo::new("context-bare");
@@ -498,11 +505,13 @@ fn doctor_in_a_bare_repository_notes_no_missing_context_doc() {
     r.commit_in(
         &r.main,
         ".5w.toml",
-        &cfg.replace("context = []", "context = [\"README\"]"),
+        &cfg.replace("context = []", "context = [\"README\", \"../x.md\"]"),
     );
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(out.contains("is skipped by every brief"), "{out}");
     let server = server_of(&r);
     let out = r.ok(&server, &["doctor"]);
-    assert!(!out.contains("delegate.context lists"), "{out}");
+    assert!(!out.contains("delegate.context"), "{out}");
 }
 
 /// #229: a linked worktree of a bare repository has no primary checkout, and the
