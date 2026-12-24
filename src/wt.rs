@@ -6,7 +6,7 @@
 use crate::bail;
 use crate::git;
 use crate::store::Repo;
-use crate::util::Res;
+use crate::util::{Res, shell_path, shell_word};
 use crate::within::{Above, Dir};
 use crate::writable::{self, Part};
 use std::fs;
@@ -39,7 +39,7 @@ Links are shared, not copied: a write through one hits the primary's file.";
 
 pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     let Some(cmd) = args.first() else {
-        println!("{USAGE}");
+        print!("{USAGE}\n");
         return Ok(());
     };
     let rest = &args[1..];
@@ -77,7 +77,11 @@ fn dispatch(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
             let b = rest.first().ok_or("usage: 5w wt path <branch>")?;
             match git::worktree_of(&repo.primary, b)? {
                 Some(p) => {
-                    println!("{}", p.display());
+                    let word = shell_path(&p);
+                    println!(
+                        "{}",
+                        crate::out::exact("the worktree's path", p.to_str(), &word)?
+                    );
                     Ok(())
                 }
                 None => bail!("no worktree for {b}"),
@@ -272,7 +276,10 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     let branch = branch.ok_or("usage: 5w wt new <branch> [--from <parent>] [--install]")?;
     shippable_name(repo, &branch)?;
     if git::branch_exists(&repo.primary, &branch) {
-        bail!("branch {branch} already exists (use: 5w wt add {branch})");
+        bail!(
+            "branch {branch} already exists (use: 5w wt add {})",
+            shell_word(&branch)
+        );
     }
     let parent = from
         .or_else(|| git::current_branch(&repo.cwd))
@@ -360,7 +367,7 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
             .map(|w| {
                 format!(
                     "; nothing is there: `git worktree remove {}` drops the record",
-                    crate::util::shell_word(&w.path.to_string_lossy())
+                    shell_path(&w.path)
                 )
             });
         return Err(e + &clear.unwrap_or_default());
@@ -373,12 +380,12 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
         let what = format!("{branch}'s parent");
         println!(
             "wt: {}",
-            config_unwritable(repo, &what, &format!("reparent {branch} {parent}"))
+            config_unwritable(repo, &what, &reparenting(&branch, &parent))
         );
     }
-    println!(
-        "\nwt: {branch} (child of {parent})\n    cd {}",
-        dir.display()
+    print!(
+        "\nwt: {branch} (child of {parent})\n    cd {}\n",
+        shell_path(&dir)
     );
     Ok(())
 }
@@ -405,6 +412,11 @@ fn adding(repo: &Repo, root: &Path) -> [Part; 2] {
 /// `wt <cmd> <args>` as run, for a refusal to name.
 fn rerun(repo: &Repo, cmd: &str, args: &[String]) -> String {
     writable::command_line(&format!("{} {cmd}", repo.cfg.cmd_wt), args)
+}
+
+/// The `wt` arguments that record `parent` as `branch`'s.
+pub fn reparenting(branch: &str, parent: &str) -> String {
+    format!("reparent {} {}", shell_word(branch), shell_word(parent))
 }
 
 /// The one line for a setting `.git/config` would not take, which a sandbox can mount
@@ -457,7 +469,7 @@ fn reparent(repo: &Repo, branch: &str, parent: &str) -> Res<()> {
     }
     git::config_set(p, &format!("git-town-branch.{branch}.parent"), parent).map_err(|_| {
         let what = format!("{branch}'s parent");
-        config_unwritable(repo, &what, &format!("reparent {branch} {parent}"))
+        config_unwritable(repo, &what, &reparenting(branch, parent))
     })?;
     println!(
         "wt: {branch} (child of {parent}, was {})",
@@ -498,7 +510,7 @@ pub fn add_worktree(repo: &Repo, branch: &str, do_install: bool) -> Res<()> {
     if do_install {
         install_or_note(repo, &dir)?;
     }
-    println!("\nwt: cd {}", dir.display());
+    print!("\nwt: cd {}\n", shell_path(&dir));
     Ok(())
 }
 
@@ -628,7 +640,9 @@ pub fn stack_notes(repo: &Repo) -> Vec<String> {
             .max_by_key(|&o| (reach(tips[o]).len(), std::cmp::Reverse(o)));
         if let Some(o) = nearest {
             notes.push(format!(
-                "{b} holds {o}'s unshipped commits but records {trunk} as its parent — `git config git-town-branch.{b}.parent {o}`"
+                "{b} holds {o}'s unshipped commits but records {trunk} as its parent — `git config {} {}`",
+                shell_word(&format!("git-town-branch.{b}.parent")),
+                shell_word(o)
             ));
         }
     }
@@ -1322,11 +1336,12 @@ fn install_refused(repo: &Repo, dest: &Path) -> Option<String> {
     if person || writable::confined(&repo.common) {
         return None;
     }
-    let dest = repo.cwd.join(dest).display().to_string();
+    let dest = repo.cwd.join(dest);
     Some(format!(
-        "install not run: 5w is not sandboxed ({} is not on a read-only bind mount) and not at a terminal; run `{}` inside the sandbox, or at a terminal",
+        "install not run: 5w is not sandboxed ({} is not on a read-only bind mount) and not at a terminal; run `{} {}` inside the sandbox, or at a terminal",
         cfg.display(),
-        rerun(repo, "install", &[dest])
+        rerun(repo, "install", &[]),
+        shell_path(&dest)
     ))
 }
 
@@ -1388,7 +1403,10 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<Option<String>> {
     }
     crate::lint::say_note();
     for d in dirs {
-        println!("wt: {cmd}  (in {})", d.display());
+        print!(
+            "wt: {cmd}  (in {})\n",
+            crate::out::line(&d.to_string_lossy())
+        );
         // By handle: the command runs where the path led when it was opened,
         // which was through no symlink.
         let mut sh = Command::new("sh");
@@ -1405,19 +1423,10 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<Option<String>> {
 /// Why a directory where a submodule is not checked out blocks a removal.
 pub(crate) const STRAY: &str = "files of its own in a directory git has not checked out";
 
-/// The hint to force a removal: the command when `branch` is made of characters a
-/// shell reads as one plain word (a name git takes may hold a backtick or `$(`),
-/// else in words.
+/// The command that forces a removal, `branch` one shell word in it: a name git
+/// takes may hold a backtick or `$(`.
 fn force_hint(branch: &str) -> String {
-    let plain = !branch.is_empty()
-        && branch
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._+,@=:/-".contains(c));
-    if plain {
-        format!("`5w wt rm {branch} --force`")
-    } else {
-        "5w wt rm --force on that branch".to_string()
-    }
+    format!("`5w wt rm {} --force`", shell_word(branch))
 }
 
 /// What to do about a `submodule_blocker` reason.
@@ -1515,7 +1524,7 @@ pub fn refuse_locked(dir: &Path) -> Res<()> {
         bail!(
             "{} is locked; `git worktree unlock {}` first",
             git::esc_path(dir),
-            git::esc_path(dir)
+            shell_path(dir)
         );
     }
     Ok(())
@@ -1546,8 +1555,9 @@ pub fn remove(repo: &Repo, branch: &str, force: bool) -> Res<()> {
     refuse_locked(&dir)?;
     if !force && git::dirty(&dir)? {
         bail!(
-            "{} has uncommitted or untracked files; commit or clean them, or `5w wt rm {branch} --force` to discard them",
-            dir.display()
+            "{} has uncommitted or untracked files; commit or clean them, or `5w wt rm {} --force` to discard them",
+            dir.display(),
+            shell_word(branch)
         );
     }
     // Git refuses a worktree holding submodules, so they go first — after a check
@@ -1780,8 +1790,9 @@ pub fn copy_notes(repo: &Repo) -> Vec<String> {
         .iter()
         .map(|b| {
             format!(
-                "{} holds {b}'s diff uncommitted, exactly — `5w wt discard-copy {b}` discards it",
-                dir.display()
+                "{} holds {b}'s diff uncommitted, exactly — `5w wt discard-copy {}` discards it",
+                dir.display(),
+                shell_word(b)
             )
         })
         .collect()
@@ -1801,7 +1812,7 @@ fn discard_copy(repo: &Repo, branch: &str) -> Res<()> {
         format!(
             "{}: {e}; nothing discarded — `git -C {} status` to see it",
             dir.display(),
-            dir.display()
+            shell_path(&dir)
         )
     })?;
     if work.is_empty() {
@@ -1812,10 +1823,10 @@ fn discard_copy(repo: &Repo, branch: &str) -> Res<()> {
     }
     if work != branch_changes(repo, branch)? {
         bail!(
-            "{}'s uncommitted changes are not exactly {branch}'s diff; nothing discarded — compare `git -C {} diff HEAD` with `git diff {}...{branch}`",
+            "{}'s uncommitted changes are not exactly {branch}'s diff; nothing discarded — compare `git -C {} diff HEAD` with `git diff {}`",
             dir.display(),
-            dir.display(),
-            repo.trunk
+            shell_path(&dir),
+            shell_word(&format!("{}...{branch}", repo.trunk))
         );
     }
     // Everything is checked above; from here on only the compared paths change.

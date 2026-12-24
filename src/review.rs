@@ -583,12 +583,20 @@ fn reason(e: &Event) -> String {
     format!("5w {} #{}", e.kind.name(), e.id)
 }
 
+/// `git push` and `remote`, to paste: past a `--` where the name would read as
+/// an option.
+pub fn push_command(remote: &str) -> String {
+    let end = if remote.starts_with('-') { "-- " } else { "" };
+    format!("git push {end}{}", crate::util::shell_word(remote))
+}
+
 /// What to say once an event is on its ref: the ref is the record, and a record
 /// only this clone holds is no record at all.
 pub fn push_hint(repo: &Repo, id: u64) -> Option<String> {
     let remote = git::push_remote(&repo.primary, &repo.trunk)?;
     Some(format!(
-        "  push the review so it is not this clone's alone: git push {remote} {}",
+        "  push the review so it is not this clone's alone: {} {}",
+        push_command(&remote),
         ref_name(id)
     ))
 }
@@ -727,4 +735,16 @@ pub fn orphans(repo: &Repo, known: &[u64]) -> Vec<u64> {
         .collect();
     out.sort_unstable();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::push_command;
+
+    #[test]
+    fn a_remote_named_like_an_option_is_pushed_to_past_the_options() {
+        assert_eq!(push_command("origin"), "git push origin");
+        assert_eq!(push_command("--mirror"), "git push -- --mirror");
+        assert_eq!(push_command("-x;y"), "git push -- '-x;y'");
+    }
 }

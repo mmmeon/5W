@@ -1839,6 +1839,29 @@ fn push_hints_skip_a_remote_without_a_url() {
     assert!(!out.contains("git push aaa"), "{out}");
 }
 
+/// A remote named like an option is a remote in the push both hints give (#192).
+#[test]
+fn push_hints_keep_a_remotes_name_from_reading_as_an_option() {
+    let r = Repo::new("pushdash");
+    let up = r.root.join("up.git");
+    r.git(
+        &r.main,
+        &["config", "remote.-x;y.url", up.to_str().unwrap()],
+    );
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "feat/x"]);
+    let wt = r.wt("feat/x");
+    r.commit_in(&wt, "f", "a\n");
+    let push = "git push -- '-x;y'";
+    let sub = r.ok(&wt, &["submit", "1", "feat/x"]);
+    assert!(sub.contains(&format!("{push} refs/5w/review/1\n")), "{sub}");
+    let out = r.ok(&r.main, &["ship", "--squash", "feat/x"]);
+    assert!(
+        out.contains(&format!("{push} refs/5w/log/1 && {push} main\n")),
+        "{out}"
+    );
+}
+
 /// With only a url-less remote there is nowhere to push: no hint (#158).
 #[test]
 fn push_hint_is_absent_when_no_remote_has_a_url() {

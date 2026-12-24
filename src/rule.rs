@@ -12,7 +12,7 @@ use crate::git;
 use crate::queue::{self, State, Task};
 use crate::review;
 use crate::store::Repo;
-use crate::util::{Res, parse_id, shell_word, short};
+use crate::util::{Res, parse_id, shell_path, shell_word, short};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -219,7 +219,7 @@ fn covering(repo: &Repo) -> Res<Option<Grant>> {
 fn needed(repo: &Repo) -> Res<Grant> {
     covering(repo)?.ok_or_else(|| {
         let at = place().0;
-        let here = shell_word(&repo.primary.to_string_lossy());
+        let here = shell_path(&repo.primary);
         match at.exists() {
             true => format!(
                 "{} grants nothing for {here}; the owner adds the table `5w grant {here} --check '<command>'` prints",
@@ -601,10 +601,8 @@ fn check(repo: &Repo, g: &Grant, id: u64, branch: &str, tip: &str) -> Res<String
         .open(&log)
         .map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
-    let line = g
-        .check
-        .replace("{dir}", &shell_word(&tree.dir.to_string_lossy()));
-    println!("rule: checking {branch} merged into {trunk}: {line}");
+    let line = check_line(&g.check, &tree.dir);
+    print!("rule: checking {branch} merged into {trunk}: {line}\n");
     let mut c = Command::new("/bin/sh");
     c.args(["-c", &line])
         .current_dir(&tree.dir)
@@ -687,8 +685,9 @@ pub fn accept(repo: &Repo, args: &[String]) -> Res<()> {
             return Err(e);
         }
         bail!(
-            "{0} does not read back as #{id} landed by rule; look at `git log {0}`",
-            repo.trunk
+            "{0} does not read back as #{id} landed by rule; look at `git log {1}`",
+            repo.trunk,
+            shell_word(&repo.trunk)
         );
     };
     g.write(id, "landed", &landed)?;
@@ -734,8 +733,28 @@ pub fn trailer() -> String {
 
 // --- grant ------------------------------------------------------------------------------
 
+/// The grant's check with `{dir}` filled in, for `/bin/sh -c`: in plain single
+/// quotes where it is not bare, never the `$'...'` a paste gets, which dash
+/// does not read. A newline or an ESC in it is passed as it is.
+fn check_line(check: &str, dir: &Path) -> String {
+    let dir = dir.to_string_lossy();
+    let word = match shell_word(&dir) {
+        w if w == dir => w,
+        _ => format!("'{}'", dir.replace('\'', r"'\''")),
+    };
+    check.replace("{dir}", &word)
+}
+
 fn toml_text(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' | '"' => o.extend(['\\', c]),
+            c if crate::out::hidden(c) => o += &format!("\\U{:08x}", c as u32),
+            c => o.push(c),
+        }
+    }
+    o + "\""
 }
 
 /// Print the grant for the owner to install. 5w never writes it: that takes
@@ -908,7 +927,7 @@ pub fn pending_here(repo: &Repo) -> Res<()> {
     }
     if !lines.is_empty() {
         println!("{} ({} waiting)", git::esc_path(p), lines.len());
-        println!("{}", lines.join("\n"));
+        lines.iter().for_each(|l| println!("{l}"));
     }
     Ok(())
 }
@@ -940,6 +959,24 @@ mod tests {
             assert_ne!(bad, OK);
             assert!(parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_check_gets_its_directory_as_a_word_any_sh_reads() {
+        let line = |d: &str| check_line("make -C {dir}", Path::new(d));
+        assert_eq!(line("/a/b"), "make -C /a/b");
+        assert_eq!(line("/a b/it's"), r"make -C '/a b/it'\''s'");
+        assert_eq!(line("/a\n\x1b\u{202e}$x"), "make -C '/a\n\x1b\u{202e}$x'");
+    }
+
+    #[test]
+    fn a_grants_text_reads_back_as_given_and_prints_as_written() {
+        let odd = "/a\"\\\n\x1b[2K\u{9b}\u{202e}\u{e0041}\u{e9}";
+        let text = toml_text(odd);
+        assert_eq!(crate::out::line(&text), text);
+        assert!(text.contains("\\U0000001b[2K"), "{text}");
+        let read = config::parse_toml(&format!("k = {text}\n")).unwrap();
+        assert!(matches!(&read[0].1, Val::Str(s) if s == odd), "{text}");
     }
 
     #[test]

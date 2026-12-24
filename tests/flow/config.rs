@@ -463,7 +463,7 @@ fn a_config_value_with_a_control_character_is_a_one_line_refusal_naming_its_key(
             "kind = \"agent\"\nnote = \"one\\ntwo\"\n",
         )
         .replace("1 = \"mechanical", "1 = \"\\tmechanical")
-        .replace("\"Tests were run", "\"Tests\\twere run"),
+        .replace("\"Tests were run", "\"Tests\\twere run\\n  in full"),
     );
     r.ok(&r.main, &["add", "x", "level:1"]);
     let brief = r.ok(&r.main, &["delegate", "1"]);
@@ -472,7 +472,7 @@ fn a_config_value_with_a_control_character_is_a_one_line_refusal_naming_its_key(
     }
     assert!(brief.ends_with("steps:\n  go 1\n"), "{brief}");
     let out = r.ok(&r.main, &["review", "--checklist"]);
-    assert!(out.contains("Tests\twere run"), "{out}");
+    assert!(out.contains("Tests\twere run\n  in full"), "{out}");
 }
 
 #[test]
@@ -2347,8 +2347,8 @@ fn safe_directory_from_the_environment_still_opens_a_repository_owned_by_another
     ]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let fix = format!(
-        "git config --global --add safe.directory {}",
-        r.main.display()
+        "git config --global --add safe.directory '{}'",
+        r.main.display().to_string().replace('\'', r"'\''")
     );
     let e = refusal(&run(&[]), &["doctor"]);
     assert!(e.contains("dubious ownership") && e.contains(&fix), "{e}");

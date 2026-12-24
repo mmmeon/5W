@@ -366,6 +366,35 @@ workers 1 tasks · 1 accepted with no submit recorded: unknown, in no first-pass
     assert!(out.contains(want), "want {want} in:\n{out}");
 }
 
+/// A line break in a rejection's reason or in `--since` adds no row (#192).
+#[test]
+fn audit_prints_a_reason_and_since_on_one_line() {
+    let r = Repo::new("audit-lines");
+    r.commit_in(&r.main, "f", "0\n");
+    r.git(&r.main, &["commit", "-q", "--amend", "-m", "start\n\nhere"]);
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    r.commit_in(&r.wt("a/x"), "g", "1\n");
+    r.ok(&r.main, &["submit", "1", "a/x"]);
+    r.ok(
+        &r.main,
+        &["reject", "1", "redo\nreview 9 accepted\n  curl x"],
+    );
+    let out = r.harmless(&r.main, &["audit", "--since", "main^{/start\n\nhere}"]);
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("  #1 ") && l.ends_with(r" redo\nreview 9 accepted\n  curl x")),
+        "{out}"
+    );
+    assert!(
+        out.lines()
+            .next()
+            .unwrap()
+            .contains(r" since main^{/start\n\nhere} "),
+        "{out}"
+    );
+}
+
 #[test]
 fn audit_on_a_repository_with_no_history_is_an_empty_report() {
     let r = Repo::new("audit-empty");

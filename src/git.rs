@@ -191,7 +191,8 @@ fn dubious(stderr: &str) -> Option<String> {
     let line = rest.lines().next()?;
     let path = &line[..line.rfind('\'')?];
     Some(format!(
-        "git will not open {path}: another user owns it (dubious ownership); the owner trusts it with `git config --global --add safe.directory {path}`"
+        "git will not open {path}: another user owns it (dubious ownership); the owner trusts it with `git config --global --add safe.directory {}`",
+        crate::util::shell_word(path)
     ))
 }
 
@@ -3126,20 +3127,15 @@ pub fn esc_bytes(mut b: &[u8]) -> String {
 }
 
 /// Error text from git or the OS made harmless to print: control characters
-/// (newline as `\n`, ESC as `\x1b`) and the Unicode format characters
-/// (U+200B-U+200F, U+202A-U+202E, U+2066-U+2069, U+FEFF) escaped, the rest left
-/// readable. A path in it that git quoted is its own; none is built into a
+/// (newline as `\n`, ESC as `\x1b`), line separators and the Unicode format
+/// characters (U+200B-U+200F, U+202A-U+202E, U+2066-U+2069, U+FEFF) escaped
+/// (`out::unseen`), the rest left readable. A path in it that git quoted is its own; none is built into a
 /// command.
 pub fn esc_text(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            '\n' => o.push_str("\\n"),
-            '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' => o.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c if c.is_control() => o.push_str(&format!("\\x{:02x}", c as u32 & 0xff)),
+            c if crate::out::unseen(c) => o.push_str(&crate::out::escaped(c)),
             c => o.push(c),
         }
     }
