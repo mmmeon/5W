@@ -3,7 +3,7 @@
 
 pub use std::path::{Path, PathBuf};
 
-pub use crate::spawn::{Cmd, Command, clean};
+pub use crate::spawn::{Cmd, Command};
 
 pub use std::process::Output;
 
@@ -34,7 +34,6 @@ fn scratch_home(c: &mut Cmd, root: &Path) {
 }
 
 pub fn env(c: &mut Cmd, root: &Path) {
-    clean(c);
     scratch_home(c, root);
     c.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -52,7 +51,6 @@ pub fn env(c: &mut Cmd, root: &Path) {
 }
 
 pub fn env_with_relative_wt_root(c: &mut Cmd, root: &Path) {
-    clean(c);
     scratch_home(c, root);
     c.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
 
-use spawn::{Cmd, Command, clean};
+use spawn::{Cmd, Command};
 
 const SIZES: [usize; 3] = [10, 100, 1000];
 const BASELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bench.baseline");
@@ -33,7 +33,6 @@ fn bin5w() -> String {
 /// byte of output — is the same on every machine. HOME and XDG_CONFIG_HOME are
 /// under `root`, so the owner's repository allowlist is not read.
 fn env(c: &mut Cmd, root: &Path) {
-    clean(c);
     c.env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("GIT_CONFIG_GLOBAL", "/dev/null")

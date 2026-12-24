@@ -455,8 +455,9 @@ fn every_spawn_starts_from_a_cleared_environment() {
             for (n, l) in std::fs::read_to_string(&f).unwrap().lines().enumerate() {
                 // In two halves, so that this line does not match itself.
                 let std_command = l.contains(concat!("process", "::")) && l.contains("Command");
+                let by_type = l.contains(concat!("Cmd", "::new"));
                 assert!(
-                    !std_command || l.contains("CommandExt"),
+                    !by_type && (!std_command || l.contains("CommandExt")),
                     "{}:{}: use spawn's Command, which clears the environment",
                     f.display(),
                     n + 1

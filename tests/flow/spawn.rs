@@ -16,17 +16,6 @@ const PASSED: [&str; 3] = [
     "LLVM_PROFILE_FILE",
 ];
 
-/// Drop every variable, set or inherited, but [`PASSED`]: call it before
-/// setting any.
-pub fn clean(c: &mut Cmd) {
-    c.env_clear();
-    for k in PASSED {
-        if let Some(v) = std::env::var_os(k) {
-            c.env(k, v);
-        }
-    }
-}
-
 /// Stands where `std`'s `Command` would, so that a test's `Command::new` cannot
 /// leave the environment in.
 pub struct Command;
@@ -35,7 +24,12 @@ impl Command {
     #[allow(clippy::new_ret_no_self)]
     pub fn new(program: impl AsRef<std::ffi::OsStr>) -> Cmd {
         let mut c = Cmd::new(program);
-        clean(&mut c);
+        c.env_clear();
+        for k in PASSED {
+            if let Some(v) = std::env::var_os(k) {
+                c.env(k, v);
+            }
+        }
         c
     }
 }
