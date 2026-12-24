@@ -863,12 +863,18 @@ fn worktree_blocker(repo: &Repo, dir: &Path) -> Option<String> {
     }
 }
 
-/// Branches a rebase or bisect in any worktree is working on, each with that
-/// worktree and `rebase` or `bisect`. The worktree shows detached meanwhile, so
-/// the branch would otherwise look free.
-pub fn busy_branches(
-    repo: &Repo,
-) -> Res<std::collections::BTreeMap<String, (PathBuf, &'static str)>> {
+/// A rebase or bisect holding a branch: the worktree it runs in, that
+/// worktree's admin directory, and `rebase` or `bisect`.
+pub struct Busy {
+    pub dir: PathBuf,
+    pub admin: PathBuf,
+    pub op: &'static str,
+}
+
+/// Branches a rebase or bisect in any worktree is working on, those a
+/// `rebase --update-refs` is to rewrite at its end included. Their worktree shows
+/// detached meanwhile, or never held them, so they would otherwise look free.
+pub fn busy_branches(repo: &Repo) -> Res<std::collections::BTreeMap<String, Busy>> {
     let common = PathBuf::from(git::common_dir(&repo.primary)?);
     let mut dirs = vec![common.clone()];
     if let Ok(rd) = fs::read_dir(common.join("worktrees")) {
@@ -876,25 +882,46 @@ pub fn busy_branches(
     }
     let mut v = std::collections::BTreeMap::new();
     for d in &dirs {
+        // The caller may write the git dir: no link followed, no FIFO waited on.
+        let read = |f: &str| crate::util::read_nofollow(&d.join(f)).ok();
+        let mut held = Vec::new();
         for (f, op) in [
             ("rebase-merge/head-name", "rebase"),
             ("rebase-apply/head-name", "rebase"),
             ("BISECT_START", "bisect"),
         ] {
-            // The caller may write the git dir: no link followed, no FIFO waited on.
-            if let Ok(s) = crate::util::read_nofollow(&d.join(f)) {
+            if let Some(s) = read(f) {
                 let s = s.trim();
-                let b = s.strip_prefix("refs/heads/").unwrap_or(s).to_string();
-                // A linked worktree's admin directory names its `.git` file.
-                let w = match *d == common {
-                    true => repo.primary.clone(),
-                    false => crate::util::read_nofollow(&d.join("gitdir"))
-                        .ok()
-                        .and_then(|g| d.join(g.trim()).parent().map(Path::to_path_buf))
-                        .unwrap_or_else(|| d.clone()),
-                };
-                v.entry(b).or_insert((w, op));
+                held.push((s.strip_prefix("refs/heads/").unwrap_or(s).to_string(), op));
             }
+        }
+        // Three lines an entry: the ref, its old id, its new one.
+        if let Some(s) = read("rebase-merge/update-refs") {
+            held.extend(
+                s.lines()
+                    .step_by(3)
+                    .filter_map(|l| l.strip_prefix("refs/heads/"))
+                    .map(|b| (b.to_string(), "rebase")),
+            );
+        }
+        for (b, op) in held {
+            // A linked worktree's admin directory names its `.git` file, maybe
+            // relative to itself.
+            let dir = match *d == common {
+                true => repo.primary.clone(),
+                false => read("gitdir")
+                    .and_then(|g| {
+                        git::lexical(&d.join(g.trim()))
+                            .parent()
+                            .map(Path::to_path_buf)
+                    })
+                    .unwrap_or_else(|| d.clone()),
+            };
+            v.entry(b).or_insert(Busy {
+                dir,
+                admin: d.clone(),
+                op,
+            });
         }
     }
     Ok(v)
