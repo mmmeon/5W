@@ -709,16 +709,110 @@ fn a_fifo_or_directory_in_place_of_the_hook_is_refused_in_one_line() {
         err.contains("is not a regular file") && err.contains("(`rm "),
         "{err}"
     );
-    for cmd in [&["doctor"][..], &["update-files"]] {
-        let o = run(cmd);
-        assert!(o.status.success(), "{cmd:?}: {o:?}");
-    }
+    let o = run(&["update-files"]);
+    assert!(o.status.success(), "{o:?}");
+    let o = run(&["doctor"]);
+    assert!(o.status.success(), "{o:?}");
+    let doc = String::from_utf8_lossy(&o.stdout);
+    assert!(doc.contains("pre-receive is not a regular file"), "{doc}");
     std::fs::remove_file(&hook).unwrap();
     std::fs::create_dir(&hook).unwrap();
     let err = refusal(&run(&install), &install);
     assert!(
         err.contains("is a directory") && !err.contains("os error"),
         "{err}"
+    );
+}
+
+#[test]
+fn doctor_notes_a_hook_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("hook-unread");
+    r.ok(&r.main, &["hook", "install"]);
+    let hook = r.main.join(".git/hooks/pre-commit");
+    let chmod = |m| std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(m)).unwrap();
+    chmod(0o200);
+    let doc = r.ok(&r.main, &["doctor"]);
+    chmod(0o755);
+    assert!(
+        doc.contains("cannot read") && doc.contains("hooks/pre-commit"),
+        "{doc}"
+    );
+}
+
+/// A shared hook that is current but not executable is made so where its owner
+/// can, a read-only mode on file and folder or not.
+#[test]
+fn update_files_makes_a_current_shared_hook_executable_rather_than_noting_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("sharedmode");
+    let shared = r.root.join("shared-hooks");
+    std::fs::create_dir_all(&shared).unwrap();
+    r.git(
+        &r.main,
+        &["config", "core.hooksPath", shared.to_str().unwrap()],
+    );
+    r.ok(&r.main, &["hook", "install"]);
+    let hook = shared.join("pre-commit");
+    let _ro = (ReadOnly::new(hook.clone()), ReadOnly::new(shared.clone()));
+    let out = r.ok(&r.main, &["update-files"]);
+    assert!(
+        out.contains("updated pre-commit hook") && !out.contains("cannot"),
+        "{out}"
+    );
+    let mode = std::fs::metadata(&hook).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o555);
+}
+
+/// A hook that appears while an install is under way is not replaced: here one
+/// written as the server's trunk is pinned, between the first look and the write.
+#[test]
+fn a_hook_that_appears_during_an_install_is_not_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("hook-appears");
+    let server = r.root.join("server.git");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            r.main.to_str().unwrap(),
+            server.to_str().unwrap(),
+        ],
+    );
+    let hook = server.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let git = std::env::split_paths(&path)
+        .map(|d| d.join("git"))
+        .find(|g| g.is_file())
+        .unwrap();
+    let bin = r.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let wrapper = bin.join("git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *'--end-of-options 5w.trunk '*) echo foreign > '{}';; esac\nexec '{}' \"$@\"\n",
+            hook.display(),
+            git.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let args = ["hook", "install", "pre-receive"];
+    let mut c = Command::new(bin5w());
+    c.args(args).current_dir(&server);
+    env(&mut c, &r.root);
+    c.env("PATH", format!("{}:{path}", bin.display()));
+    let err = refusal(&c.output().unwrap(), &args);
+    assert!(err.contains("is not ours"), "{err}");
+    assert_eq!(std::fs::read_to_string(&hook).unwrap(), "foreign\n");
+    let left = std::fs::read_dir(hook.parent().unwrap()).unwrap();
+    assert!(
+        left.flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains(".5w-"))
     );
 }
 
