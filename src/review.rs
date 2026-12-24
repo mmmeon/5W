@@ -668,9 +668,13 @@ fn unread(repo: &Repo, not: Option<&str>, err: &str) -> String {
         None => ("the review refs", err),
     };
     // Git's own words, without the command that `git` puts before them.
-    let line = err.lines().next().unwrap_or("").trim();
-    let at = ["error: ", "fatal: "].iter().find_map(|w| line.find(w));
-    let why = &line[at.unwrap_or(0)..];
+    let said = |l| {
+        ["error: ", "fatal: "]
+            .iter()
+            .find_map(|w| str::find(l, w).map(|i| &l[i..]))
+    };
+    let why = err.lines().find_map(said).or(err.lines().next());
+    let why = why.unwrap_or("").trim();
     format!(
         "cannot read {} ({})",
         git::esc_text(name),
