@@ -1841,7 +1841,17 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
             repo.trunk
         ));
     }
-    let closed = tasks.iter().filter(|t| t.state == State::Done).count();
+    let mut closed: Vec<u64> = tasks
+        .iter()
+        .filter(|t| t.state == State::Done)
+        .map(|t| t.id)
+        .collect();
+    if !closed.is_empty() {
+        // One the trunk has archived is for the checkout to settle, not to archive.
+        let done = queue::parse(&repo.committed_archive().unwrap_or_default());
+        closed.retain(|id| !done.iter().any(|t| t.id == *id));
+    }
+    let closed = closed.len();
     if closed > 0 {
         notes.push(format!(
             "{closed} closed tasks still in {} — `5w archive` moves them out",
@@ -3022,6 +3032,8 @@ pub const ARCHIVE_HEADER: &str = "# Archive\n\nClosed tasks moved out of the que
 /// the checkout moves there, and with none closed on the trunk nothing is committed.
 /// A row closed on the trunk that the checkout shows open (reopened by hand, in
 /// the working or the staged copy) is not archived anywhere, and a note names it.
+/// Nor is a closed row whose id that copy's archive has already, as in a checkout
+/// that reworded it and missed its archiving: moved, it would be there twice.
 fn archive(repo: &Repo) -> Res<()> {
     let q = Q::load(repo)?;
     let closed = |t: &Task| t.state == State::Done;
@@ -3049,6 +3061,7 @@ fn archive(repo: &Repo) -> Res<()> {
     // a row closed on the trunk after any earlier read is still counted, and the
     // rows skipped there are skipped in every copy, and only those.
     let skipped: std::cell::RefCell<Option<Vec<u64>>> = std::cell::RefCell::new(None);
+    let twice: std::cell::RefCell<std::collections::BTreeSet<u64>> = Default::default();
     let moved = std::cell::Cell::new(None);
     let trunk_moved: std::cell::RefCell<Vec<Vec<String>>> = std::cell::RefCell::new(Vec::new());
     let done = repo.cfg.done_section.clone();
@@ -3074,7 +3087,15 @@ fn archive(repo: &Repo) -> Res<()> {
                         .collect()
                 })
                 .clone();
-            let mut blocks = f.queue.take(|t| closed(t) && !skip.contains(&t.id));
+            let has: Vec<u64> = queue::parse(&f.queue.text())
+                .iter()
+                .filter(|t| closed(t) && f.archive.block(t.id).is_some())
+                .map(|t| t.id)
+                .collect();
+            let mut blocks = f
+                .queue
+                .take(|t| closed(t) && !skip.contains(&t.id) && !has.contains(&t.id));
+            twice.borrow_mut().extend(has);
             let id = |b: &[String]| b.first().and_then(|l| queue::head(l)).map(|h| h.1);
             match moved.get() {
                 None => {
@@ -3129,6 +3150,24 @@ fn archive(repo: &Repo) -> Res<()> {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+    }
+    let twice = twice.into_inner();
+    if let Some(w) = repo.trunk_checkout()?.filter(|_| !twice.is_empty()) {
+        let here = queue::parse(&repo.load()?);
+        let (files, staged): (Vec<u64>, Vec<u64>) = twice
+            .into_iter()
+            .partition(|id| here.iter().any(|t| t.id == *id));
+        for (ids, whose, cached) in [(files, "checkout's", false), (staged, "staged", true)] {
+            if !ids.is_empty() {
+                println!(
+                    "  note: {} already in {} and still closed in the {whose} {}; not archived again — {}",
+                    store::rows(&ids),
+                    repo.cfg.archive,
+                    repo.cfg.file,
+                    store::settle(repo, &w, &ids, cached)
+                );
+            }
+        }
     }
     match n {
         0 => println!("  nothing closed on {trunk} to archive"),
