@@ -17,19 +17,19 @@ cargo install --path .        # installs `5w`
 cd your-repo && 5w init       # writes .5w.toml, TASKS.md, PROTOCOL.md; commits them
 ```
 
-`init` commits on the trunk and writes its name as `.5w.toml`'s `trunk`: `FIVEW_TRUNK` or `git config
-5w.trunk` when set, else the branch the primary worktree has checked out, else the one `origin/HEAD`
-names (then `git-town.main-branch`, then `main`) when it is detached. `origin/HEAD` and
-`git-town.main-branch` count only when the branch they name exists (a remote's rename leaves
-`origin/HEAD` stale). On a branch they contradict it refuses, naming `git switch <trunk>` — the queue
-does not live on a feature branch — unless that trunk is checked out in another worktree, where it
-commits. A trunk other than `main` is also recorded as `git config 5w.trunk <trunk>` (init prints
-it): commands find `.5w.toml` on `main` or in the primary checkout. The pin is local, so where
-neither has the file (a clone whose primary checkout is on another branch) they read `trunk` from the
-`.5w.toml` committed on the branch `origin/HEAD` names, then on `main` or `master`, local then
-`origin/`, counting only a `trunk` that names an existing branch. Where the trunk exists only as
-`origin/<trunk>` (no local branch), reads show the queue committed there and writes, `submit` and `ship` refuse, naming
-`git branch <trunk> origin/<trunk>`.
+`init` commits on the trunk and writes its name as `.5w.toml`'s `trunk`: `FIVEW_TRUNK` or
+`git config 5w.trunk` when set, else the branch the primary worktree has checked out, else the one
+`origin/HEAD` names (then `git-town.main-branch`, then `main`) when it is detached. `origin/HEAD`
+and `git-town.main-branch` count only when the branch they name exists (a remote's rename leaves
+`origin/HEAD` stale). On a branch they contradict it refuses, naming `git switch <trunk>` — the
+queue does not live on a feature branch — unless that trunk is checked out in another worktree,
+where it commits. A trunk other than `main` is also recorded as `git config 5w.trunk <trunk>` (init
+prints it): commands find `.5w.toml` on `main` or in the primary checkout. The pin is local, so
+where neither has the file (a clone whose primary checkout is on another branch) they read `trunk`
+from the `.5w.toml` committed on the branch `origin/HEAD` names, then on `main` or `master`, local
+then `origin/`, counting only a `trunk` that names an existing branch. Where the trunk exists only
+as `origin/<trunk>` (no local branch), reads show the queue committed there and writes, `submit` and
+`ship` refuse, naming `git branch <trunk> origin/<trunk>`.
 
 To uninstall: `cargo uninstall fivew` (the package is `fivew`, the binary `5w`), or delete the release
 binary from wherever you put it. A repository keeps its committed `.5w.toml`, `TASKS.md`,
@@ -41,37 +41,39 @@ is present) and per branch (`git-town-branch.<b>.parent` / `.branchtype`).
 **Which repository 5w runs in.** Git finds a repository through files — a `.git` directory or
 gitfile in the directory it runs in or any above it — that whoever writes the checkout can write: a
 worktree's gitfile pointed at another repository with `core.fsmonitor` set would have every
-`git status` there run that repository's command. So 5w lets git discover a repository once, to
-name it, and every git call after that names its git directory and work tree outright. A linked
+`git status` there run that repository's command. So 5w lets git discover a repository once, to name
+it, and every git call after that names its git directory and work tree outright. A linked
 worktree's git directory is the `<common>/worktrees/<id>` whose `gitdir` file links back to the
 worktree's path, never the one the worktree's own `.git` names; that `.git` is only checked, and a
 worktree whose `.git` does not link back, whose recorded path now leads through a symlink (its
 directory, or the worktree root, swapped for one), or that two records name, is refused, as is a
 path through a symlink planted inside a worktree or directly in the worktree root. Each git call
 checks its work tree again just before it starts; git is handed a path, not an open directory, so a
-swap in the instant between that check and git's own start is not caught. A submodule 5w inspects
-is read through the git directory git keeps for it under its worktree's (`modules/<name>`), never
-the one its `.git` names. The kept directory is only as safe as the worktree's git directory around it,
-which the caller must not be able to write (below). Git itself still opens a submodule through its `.git` when a merge meets
-one, so: `merge-tree` runs without a work tree (git then uses `modules/<name>`); `ship --sync`
-refuses to rebase while a checked-out submodule's `.git` is anything but a gitfile naming that
-directory (move the submodule's directory out of the worktree whole and leave an empty one, as the refusal says: git run inside such a `.git` obeys the config in it); and no git call fetches missing objects on
-its own (`GIT_NO_LAZY_FETCH`), which is what a repository set up as a partial clone would run a
-command for. In a partial clone of your own repository, commands that need objects git has not
-fetched fail until you fetch them (`git backfill`, or `git fetch --refetch` without a filter):
-`wt new` and `wt add` (the checkout, refused before a worktree is made), `ship --sync` (the rebase)
-and `audit`. `git worktree remove` is always given `--force` — without it git checks the worktree is
-clean by running `git status` through the worktree's `.git` — after 5w's own checks (below).
-A main git directory holding a `commondir` file, which has git read another repository's config, is
-refused, and so is a checkout whose git directory is not its own `.git` (`--separate-git-dir`, or a
-submodule's checkout): git takes the main work tree to be that directory's parent. Where 5w runs for
-a caller you do not trust with your account (an agent let out of its sandbox for this one command),
-keep an allowlist in `~/.config/5w/repos` (`$XDG_CONFIG_HOME/5w/repos` where that is set): one
-repository a line, absolute or under `~/` (`~` alone is the home directory), `#` for comments. While
-the file exists 5w runs only in the repositories it names, and refuses any other in one line naming
-the file — so a `.git` planted in a directory the caller runs it from, or a gitfile naming one, is
-refused rather than used. Without the file every repository is allowed, as before. Write it by hand:
-no 5w command writes it, `init` included.
+swap in the instant between that check and git's own start is not caught. A submodule 5w inspects is
+read through the git directory git keeps for it under its worktree's (`modules/<name>`), never the
+one its `.git` names. The kept directory is only as safe as the worktree's git directory around it,
+which the caller must not be able to write (below). Git itself still opens a submodule through its
+`.git` when a merge meets one, so: `merge-tree` runs without a work tree (git then uses
+`modules/<name>`); `ship --sync` refuses to rebase while a checked-out submodule's `.git` is
+anything but a gitfile naming that directory (move the submodule's directory out of the worktree
+whole and leave an empty one, as the refusal says: git run inside such a `.git` obeys the config in
+it); and no git call fetches missing objects on its own (`GIT_NO_LAZY_FETCH`), which is what a
+repository set up as a partial clone would run a command for. In a partial clone of your own
+repository, commands that need objects git has not fetched fail until you fetch them
+(`git backfill`, or `git fetch --refetch` without a filter): `wt new` and `wt add` (the checkout,
+refused before a worktree is made), `ship --sync` (the rebase) and `audit`. `git worktree remove` is
+always given `--force` — without it git checks the worktree is clean by running `git status` through
+the worktree's `.git` — after 5w's own checks (below). A main git directory holding a `commondir`
+file, which has git read another repository's config, is refused, and so is a checkout whose git
+directory is not its own `.git` (`--separate-git-dir`, or a submodule's checkout): git takes the
+main work tree to be that directory's parent. Where 5w runs for a caller you do not trust with your
+account (an agent let out of its sandbox for this one command), keep an allowlist in
+`~/.config/5w/repos` (`$XDG_CONFIG_HOME/5w/repos` where that is set): one repository a line,
+absolute or under `~/` (`~` alone is the home directory), `#` for comments. While the file exists 5w
+runs only in the repositories it names, and refuses any other in one line naming the file — so a
+`.git` planted in a directory the caller runs it from, or a gitfile naming one, is refused rather
+than used. Without the file every repository is allowed, as before. Write it by hand: no 5w command
+writes it, `init` included.
 
 An entry is a checkout's root directory (`<root>/.git` is read as `<root>`, so older lists that
 name the git directory keep working), and it admits that checkout's `.git` only while `.git` is a
@@ -110,11 +112,12 @@ wherever `vendor/n` leads now ("passes through"), as does one that enters `<root
 territory is its root, each worktree its `.git` records, `$FIVEW_WT_ROOT` and the default
 `../<repo>-wt`, each both as written and as real path: a directory of the caller's that is swapped
 for a symlink claims where it leads, and can have an entry there refused. Every entry claims its
-territory, whether or not it admits anything itself. One written inside another's checkout is reached through directories the
-caller writes, so a caller who swaps it for a symlink can have your other entries refused wherever
-it leads: list that repository's real path instead, if that is outside every listed checkout.
-Removing the line, or the caller removing what it names, drops its claim too, and an entry inside
-where it led is then admitted: take such an entry off the list with it.
+territory, whether or not it admits anything itself. One written inside another's checkout is
+reached through directories the caller writes, so a caller who swaps it for a symlink can have your
+other entries refused wherever it leads: list that repository's real path instead, if that is
+outside every listed checkout. Removing the line, or the caller removing what it names, drops its
+claim too, and an entry inside where it led is then admitted: take such an entry off the list with
+it.
 
 **A territory that 5w cannot read refuses every other entry.** When it cannot look for
 `<root>/.git`, read the worktree records there, or follow a path of the territory, for any reason
@@ -124,13 +127,14 @@ the owner makes the path readable or takes that root off the list; the refusal n
 the path, and `5w pending` prints it for each entry. The repository itself still runs if its own
 `.git` can be read. So a caller can switch 5w off for the whole list with one `chmod 000` of its
 checkout, and with it every `git commit` in a listed repository that has the pre-commit hook (and
-every push to one with the pre-receive hook), as the hook runs 5w; and so does a sandbox that shows another listed repository as an unreadable directory
-rather than an empty or missing one. A listed repository that is gone (removed, or on a disk not
-mounted, its mount point empty) refuses no other: only its written path, and the default root beside
-it, are claimed then, not its worktrees elsewhere, so take an entry inside one of those off the list
-with it. A record whose directory is gone claims its written path only. A record itself lasts until `git
-worktree prune` (or `git gc`, months later) drops it, which a caller brings about by deleting the
-`.git` file in its worktree: list nothing in, or through, a worktree.
+every push to one with the pre-receive hook), as the hook runs 5w; and so does a sandbox that shows
+another listed repository as an unreadable directory rather than an empty or missing one. A listed
+repository that is gone (removed, or on a disk not mounted, its mount point empty) refuses no other:
+only its written path, and the default root beside it, are claimed then, not its worktrees
+elsewhere, so take an entry inside one of those off the list with it. A record whose directory is
+gone claims its written path only. A record itself lasts until `git worktree prune` (or `git gc`,
+months later) drops it, which a caller brings about by deleting the `.git` file in its worktree:
+list nothing in, or through, a worktree.
 
 **Listing `~`** (a dotfiles
 repository) makes everything under your home directory its territory, so every other entry there is
@@ -264,8 +268,9 @@ Without the allowlist the install runs as before, wherever 5w does.
 | `submitted:` `reviewed:` | the commits submit and accept saw, as full shas (text output shows 12 digits, `--json` all); `accept` and `ship` check them |
 
 A decision answered in part is closed with what was decided, and the open part is filed as a new row
-`from:#n` the closed one, rather than held in a partial state. `from:` is the link: `5w add <text> from:#n`
-or `5w set <id> from #n` (`-` clears it); lint checks the id is in the queue or the archive.
+`from:#n` the closed one, rather than held in a partial state. `from:` is the link:
+`5w add <text> from:#n` or `5w set <id> from #n` (`-` clears it); lint checks the id is in the queue
+or the archive.
 
 **Splitting a task.** A task too big for one review is split into rows, not into a row that stays open
 over its pieces. Each piece is `from:#n` the original, so `show` traces the split, and `needs:` only
@@ -281,11 +286,12 @@ and reports what is left, or asks with `5w ask` when it cannot tell where to cut
 complexity level (`!1`–`!4`) follows the decisions in it, not its lines: a large mechanical change is
 a `!1`, and a small one that settles a design is not, since the level decides who is trusted to do it.
 
-**Asking the owner mid-task.** `5w ask <from-id> <text> [--rec <text>]` files the question on the first
-lane of kind `decision` in the config (refused with a line naming the fix if there is none), `from:#<from-id>`
-the task that raised it (and its `@area`, so area filters keep the question), the recommendation in the body. It is `add <text> >owner from:#n --body …` with
-the lane read from the config, so a worker need not know what the repository calls it. Work that waits
-on the answer says `needs:#<question>`: `blocked` lists it as blocked by the open row, and the owner's
+**Asking the owner mid-task.** `5w ask <from-id> <text> [--rec <text>]` files the question on the
+first lane of kind `decision` in the config (refused with a line naming the fix if there is none),
+`from:#<from-id>` the task that raised it (and its `@area`, so area filters keep the question), the
+recommendation in the body. It is `add <text> >owner from:#n --body …` with the lane read from the
+config, so a worker need not know what the repository calls it. Work that waits on the answer says
+`needs:#<question>`: `blocked` lists it as blocked by the open row, and the owner's
 `done <question> --decided <answer>` frees it and keeps the answer on the row.
 
 `[ ]` open · `[~]` submitted · `[x]` closed. A row out for review usually reads `[ ]`: submit and
@@ -417,8 +423,8 @@ refs/5w/review/14 ── submit ── reject ── submit ──┬── refs
 Each event is a commit whose message is a subject and then a line per field (`Review:`, `Task:`,
 `Branch:`, `At:`, who did the work, and last `Rework:`, read to the end), chained onto the event
 before it. A submit takes the submitted tip as a parent — the second where it chains onto an earlier
-event, the only one where it opens the chain — and that tip's tree as its own, so one push of the ref carries the
-work under review with it, and `git diff main refs/5w/review/14` is the change.
+event, the only one where it opens the chain — and that tip's tree as its own, so one push of the
+ref carries the work under review with it, and `git diff main refs/5w/review/14` is the change.
 
 **A submit can say who did the work**, so `5w audit` can compare acceptance and rework across agents
 and models:
@@ -469,9 +475,9 @@ git push origin refs/5w/review/14 faces/header
 5W never pushes, here as anywhere: `submit` and `reject` print the push rather than refusing for
 want of one. Fetching is set up for you — `init` and `update-files` give every remote that lacks it
 `+refs/5w/*:refs/5w/*`, once each and idempotently — and `doctor` names one added since, because in
-a clone that leaves `refs/5w/*` behind every submitted task reads open. It also reports a ref
-naming no row. A queue edited by hand, without the tool, keeps the old path: `[~]` in the file still means submitted, and `PROTOCOL.md`
-carries both.
+a clone that leaves `refs/5w/*` behind every submitted task reads open. It also reports a ref naming
+no row. A queue edited by hand, without the tool, keeps the old path: `[~]` in the file still means
+submitted, and `PROTOCOL.md` carries both.
 
 ## Accepting by rule
 
@@ -490,15 +496,15 @@ An accept is the owner's word. The owner can instead grant one rule, once, and l
 it and nobody else can write it; no variable moves it. 5w prints it and never installs it: root
 should not run a binary your sessions may be able to replace. Which session submitted and which
 reviewed comes from the environment variable `session_env` names, written by 5w to the directory
-`records` names (and only while the allowlist, `~/.config/5w/repos`, lists the repository), never from the review refs or the queue, which any session can write. Every session
-that ever submitted the task counts as its author. A rejected commit never lands by rule, nor
-does a branch that moved after its submit, nor one that holds commits submitted for another task:
-that task lands first. Run
-`5w reject` as a bare call too: a sandbox that hides the grant loses the record. A
-review is good for one landing, so what the owner undid stays undone: it takes a new commit, or a
-new task, and a new review. 5w then merges the branch into the trunk, checks
-the merge out under `records`, runs `check` there (`{dir}` is its path), and lands only the files
-that passed: new code on the trunk meanwhile refuses, queue commits do not.
+`records` names (and only while the allowlist, `~/.config/5w/repos`, lists the repository), never
+from the review refs or the queue, which any session can write. Every session that ever submitted
+the task counts as its author. A rejected commit never lands by rule, nor does a branch that moved
+after its submit, nor one that holds commits submitted for another task: that task lands first. Run
+`5w reject` as a bare call too: a sandbox that hides the grant loses the record. A review is good
+for one landing, so what the owner undid stays undone: it takes a new commit, or a new task, and a
+new review. 5w then merges the branch into the trunk, checks the merge out under `records`, runs
+`check` there (`{dir}` is its path), and lands only the files that passed: new code on the trunk
+meanwhile refuses, queue commits do not.
 
 **Three assumptions carry it.** Sessions run in a sandbox that cannot write `records`, and 5w runs
 outside it as a bare call, so its environment is the harness's. Without a sandbox a session can
@@ -521,43 +527,46 @@ and open decisions. Whoever can run it reads those titles, whichever repository 
 
 ## What the gate guarantees
 
-**Every queue change is its own commit on the trunk, and holds nothing else.** The edit is applied to
-the trunk's committed file and committed with plumbing — a private index, `commit-tree`, and a
+**Every queue change is its own commit on the trunk, and holds nothing else.** The edit is applied
+to the trunk's committed file and committed with plumbing — a private index, `commit-tree`, and a
 compare-and-swap `update-ref` — then mirrored into the trunk's checkout, wherever that is: its
-working file, and its index entry, on top of anything already staged there. A peer's uncommitted
-row stays uncommitted; it is never swept into your commit, never makes your command decline, and
-the next ordinary `git commit` in that checkout does not revert the queue. An edit whose committed
-row already reads so commits nothing but still mirrors into the checkout, fixing a stale working or
+working file, and its index entry, on top of anything already staged there. A peer's uncommitted row
+stays uncommitted; it is never swept into your commit, never makes your command decline, and the
+next ordinary `git commit` in that checkout does not revert the queue. An edit whose committed row
+already reads so commits nothing but still mirrors into the checkout, fixing a stale working or
 staged row (`checkout fixed: #1 matches main`), or moving a peer's staged row in both files
 (`checkout updated: #3`). Both working files are written aside (in the git dir, or beside the file
-where a rename from there is refused, as across bind mounts) before the commit and renamed into place after it, the archive first, so a moved row is never in neither: one that
-cannot be written (a directory in its place) refuses with nothing committed, and an archive in a
-directory the checkout lacks creates it. A queue or archive the trunk tracks as a symlink refuses
-every queue command, reads too (read through, a link shows whatever it points at), naming the git
-commands that put the file in its place, with the content the trunk tracks where the link leads
-(rows not committed there stay there). When that is not a queue, or no file the trunk tracks (one
-outside the checkout, in `.git` or ignored), they are instead a checkout of `TASKS.md` alone from
-before the first-parent commit that set the link, so a merge that took the link from a side branch
-restores the trunk's own rows; by hand when that commit's parent has no such file. Lint flags a commit
-that makes either a symlink or points one elsewhere: a retargeted link would aim
-queue writes at another file. A commit that turns such a link back into a file is linted against the
-file as the first-parent history last held it, not the link's empty reading, so a restore that drops
-rows is flagged. A link only the trunk checkout holds refuses too, naming where it points
-(rows edited through it live there) and the `rm` and `git checkout` that restore the file, and so
-does a symlinked directory on the way to either (`docs` when the archive is `docs/DONE.md`): nothing
-is committed or written through it. Every
-such fix is `git -C <checkout>` with absolute paths, so typed in a worktree it still lands in the
-trunk checkout; and `5w ci --branch` reports a queue or archive that is a
-symlink on the trunk rather than reading the link as an empty queue. A temporary file or private index a killed run left in the
-git dir (`5w-write-<pid>-<n>-<file>`, `5w-index-<pid>`) is removed by the next write, under the lock. If the checkout cannot take a change the trunk already has
-(its `index.lock` held, or its files read-only, as a sandbox mounts them), the edit has landed: it
-exits 0, since a caller that reads a failure repeats the edit and an `add` adds twice, and says on
-stderr which rows were committed and a fix. A commit that did not land still exits 1. The fix is one
-command for every commit the checkout missed so far, the same one `5w doctor` names: it applies the trunk's
-diff to the working files and index, each where it is behind. Where a working file is edited by hand a diff can meet the
-edit (and `git apply --3way` refuses a file that is not as the index has it), so the message names a write instead: any 5w edit made
-where the checkout can be written takes the missed rows in and keeps the hand edits; both index entries change in one `update-index`, so a failure leaves neither
-moved and that diff applies. Left so, the next write usually catches the checkout up first (`checkout caught up:
+where a rename from there is refused, as across bind mounts) before the commit and renamed into
+place after it, the archive first, so a moved row is never in neither: one that cannot be written (a
+directory in its place) refuses with nothing committed, and an archive in a directory the checkout
+lacks creates it. A queue or archive the trunk tracks as a symlink refuses every queue command,
+reads too (read through, a link shows whatever it points at), naming the git commands that put the
+file in its place, with the content the trunk tracks where the link leads (rows not committed there
+stay there). When that is not a queue, or no file the trunk tracks (one outside the checkout, in
+`.git` or ignored), they are instead a checkout of `TASKS.md` alone from before the first-parent
+commit that set the link, so a merge that took the link from a side branch restores the trunk's own
+rows; by hand when that commit's parent has no such file. Lint flags a commit that makes either a
+symlink or points one elsewhere: a retargeted link would aim queue writes at another file. A commit
+that turns such a link back into a file is linted against the file as the first-parent history last
+held it, not the link's empty reading, so a restore that drops rows is flagged. A link only the
+trunk checkout holds refuses too, naming where it points (rows edited through it live there) and the
+`rm` and `git checkout` that restore the file, and so does a symlinked directory on the way to
+either (`docs` when the archive is `docs/DONE.md`): nothing is committed or written through it.
+Every such fix is `git -C <checkout>` with absolute paths, so typed in a worktree it still lands in
+the trunk checkout; and `5w ci --branch` reports a queue or archive that is a symlink on the trunk
+rather than reading the link as an empty queue. A temporary file or private index a killed run left
+in the git dir (`5w-write-<pid>-<n>-<file>`, `5w-index-<pid>`) is removed by the next write, under
+the lock. If the checkout cannot take a change the trunk already has (its `index.lock` held, or its
+files read-only, as a sandbox mounts them), the edit has landed: it exits 0, since a caller that
+reads a failure repeats the edit and an `add` adds twice, and says on stderr which rows were
+committed and a fix. A commit that did not land still exits 1. The fix is one command for every
+commit the checkout missed so far, the same one `5w doctor` names: it applies the trunk's diff to
+the working files and index, each where it is behind. Where a working file is edited by hand a diff
+can meet the edit (and `git apply --3way` refuses a file that is not as the index has it), so the
+message names a write instead: any 5w edit made where the checkout can be written takes the missed
+rows in and keeps the hand edits; both index entries change in one `update-index`, so a failure
+leaves neither moved and that diff applies. Left so, the next write usually catches the checkout up
+first (`checkout caught up:
 #2`): where its index entries are, exactly, the files of a trunk commit since the marker's (with no marker, one of the last ten before the tip), the index takes the
 trunk's, and each working row changed since takes the trunk's version unless edited there by
 hand.
@@ -656,24 +665,25 @@ write a second line into the file.
 
 **Ship lands what was accepted.** `ship` compares the exact diff the branch adds now with the one it
 added at the reviewed commit — whitespace, modes and bytes included, only blob ids and hunk line
-numbers normalised away, and read with plumbing and every diff setting pinned, so a textconv
-driver, a `-diff` attribute, `diff.context` or `diff.ignoreSubmodules` cannot hide a change. Not
+numbers normalised away, and read with plumbing and every diff setting pinned, so a textconv driver,
+a `-diff` attribute, `diff.context` or `diff.ignoreSubmodules` cannot hide a change. Not
 `git patch-id`, which ignores whitespace and would pass an indentation change made after review. A
 line number gives way to a position among identical copies: how many copies of the hunk's lines (its
 context and removed lines) start above it in the file it applies to. In a file that holds the same
 lines twice, the reviewed hunk moved to the other copy is a different change, while a rebase that
 only shifts lines keeps it. The count is taken in each diff's own pre-image, so it pins the copy's
 number, not the block: when the trunk has since added a copy above, the change in the same-numbered
-copy — which may be the new one, where `git rebase` can put it — still reads as the reviewed one.
-A clean rebase passes. A commit added after review, or a rebase that changed the lines next to the
+copy — which may be the new one, where `git rebase` can put it — still reads as the reviewed one. A
+clean rebase passes. A commit added after review, or a rebase that changed the lines next to the
 change, does not: what lands is exactly what was read, so changed context is a fresh look. The look
 is one step — the refusal names the `git range-diff` to read and `accept <id> --at <branch>`, then
 ship. A refused `--sync` puts the branch back where it was, so its refusal names the rebased commit
 instead, and `ship --sync` after accepting it: a reviewed commit that is not on the branch is judged
-after the rebase, not before. The check runs before anything rewrites the branch, and again after the rebase. A
-stacked branch was reviewed on top of its parent; once the parent has landed, the change compared is
-what the branch added on top of the parent's reviewed commit — allowed only when that parent's
-branch is gone and the trunk holds the parent's version of every path the parent changed.
+after the rebase, not before. The check runs before anything rewrites the branch, and again after
+the rebase. A stacked branch was reviewed on top of its parent; once the parent has landed, the
+change compared is what the branch added on top of the parent's reviewed commit — allowed only when
+that parent's branch is gone and the trunk holds the parent's version of every path the parent
+changed.
 
 **With `gate_trunk`, code reaches the trunk only as a recorded landing of an accepted change.** What
 it proves is that each landing has an accepted row in the queue and matches that row's reviewed
@@ -802,22 +812,23 @@ is how a `reset --soft main` after main moved once deleted a row from the queue.
 accept's queue edit goes in its tree rather than in a commit after it: a task costs the trunk one
 commit, the `chore(tasks): add` that started it, and the landing is its close (#36, #136). A plain
 fast-forward cannot do this — it lands a commit that already exists, and a branch carries no queue
-changes — so `ship --ff` keeps the two, and so does a gated one (above). `5w lint` allows
-exactly this shape and no other mixture of queue and code: one row, open or submitted to
-`[x] via:review` with `reviewed:`, no other row touched, and nothing but the queue files different
-from the tree `reviewed:` names — so a close cannot ride in beside code that is not its branch's.
-And `reviewed:` has to be what the row's own review submitted (or that change rebased), read from
+changes — so `ship --ff` keeps the two, and so does a gated one (above). `5w lint` allows exactly
+this shape and no other mixture of queue and code: one row, open or submitted to `[x] via:review`
+with `reviewed:`, no other row touched, and nothing but the queue files different from the tree
+`reviewed:` names — so a close cannot ride in beside code that is not its branch's. And `reviewed:`
+has to be what the row's own review submitted (or that change rebased), read from
 `refs/5w/review/<id>` or the `refs/5w/log/<id>` ship ends it into: otherwise a row could close
 beside any commit with the right tree. The squash leaves the reviewed commit off the trunk, so a
 server's pre-receive (or a clone fetching only the trunk) can check the fold only with that log,
 which carries the reviewed commit too — after a rebase, the rebased commit the close records, on a
-`land` event ship writes before the review ends (#162). `ship` prints the push — `git push <remote>
-refs/5w/log/<id> && git push <remote> <trunk>`, with a `--` before a remote whose name starts with
-a dash, the log first, since a hook sees only refs already there — and a push without it is refused naming the ref. `<remote>` is the trunk's
-`branch.<trunk>.remote`, else `remote.pushDefault`, else the only remote with a url (a remote
-without one is never named); with none of those the hint is left out, here and on `submit`. Where `ship` cannot fold a close
-lint could check (a branch that landed under another task's change), it closes after the landing
-as before.
+`land` event ship writes before the review ends (#162). `ship` prints the push —
+`git push <remote> refs/5w/log/<id> && git push <remote> <trunk>`, with a `--` before a remote whose
+name starts with a dash, the log first, since a hook sees only refs already there — and a push
+without it is refused naming the ref. `<remote>` is the trunk's `branch.<trunk>.remote`, else
+`remote.pushDefault`, else the only remote with a url (a remote without one is never named); with
+none of those the hint is left out, here and on `submit`. Where `ship` cannot fold a close lint
+could check (a branch that landed under another task's change), it closes after the landing as
+before.
 
 **`--sync` replays only the branch's own commits.** A child of a parent that landed squashed — the
 default — or was rebased as it shipped, still holds the parent's old commits, which are not on the
@@ -847,37 +858,39 @@ the row itself otherwise — and `lint` still judges the hand path's transitions
 
 Hand edits are checked, not trusted:
 
-- **`5w lint`** compares the queue before and after — `--staged`, one commit, or a range — and judges
-  every row that changed by its transition: `[ ]→[~]` carries `branch:` and `submitted:`,
+- **`5w lint`** compares the queue before and after — `--staged`, one commit, or a range — and
+  judges every row that changed by its transition: `[ ]→[~]` carries `branch:` and `submitted:`,
   `[~]→[x]` carries `via:review` and `reviewed:`, a close carries its lane's `via:`, a reject its
-  `rework:`, and nothing else gains one. A `submitted:` or `reviewed:` written or changed is a full sha
-  (a 12-digit prefix passes only in a submit or accept commit, as releases through 0.1.3 wrote them);
-  a prefix is read only while it names exactly one commit, and one under 7 digits never. Closed rows are immutable except to reopen, reflow (`split`)
-  or archive, and an archived row moves back to the queue only unchanged, in a commit whose subject
-  names each (`chore(tasks): unarchive #4`, or several joined by `, `) and that changes no row — how
-  an archived row is reopened, which is what `reopen` of one names; no row is deleted, no id reused and none in both files; a queue edit is its own commit on the trunk. A
-  merge is judged by the tree it makes against its first parent (the trunk's side). A row it holds as
-  another parent does passes when the first parent left that row as at one of their merge bases (all
-  of them: a criss-cross history has several) — a feature merged into the trunk carries the trunk's
-  queue, the trunk merged into a feature brings rows the feature never touched. A row both sides
-  changed is a resolved conflict, merged field by field against a merge base: a field neither side
-  changed keeps the base's value, one a single side changed takes that side's, one both changed takes
-  either's. The result is then judged as a change from the parent whose state it keeps (the first
-  parent's when both), so a closed row gains no field and an open one no `via:`. Taking a row whole
-  from the side discards the trunk's edit and is refused — except a close, which wins over edits the
-  other side made while the row was open. The first parent's row whole always passes: it is no change
-  to the trunk, as `lint --staged` sees it. A merge
-  trusts what its sides' own commits did: a range lint judges those inside it, and a hand edit on a
-  side outside the linted range goes unseen. A row no parent holds is an add, judged as one — two clones that both added an id renumber one past
-  both sides' highest. Any other change (a row dropped, a row neither side changed edited in the
+  `rework:`, and nothing else gains one. A `submitted:` or `reviewed:` written or changed is a full
+  sha (a 12-digit prefix passes only in a submit or accept commit, as releases through 0.1.3 wrote
+  them); a prefix is read only while it names exactly one commit, and one under 7 digits never.
+  Closed rows are immutable except to reopen, reflow (`split`) or archive, and an archived row moves
+  back to the queue only unchanged, in a commit whose subject names each
+  (`chore(tasks): unarchive #4`, or several joined by `, `) and that changes no row — how an
+  archived row is reopened, which is what `reopen` of one names; no row is deleted, no id reused and
+  none in both files; a queue edit is its own commit on the trunk. A merge is judged by the tree it
+  makes against its first parent (the trunk's side). A row it holds as another parent does passes
+  when the first parent left that row as at one of their merge bases (all of them: a criss-cross
+  history has several) — a feature merged into the trunk carries the trunk's queue, the trunk merged
+  into a feature brings rows the feature never touched. A row both sides changed is a resolved
+  conflict, merged field by field against a merge base: a field neither side changed keeps the
+  base's value, one a single side changed takes that side's, one both changed takes either's. The
+  result is then judged as a change from the parent whose state it keeps (the first parent's when
+  both), so a closed row gains no field and an open one no `via:`. Taking a row whole from the side
+  discards the trunk's edit and is refused — except a close, which wins over edits the other side
+  made while the row was open. The first parent's row whole always passes: it is no change to the
+  trunk, as `lint --staged` sees it. A merge trusts what its sides' own commits did: a range lint
+  judges those inside it, and a hand edit on a side outside the linted range goes unseen. A row no
+  parent holds is an add, judged as one — two clones that both added an id renumber one past both
+  sides' highest. Any other change (a row dropped, a row neither side changed edited in the
   resolution) is judged against the first parent and flagged as a queue edit inside a merge.
-  `lint --staged` judges a merge being committed the same way, so the
-  pre-commit hook and a range lint in CI agree. A
-  single edit's subject (`chore(tasks): set #4 level 1`) names the only row its commit may change, and
-  a batch's names exactly the rows it changes; a line rewritten to read the same is no change. Every
-  commit `5w` itself makes passes it — a `reject` commit may gain `rework:` from any state, as
-  releases through 0.1.3 rejected unsubmitted tasks, and a `set` to the value a row has (which now
-  commits nothing, and says so, unless it moves the row to its lane's section or fixes the checkout's copy) may rewrite its row's line — and the test suite lints its own history.
+  `lint --staged` judges a merge being committed the same way, so the pre-commit hook and a range
+  lint in CI agree. A single edit's subject (`chore(tasks): set #4 level 1`) names the only row its
+  commit may change, and a batch's names exactly the rows it changes; a line rewritten to read the
+  same is no change. Every commit `5w` itself makes passes it — a `reject` commit may gain `rework:`
+  from any state, as releases through 0.1.3 rejected unsubmitted tasks, and a `set` to the value a
+  row has (which now commits nothing, and says so, unless it moves the row to its lane's section or
+  fixes the checkout's copy) may rewrite its row's line — and the test suite lints its own history.
 - **`5w hook install`** (also run by `5w wt setup`) adds a pre-commit hook running `5w lint --staged`.
   It judges a queue commit under the `.5w.toml` the trunk commits, as `ci` does — not the trunk
   checkout's working copy or the staged one, so an uncommitted lane edit does not let a close skip
@@ -998,16 +1011,16 @@ request's parent) would read as the branch's, so the example passes
 
 **Which branch is the trunk on a server.** `FIVEW_TRUNK`, else `git config 5w.trunk`, else the
 branch the bare repository's `HEAD` names (then `git-town.main-branch`, then `main`); `.5w.toml`'s
-`trunk` read from that branch has the last word, except over a pin (`FIVEW_TRUNK` or `5w.trunk`):
-a committed rename must not move the gate off the branch the server guards. A push to the pinned
-trunk whose `.5w.toml` names another trunk is refused, naming both and the pin to change
-(`FIVEW_TRUNK` when that is the pin, since `git config` cannot outrank it) — renaming the trunk on a
-server is its admin's step. `5w hook install pre-receive` records `5w.trunk` when it is unset or empty (a re-install too), from
-`FIVEW_TRUNK` when that is set, else from `HEAD` (a config that cannot be written is refused before
-the hook is written; a 5w hook that not everyone who can read it can run, which git ignores for those
-who cannot, is made executable again by the install) —
-set it by hand if the trunk is renamed. `HEAD` itself is no pin (a stale one would refuse every push):
-while `gate_trunk` is on and nothing pins the trunk, every push warns, naming `git config 5w.trunk
+`trunk` read from that branch has the last word, except over a pin (`FIVEW_TRUNK` or `5w.trunk`): a
+committed rename must not move the gate off the branch the server guards. A push to the pinned trunk
+whose `.5w.toml` names another trunk is refused, naming both and the pin to change (`FIVEW_TRUNK`
+when that is the pin, since `git config` cannot outrank it) — renaming the trunk on a server is its
+admin's step. `5w hook install pre-receive` records `5w.trunk` when it is unset or empty (a
+re-install too), from `FIVEW_TRUNK` when that is set, else from `HEAD` (a config that cannot be
+written is refused before the hook is written; a 5w hook that not everyone who can read it can run,
+which git ignores for those who cannot, is made executable again by the install) — set it by hand if
+the trunk is renamed. `HEAD` itself is no pin (a stale one would refuse every push): while
+`gate_trunk` is on and nothing pins the trunk, every push warns, naming `git config 5w.trunk
 <HEAD's branch>`, and a push to `HEAD`'s branch whose `.5w.toml` renames the trunk away from it is
 refused, landed or not. A server with branches but no
 branch of that name refuses every push to another branch, naming `git config 5w.trunk <name>`: a
@@ -1096,13 +1109,13 @@ A job maps its forge's events onto two generic transitions:
 The task is the one unclosed row naming the branch; `--task <id>` names one when no row does, and is
 refused when that row names another branch. Each event is the ordinary `submit` or `accept`, with
 every check. A submit writes `refs/5w/review/<id>` and names no agent or model, since the change
-request's text is its author's (a later `5w submit <id> --agent …` adds them); an accept commits to `refs/heads/<trunk>` and
-moves the review to `refs/5w/log/<id>`. So the job fetches the trunk as a local branch first (`git
-fetch origin +main:main`), fetches the review refs with it, and **pushes back itself** what the
-event wrote: 5w never pushes. The templates push a review ref the events created or moved before
-the trunk, since a server's pre-receive sees only refs already there, and an ended review (the log,
-and the live ref's deletion) in one `--atomic` push with the trunk, so a refused trunk leaves the
-review live rather than ended.
+request's text is its author's (a later `5w submit <id> --agent …` adds them); an accept commits to
+`refs/heads/<trunk>` and moves the review to `refs/5w/log/<id>`. So the job fetches the trunk as a
+local branch first (`git fetch origin +main:main`), fetches the review refs with it, and **pushes
+back itself** what the event wrote: 5w never pushes. The templates push a review ref the events
+created or moved before the trunk, since a server's pre-receive sees only refs already there, and an
+ended review (the log, and the live ref's deletion) in one `--atomic` push with the trunk, so a
+refused trunk leaves the review live rather than ended.
 
 ```bash
 5w init                            # sets +refs/5w/*:refs/5w/* on every remote that lacks it
@@ -1233,8 +1246,9 @@ The queue is read by agents, so every read is priced in tokens.
   into a title and an indented body, by `add` and, for existing rows, by `5w split`. Both refuse a
   text whose split would leave a word in the title that reads as a field (`needs:#9;` cut at its
   `;`); `split` lets one through where the row's own field of that kind follows it, and when it
-  refuses a row it splits none. Lists print titles; `show`, `next` and `delegate` print bodies.
-  `5w set <id> body <text|->` rewrites one whole — `-` reads stdin as `add --body` does — in a commit like any other re-field,
+  refuses an open row it splits none. A closed row it would refuse, `split --all` names and leaves
+  long. Lists print titles; `show`, `next` and `delegate` print bodies. `5w set <id> body <text|->`
+  rewrites one whole — `-` reads stdin as `add --body` does — in a commit like any other re-field,
   refusing a closed row. `5w set <id> body --append <text|->` adds lines after the body the row has,
   so adding a sentence needs no read of it first: an agent that read a body with `show --json`,
   rebuilt it in the shell and wrote it back once got an empty value from a failed read and wiped the
@@ -1245,19 +1259,18 @@ The queue is read by agents, so every read is priced in tokens.
   body; `--clear` on a row with none commits nothing, as setting any field to what it already says
   does. A body whose whole text is `--clear` or `--append` comes from stdin, and a word past a
   form's one value is refused rather than dropped: quote a value that has spaces. Inside `5w batch`,
-  which is itself reading stdin, every `-` spelling (`add --body -`, `set <id> body -`, `set <id>
-  body --append -`) is refused while the batch is still being read: give the text inline there.
-  While a title is still over `title_max` it refuses and names `split`, whose job the tail of that
-  title is: otherwise the two would disagree about where the title ends, and `split` would prepend
-  the old tail to the body that replaced it.
+  which is itself reading stdin, every `-` spelling (`add --body -`, `set <id> body -`,
+  `set <id> body --append -`) is refused while the batch is still being read: give the text inline
+  there. While a title is still over `title_max` it refuses and names `split`, whose job the tail of
+  that title is: otherwise the two would disagree about where the title ends, and `split` would
+  prepend the old tail to the body that replaced it.
 - **Output is compact off a terminal**, or with `FIVEW_AGENT=1`: one line per task
   (`#14 !3 @faces title + [branch] >lane — note`, `+` marking a body; a title still over `title_max`
-  ends `…(+53 chars: 5w show 14)`), no headers, one-line
-  refusals naming the fix (a usage mistake points at `5w <cmd> --help` rather than printing the
-  usage; git's own stderr is folded onto the line). `FIVEW_AGENT=0` or `--full` gives the human layout. `ready`'s summary
-  line ends with the next step (`→ 5w delegate 14`) and `review` closes with the one that lands and
-  closes the first submitted row, `→ 5w ship faces/header` (`→ 5w accept 14` for a row with no
-  branch to ship), as
+  ends `…(+53 chars: 5w show 14)`), no headers, one-line refusals naming the fix (a usage mistake
+  points at `5w <cmd> --help` rather than printing the usage; git's own stderr is folded onto the
+  line). `FIVEW_AGENT=0` or `--full` gives the human layout. `ready`'s summary line ends with the
+  next step (`→ 5w delegate 14`) and `review` closes with the one that lands and closes the first
+  submitted row, `→ 5w ship faces/header` (`→ 5w accept 14` for a row with no branch to ship), as
   `next` does; `--json` and `--ids` carry no hint.
 - **What a terminal acts on is printed escaped.** A path, a branch name, a title or a config value
   may be anyone's, so every message, on stdout and stderr, writes a control character in one as
@@ -1285,9 +1298,9 @@ The queue is read by agents, so every read is priced in tokens.
   not ignored: an agent that invents a flag learns so, instead of trusting output the flag never
   shaped. So are `wt`, `report`, `init` and `lint` (`unknown flag --x for wt ls (5w wt ls --help)`;
   `lint` also refuses `-x`, a second argument and a revision that is not a commit, such as `^HEAD`,
-  since it takes one of `--staged`, `<rev>` or a range;
-  `wt` and `report` subcommands print their usage for `--help`). `done`'s flags are the lanes' close words; text (`reject`'s reason, `--body`) may still
-  start with `--`.
+  since it takes one of `--staged`, `<rev>` or a range; `wt` and `report` subcommands print their
+  usage for `--help`). `done`'s flags are the lanes' close words; text (`reject`'s reason, `--body`)
+  may still start with `--`.
 - **Colour only for a person:** styling is off when stdout is not a terminal, under `NO_COLOR` or
   `TERM=dumb`, and with `--no-color`. That flag is global — any command, any position — except where
   it is text: a `--body`, `--expected` or `-m` value, any value of a `ci` flag, `reject`'s reason
@@ -1295,27 +1308,27 @@ The queue is read by agents, so every read is priced in tokens.
   A refusal (`5w: <error>`) is red by the same rules, judged on stderr: coloured only when stderr is
   a terminal, byte-identical otherwise.
 - **The brief is the worker's only document.** `delegate` prints the task, the rework note, the
-  steps and the rules, and names the sections the text cites (`refs: client/FINDINGS.md #779`) so the
-  worker reads those rather than whole files. One grammar: a section counts only when marked,
+  steps and the rules, and names the sections the text cites (`refs: client/FINDINGS.md #779`) so
+  the worker reads those rather than whole files. One grammar: a section counts only when marked,
   `X.md §17`, `X.md#17`, `X.md #1183`, `X.md sect4` or `X.md R7` (several may follow one another); a
   bare number or a parenthesised size (`X.md (895 KB)`, `X.md 22`) cites the file alone. A section's
   id is the first token of a heading's text without its marker or trailing dot, so `§17`, `#17` and
   `17.` all match `## 17. Faces`, and `#1183` matches `## #1183 — …`; a dotted id (`17.2`) matches
   its own heading. The brief resolves each section against the doc — the task's worktree copy if
   there is one, else the checkout's (in a bare repository, here and wherever briefs and `doctor`
-  read a cited document: as the trunk's tip commits it) — and prints its heading and lines, `refs: PLAN.md §17 "17.
-  Faces" (lines 4410–4630)`; the text is there because lines drift. A section runs from its heading
-  to the line before the next heading of the same or a higher level, or the file's end, so §17
-  holds §17.1 and §17.2 stops at §17.3. Only ATX headings (`## 17. Faces`) outside code fences
-  count; setext (underlined) headings are not read. Headings sharing an id: the first wins, and the
-  range says so (`lines 12–30; 5 headings share §2`). A
-  section no heading has prints `PLAN.md §895 — no such section`, never a guess. `add` and `set <id>
-  body` warn on stderr, one line per such citation, and write the row anyway — a task may cite a
-  section it is about to write. `doctor` notes, never as problems, what open tasks' citations
-  resolve to: each cited section no heading has, each cited id several headings share (`#7 cites
-  FINDINGS.md §2, which 5 headings share (lines 4, 9, 14, …) — the brief takes the first`), and once
-  per doc a doc cited by section none of whose headings opens with an id. Ids nothing cites may
-  repeat — a doc may number subsections afresh under each parent — and how a doc numbers its
+  read a cited document: as the trunk's tip commits it) — and prints its heading and lines,
+  `refs: PLAN.md §17 "17. Faces" (lines 4410–4630)`; the text is there because lines drift. A
+  section runs from its heading to the line before the next heading of the same or a higher level,
+  or the file's end, so §17 holds §17.1 and §17.2 stops at §17.3. Only ATX headings (`## 17. Faces`)
+  outside code fences count; setext (underlined) headings are not read. Headings sharing an id: the
+  first wins, and the range says so (`lines 12–30; 5 headings share §2`). A section no heading has
+  prints `PLAN.md §895 — no such section`, never a guess. `add` and `set <id> body` warn on stderr,
+  one line per such citation, and write the row anyway — a task may cite a section it is about to
+  write. `doctor` notes, never as problems, what open tasks' citations resolve to: each cited
+  section no heading has, each cited id several headings share
+  (`#7 cites FINDINGS.md §2, which 5 headings share (lines 4, 9, 14, …) — the brief takes the first`),
+  and once per doc a doc cited by section none of whose headings opens with an id. Ids nothing cites
+  may repeat — a doc may number subsections afresh under each parent — and how a doc numbers its
   headings is not checked. `review` prints its checklist once, on `--checklist`.
 - **A document too big to cite whole becomes a directory.** A `delegate.context` or `area_docs`
   entry ending `/` (`context = ["plan/"]`, `area_docs = ["findings/"]`) cites, per task, the file
@@ -1323,19 +1336,21 @@ The queue is read by agents, so every read is priced in tokens.
   whole directory. The area is the key: a task that needs another section names its file in the body
   (`auth.md §3`), and the `refs:` line cites it inside the directory (`plan/auth.md §3`). `doctor`
   measures what an entry resolves to against `doc_max_kb`. Where to cut the prose is the project's
-  call; `5w` splits nothing. Docs resolve against the primary checkout (a bare repository: the trunk's tip), so a branch cut before the
-  split may lack a cited file: the brief then adds `rebase: <branch> lacks plan/faces.md — git
-  rebase main in its worktree first`. A brief cites nothing outside the checkout: a citation in a
-  task's text that is absolute, holds `..`, or leads out through a symlink is left out, and so is a
-  doc that is not there (a link to nothing too), so a brief never tells whether a path outside
-  exists; `doctor` notes a `delegate.context` entry left out so, in the same words either way. A
-  cited doc is resolved once and read at that path as a regular file of at most 32 MB, so a link
-  swapped in for the file meanwhile is not followed. The directories on the way are checked only in
-  that resolving: one swapped for a link during the run is still followed.
+  call; `5w` splits nothing. Docs resolve against the primary checkout (a bare repository: the
+  trunk's tip), so a branch cut before the split may lack a cited file: the brief then adds
+  `rebase: <branch> lacks plan/faces.md — git rebase main in its worktree first`. A brief cites
+  nothing outside the checkout: a citation in a task's text that is absolute, holds `..`, or leads
+  out through a symlink is left out, and so is a doc that is not there (a link to nothing too), so a
+  brief never tells whether a path outside exists; `doctor` notes a `delegate.context` entry left
+  out so, in the same words either way. A cited doc is resolved once and read at that path as a
+  regular file of at most 32 MB, so a link swapped in for the file meanwhile is not followed. The
+  directories on the way are checked only in that resolving: one swapped for a link during the run
+  is still followed.
 - **Help is per command.** `5w <command> --help` prints that command's entry from the listing (and
   the `filters`, `out` or `ids` line it refers to), not the whole listing; bare `5w --help` prints
   all of it, ending with a `docs` line linking this README on the web (the `repository` field in
-  `Cargo.toml`, so a fork's build links the fork). `wt`, `ship`, `lint`, `ci`, `report` and `audit` print their own usage.
+  `Cargo.toml`, so a fork's build links the fork). `wt`, `ship`, `lint`, `ci`, `report` and `audit`
+  print their own usage.
 
 ### Measuring output
 
@@ -1441,8 +1456,9 @@ ship that rebased. A section built on either would be wrong in both directions, 
 `require_task = true` is the enforcement.
 
 Durations are between commit times (the committer date) — a review event's on its ref, an accept's
-on the trunk: a task submitted a day after the work was finished is measured from the submit, and one
-submitted again at the same commit, to correct who did it, from the first of the two. Blocked time still running is measured to now.
+on the trunk: a task submitted a day after the work was finished is measured from the submit, and
+one submitted again at the same commit, to correct who did it, from the first of the two. Blocked
+time still running is measured to now.
 
 ## Worktrees
 
@@ -1501,62 +1517,64 @@ following a symlink: a link whose parent is a symlink or a file is skipped with 
 a link an earlier pattern made to that directory, and anything already at a link's own path, a
 symlink included, is left as it is, never followed.
 
-`wt rm` (and the removal at the end of `ship`, and `wt prune`) takes a worktree holding checked-out submodules, which
-git itself refuses to remove: it checks first, recursively into nested submodules (named `sub/inner`), that each submodule has no uncommitted or untracked
-files and no commit that no remote-tracking ref holds (the gitlink the branch records does not count,
-since the branch outlives the worktree), then removes each one's `.git`, drops the worktree's copy of their git
-directories and removes it. Each is read through the git directory git keeps for it under the
-worktree's (`modules/<name>`), never the one its own `.git` names, and not with `git submodule deinit`,
-which runs git inside each submodule wherever that `.git` points; a submodule whose history sits in a
-`.git` directory inside the worktree is not read at all. Otherwise it refuses in one line naming the submodule, with the links
-still in place; `wt prune` instead lists such a worktree as kept, naming the submodule, and removes
-the rest. `--force` discards both the files and those commits (they stay in the object store
-until git prunes them, but nothing names them), but never a checked-out submodule's history kept in a `.git` directory
-inside the worktree, which may exist nowhere else: that refusal, at any depth, says what to do. It
-prints no command, because a path in a checkout is chosen by whoever wrote it and shell text built
-from one is how a message becomes an attack; the owner acts by hand, after checking with `ls -ld`
-that the submodule's directory is a real directory and not a link. For a history in a `.git`
-directory: move the whole directory out of the worktree and leave an empty one in its place, after
-which `submit`, `ship` and a plain `wt rm` all work. For a `.git` gitfile with no git directory
-kept behind it: remove the directory (this discards its working files) and leave an empty one. 5w
-runs no git inside the submodule for any of this, whose config is the checkout writer's (so not
-`git submodule absorbgitdirs` nor `submodule update`). A path that runs through a symlink is named
-and never acted through. A submodule path or name that git itself would refuse (empty, absolute, or
-with an empty, `.`, `..` or `.git` component) in the index or in a commit being rebased stops
-`submit`, `ship`, `wt rm` and `wt prune` in one line, `--force` or not: the index is corrupt or
-hostile, so the worktree directory is for the owner to remove, or, if the entry is committed, the
-branch to be fixed. The same in `.gitmodules` is skipped, as git skips it, and a `.gitmodules` that
-is not a regular file is read as absent. Paths are read
-and matched as the bytes git gives, not as UTF-8, and printed escaped: anything but letters,
-digits and `._+,@=:/-` becomes `\xNN` (control characters, shell-special characters, Unicode
-bidirectional and zero-width characters), which stays inert if pasted into a shell. A directory
-with files in it where a submodule is not checked out (git's status does not look there) refuses a
-plain `wt rm`, `wt prune` and `ship` too, since removing the worktree would delete them; `--force`
-discards them like any uncommitted file. A repository nested in a worktree that git ignores — an
-embedded clone, a former submodule dropped from the index whose `.git` stayed — is found without git
-run inside it, and plain `wt rm`, `wt prune` and `ship` refuse, naming it and its way out: move it out
-of the worktree; or, for a former submodule whose commits git keeps in the worktree's own git
-directory, or elsewhere in the worktree, push them first, as they go with it; or, for a linked
-worktree, `git worktree move`. `wt rm --force` and `ship --discard-ignored` discard it with its commits, as they do any
-ignored file, and one in a `worktrees.disposable` directory is not asked about. Not found: a `.git`
-beside files the worktree tracks, a repository inside a submodule, one git cannot read, and, by
-`wt rm`, a bare one (`ship` and `wt prune` refuse its files as ignored). A gitfile over 1 MB, which git does not read, is refused unread before a rebase.
-Git's own status in a worktree is never asked to look inside a submodule either (it would run git wherever that `.git` points):
-`submit` and `ship` read each one as above, and refuse while one has uncommitted or untracked
-files, before anything lands — except one the repository asks git to ignore (`submodule.<name>.ignore`
-in its config or `.gitmodules`, else `diff.ignoreSubmodules`): `all` and `dirty` skip it, `untracked`
-skips its untracked files. `ship` also asks, before it lands, what the removal at its end will:
-the same refusals as `wt rm`, whatever the ignore setting. A locked worktree is refused before anything is touched, by `wt rm` and
-by `ship` before it lands (`git worktree unlock`). So is a directory in the worktree, or in its own git directory, whose entries cannot be removed
-(`chmod 555`) or that cannot be listed, empty or not: git would delete the files it can,
-then the worktree's admin directory, and stop with the branch left. `wt rm` and `ship` refuse naming the directory, and `wt prune` keeps the
-worktree; the walk follows no symlink, and looks inside an embedded repository's `.git` too, which goes with the worktree.
-So is a branch checked out in the primary
-worktree, which is not 5w's to remove: `ship` (`--force` and `--sync` too, and `--accepted` when it
-reaches that branch) refuses before anything lands or is rebased, naming the switch away
-and the `wt add` that let it ship.
-A worktree that only needs a submodule's files can
-skip the checkout: have `worktrees.install` export them, e.g.
+`wt rm` (and the removal at the end of `ship`, and `wt prune`) takes a worktree holding checked-out
+submodules, which git itself refuses to remove: it checks first, recursively into nested submodules
+(named `sub/inner`), that each submodule has no uncommitted or untracked files and no commit that no
+remote-tracking ref holds (the gitlink the branch records does not count, since the branch outlives
+the worktree), then removes each one's `.git`, drops the worktree's copy of their git directories
+and removes it. Each is read through the git directory git keeps for it under the worktree's
+(`modules/<name>`), never the one its own `.git` names, and not with `git submodule deinit`, which
+runs git inside each submodule wherever that `.git` points; a submodule whose history sits in a
+`.git` directory inside the worktree is not read at all. Otherwise it refuses in one line naming the
+submodule, with the links still in place; `wt prune` instead lists such a worktree as kept, naming
+the submodule, and removes the rest. `--force` discards both the files and those commits (they stay
+in the object store until git prunes them, but nothing names them), but never a checked-out
+submodule's history kept in a `.git` directory inside the worktree, which may exist nowhere else:
+that refusal, at any depth, says what to do. It prints no command, because a path in a checkout is
+chosen by whoever wrote it and shell text built from one is how a message becomes an attack; the
+owner acts by hand, after checking with `ls -ld` that the submodule's directory is a real directory
+and not a link. For a history in a `.git` directory: move the whole directory out of the worktree
+and leave an empty one in its place, after which `submit`, `ship` and a plain `wt rm` all work. For
+a `.git` gitfile with no git directory kept behind it: remove the directory (this discards its
+working files) and leave an empty one. 5w runs no git inside the submodule for any of this, whose
+config is the checkout writer's (so not `git submodule absorbgitdirs` nor `submodule update`). A
+path that runs through a symlink is named and never acted through. A submodule path or name that git
+itself would refuse (empty, absolute, or with an empty, `.`, `..` or `.git` component) in the index
+or in a commit being rebased stops `submit`, `ship`, `wt rm` and `wt prune` in one line, `--force`
+or not: the index is corrupt or hostile, so the worktree directory is for the owner to remove, or,
+if the entry is committed, the branch to be fixed. The same in `.gitmodules` is skipped, as git
+skips it, and a `.gitmodules` that is not a regular file is read as absent. Paths are read and
+matched as the bytes git gives, not as UTF-8, and printed escaped: anything but letters, digits and
+`._+,@=:/-` becomes `\xNN` (control characters, shell-special characters, Unicode bidirectional and
+zero-width characters), which stays inert if pasted into a shell. A directory with files in it where
+a submodule is not checked out (git's status does not look there) refuses a plain `wt rm`,
+`wt prune` and `ship` too, since removing the worktree would delete them; `--force` discards them
+like any uncommitted file. A repository nested in a worktree that git ignores — an embedded clone, a
+former submodule dropped from the index whose `.git` stayed — is found without git run inside it,
+and plain `wt rm`, `wt prune` and `ship` refuse, naming it and its way out: move it out of the
+worktree; or, for a former submodule whose commits git keeps in the worktree's own git directory, or
+elsewhere in the worktree, push them first, as they go with it; or, for a linked worktree,
+`git worktree move`. `wt rm --force` and `ship --discard-ignored` discard it with its commits, as
+they do any ignored file, and one in a `worktrees.disposable` directory is not asked about. Not
+found: a `.git` beside files the worktree tracks, a repository inside a submodule, one git cannot
+read, and, by `wt rm`, a bare one (`ship` and `wt prune` refuse its files as ignored). A gitfile
+over 1 MB, which git does not read, is refused unread before a rebase. Git's own status in a
+worktree is never asked to look inside a submodule either (it would run git wherever that `.git`
+points): `submit` and `ship` read each one as above, and refuse while one has uncommitted or
+untracked files, before anything lands — except one the repository asks git to ignore
+(`submodule.<name>.ignore` in its config or `.gitmodules`, else `diff.ignoreSubmodules`): `all` and
+`dirty` skip it, `untracked` skips its untracked files. `ship` also asks, before it lands, what the
+removal at its end will: the same refusals as `wt rm`, whatever the ignore setting. A locked
+worktree is refused before anything is touched, by `wt rm` and by `ship` before it lands
+(`git worktree unlock`). So is a directory in the worktree, or in its own git directory, whose
+entries cannot be removed (`chmod 555`) or that cannot be listed, empty or not: git would delete the
+files it can, then the worktree's admin directory, and stop with the branch left. `wt rm` and `ship`
+refuse naming the directory, and `wt prune` keeps the worktree; the walk follows no symlink, and
+looks inside an embedded repository's `.git` too, which goes with the worktree. So is a branch
+checked out in the primary worktree, which is not 5w's to remove: `ship` (`--force` and `--sync`
+too, and `--accepted` when it reaches that branch) refuses before anything lands or is rebased,
+naming the switch away and the `wt add` that let it ship. A worktree that only needs a submodule's
+files can skip the checkout: have `worktrees.install` export them, e.g.
 `git --git-dir=<common>/modules/<name> archive <sha> | tar -x -C <path>`.
 
 A worktree that a running agent's sandbox has mounted cannot be deleted until that agent ends:
@@ -1610,35 +1628,35 @@ cannot carry on without it: a worktree cannot be added or removed, nor a stale h
 each command that writes there, once it has read its arguments and made its own checks (a usage
 error or an ineligible branch is refused as such), asks whether it can write what it is about to
 need, and refuses in one line naming the path, and the command to run where it can be, before its
-first write. `wt new` and `wt add` need `.git/worktrees` and the worktree root; `wt rm`, `wt prune
---yes` for each branch it removes that has a worktree, and `ship` of a branch with its own worktree
-need, for that worktree, `.git/worktrees`, the worktree's own directory there, the worktree and the
-directory holding it, with no mount point at or under the worktree or its git directory (a sandbox
-mounts stub files at a project's root; a bind-mounted `target/` or `node_modules/` would be deleted
-through): the line names the mount to unmount, or to run where it is not mounted. A mount point
-is one now: `/proc/self/mountinfo` also lists mounts a later mount above them has hidden, and those
-are not, whether their path now names an ordinary directory or nothing at all. `wt prune` lists a
-branch whose worktree alone cannot be removed as kept, with why, and removes the rest; only
+first write. `wt new` and `wt add` need `.git/worktrees` and the worktree root; `wt rm`,
+`wt prune --yes` for each branch it removes that has a worktree, and `ship` of a branch with its own
+worktree need, for that worktree, `.git/worktrees`, the worktree's own directory there, the worktree
+and the directory holding it, with no mount point at or under the worktree or its git directory (a
+sandbox mounts stub files at a project's root; a bind-mounted `target/` or `node_modules/` would be
+deleted through): the line names the mount to unmount, or to run where it is not mounted. A mount
+point is one now: `/proc/self/mountinfo` also lists mounts a later mount above them has hidden, and
+those are not, whether their path now names an ordinary directory or nothing at all. `wt prune`
+lists a branch whose worktree alone cannot be removed as kept, with why, and removes the rest; only
 `.git/worktrees` refuses the whole run (a read-only mount over it makes each worktree's own
-directory there read-only too, and that is still the run's refusal, not each branch's). `wt prune
---yes` of branches with no worktree needs only refs, and is not refused. `ship --accepted` asks of each branch in turn,
-before it rebases or lands it: the branches before it have landed whole, worktree and branch gone,
-and the run stops there with that branch untouched. `update-files` needs the hook files in the
-repository it would rewrite, and their folder (one shared read-only from outside it is left with a
-note), `hook install` the same, `hook uninstall` the hooks directory; `wt setup` needs `.git/config` — a
-directory that takes the lock, no lock already there, and no mount point at the file, which git's
-rename cannot replace — and is refused before it installs the hook. A read-only `.git/config`
-alone refuses nothing else, as above. The probes write nothing: they ask the kernel whether the
-path is writable (`access`), and read the mount table. Without them those commands stopped halfway:
-a branch made with no worktree, so a retry said it already existed; a worktree stripped of its
-submodules and links, then kept; a branch landed and its worktree left.
+directory there read-only too, and that is still the run's refusal, not each branch's).
+`wt prune --yes` of branches with no worktree needs only refs, and is not refused. `ship --accepted`
+asks of each branch in turn, before it rebases or lands it: the branches before it have landed
+whole, worktree and branch gone, and the run stops there with that branch untouched. `update-files`
+needs the hook files in the repository it would rewrite, and their folder (one shared read-only from
+outside it is left with a note), `hook install` the same, `hook uninstall` the hooks directory;
+`wt setup` needs `.git/config` — a directory that takes the lock, no lock already there, and no
+mount point at the file, which git's rename cannot replace — and is refused before it installs the
+hook. A read-only `.git/config` alone refuses nothing else, as above. The probes write nothing: they
+ask the kernel whether the path is writable (`access`), and read the mount table. Without them those
+commands stopped halfway: a branch made with no worktree, so a retry said it already existed; a
+worktree stripped of its submodules and links, then kept; a branch landed and its worktree left.
 `wt new` makes the worktree root before the branch, and when `git worktree add` fails takes back the
 branch it made, with its git-town keys, so that a retry does not find it: only while the branch is
 where it was made and no worktree has it checked out (a record whose directory is gone, and that is
-not locked, is none). Git reports a failing `post-checkout` hook as
-its own failure once the worktree is whole; then both stay, and the refusal says so. When `ship`
-cannot delete the branch after landing, it suggests `git update-ref -d refs/heads/<branch> <tip>`
-(quoted for the shell), which deletes nothing if the branch has moved.
+not locked, is none). Git reports a failing `post-checkout` hook as its own failure once the
+worktree is whole; then both stay, and the refusal says so. When `ship` cannot delete the branch
+after landing, it suggests `git update-ref -d refs/heads/<branch> <tip>` (quoted for the shell),
+which deletes nothing if the branch has moved.
 
 `5w wt prune` lists the branches safe to drop, with their worktrees: no commits past the recorded
 parent (the trunk when none is recorded), no task in the queue or archive naming the branch — nor
@@ -1776,19 +1794,19 @@ itself). Diff and merge drivers and `textconv` are never reached: nothing here d
 ## Configuration
 
 `.5w.toml` at the repo root, read from the trunk. An edit takes effect for queue commands, `audit`,
-`ship`, the `wt` commands and the hook once it is committed on the trunk: until then they read the committed copy and say
-`.5w.toml on <trunk> has uncommitted edits; 5w reads the committed one — commit it first` —
-before the command changes anything (a queue write, a worktree, a link, the install command, a
-rebase), or at the end of one that changes nothing, or on a refusal's one line — and a lane only
-the edit names is refused as such. Every key is optional; see
-[templates/5w.toml](templates/5w.toml) for the defaults and
-[examples/ara.toml](examples/ara.toml) for a full configuration with an extra non-delegable lane
-that keeps its own section, a custom brief footer and a review checklist. A key given twice in the
-same table reads as its last, everywhere: the config, the version check, the gate, `self-update`
-and the CI install script; `update-files --pin` rewrites that last `requires` and drops the others.
-A string value that can become a ref, a path, a name or refusal text is one line: a control
-character in one (`trunk = "ma\nin"`) is refused, naming the key. Free text — `levels`,
-`lanes.<name>.note`, `delegate.conventions`, `delegate.footer`, `review.checklist` and
+`ship`, the `wt` commands and the hook once it is committed on the trunk: until then they read the
+committed copy and say
+`.5w.toml on <trunk> has uncommitted edits; 5w reads the committed one — commit it first` — before
+the command changes anything (a queue write, a worktree, a link, the install command, a rebase), or
+at the end of one that changes nothing, or on a refusal's one line — and a lane only the edit names
+is refused as such. Every key is optional; see [templates/5w.toml](templates/5w.toml) for the
+defaults and [examples/ara.toml](examples/ara.toml) for a full configuration with an extra
+non-delegable lane that keeps its own section, a custom brief footer and a review checklist. A key
+given twice in the same table reads as its last, everywhere: the config, the version check, the
+gate, `self-update` and the CI install script; `update-files --pin` rewrites that last `requires`
+and drops the others. A string value that can become a ref, a path, a name or refusal text is one
+line: a control character in one (`trunk = "ma\nin"`) is refused, naming the key. Free text —
+`levels`, `lanes.<name>.note`, `delegate.conventions`, `delegate.footer`, `review.checklist` and
 `worktrees.install` — may hold tabs and run to several lines. Where the committed trunk config is
 broken so, or names a queue, archive or trunk the table below refuses, the queue, ship and the gate
 read that key from the trunk's last config that gives it a value they take (else the default): a
@@ -1924,37 +1942,38 @@ this project's), so it needs stdin and stdout to be terminals, whoever runs 5w; 
 refused in one line naming `--print`. With no flag the browser opens only when stdout is a
 terminal, and the issue is filed only when you submit it there; otherwise the URL is printed.
 
-`report` saves a Markdown report under `.git/5w/reports/` with the environment (5w version and commit,
-OS, git) and the **last failure 5w recorded** — the exact command and message — so the reporter does not
-reconstruct it. A crash is recorded the same way and says how to report it. **Nothing is sent** until
-`send`: a report can quote task text or branch names from a private repository, so read it first.
-Briefs from `delegate` tell workers to use `report` when a refusal itself looks wrong. `report`
-refuses a `.git/5w` or `reports` that is a symlink, lists only plain files, and reads the failure
-record and each report without following a symlink in its place. The queue and archive, `init`'s
-and `update-files`' files, the lock, the failure record and the reports are never written through
-a symlink in the file's place either: those paths may be written by whoever runs 5w, which can run
-with more reach. Nor are the queue, the archive, `.5w.toml`, the links file and `PROTOCOL.md` read
-through one in the file's place: 5w would print what it read there (as rows, as `bad value`, as
-`no match for`), and that may be a file its caller cannot read. Each must be a regular file in real
-directories; a file the owner keeps elsewhere on purpose and links in is refused in one line naming
-the fix: for the queue or archive the `rm` and `git checkout` (or, for a link the trunk tracks, the
-git commands) above, for the others the link's `rm` and, where the trunk has the file, a `git
-checkout` of it from there — never a copy through the link, which would bring what it points at
-into the checkout. The directories on the way are checked once, before the read, so a directory
-swapped for a link during the run is still followed. A FIFO or device in place of
-any of them, the lock, or the failure record is refused before it is
-opened (`rm` it), rather than waited on, and in place of a missed-commit marker it is not opened either (the marker counts as unusable); only a swap in the instant between that check and the
-open can still make 5w wait. None is read past a size no honest one reaches: 32 MB for the queue,
-the archive and a doc a brief cites, 1 MB for `.5w.toml`, the links file and `PROTOCOL.md`, 16 MB
-for a report or the failure record; a larger one is refused. What an error quotes from them is escaped and cut short. The hooks follow the same rule wherever
-`core.hooksPath` puts them inside a checkout, a worktree or the git directory but not in its
-`hooks` (`.githooks`, `.husky`, `.git/5w`): `hook install` and `uninstall` refuse a symlink at the
-hook or on the way to it from the root, and `update-files` leaves such a hook as it is, which
-`doctor` notes. Which tree a path lies in is decided from the top down, resolving each folder on
-the way, so a path that reaches a checkout through a linked parent (a linked home or projects
-folder, `/tmp` on macOS, `~` under a linked `HOME`) is judged as that checkout. Only `<common git
-dir>/hooks`, or a `core.hooksPath` outside every checkout, is the repository owner's, and a hook
-there may be a link on purpose: it is written where the link points (the same through
+`report` saves a Markdown report under `.git/5w/reports/` with the environment (5w version and
+commit, OS, git) and the **last failure 5w recorded** — the exact command and message — so the
+reporter does not reconstruct it. A crash is recorded the same way and says how to report it.
+**Nothing is sent** until `send`: a report can quote task text or branch names from a private
+repository, so read it first. Briefs from `delegate` tell workers to use `report` when a refusal
+itself looks wrong. `report` refuses a `.git/5w` or `reports` that is a symlink, lists only plain
+files, and reads the failure record and each report without following a symlink in its place. The
+queue and archive, `init`'s and `update-files`' files, the lock, the failure record and the reports
+are never written through a symlink in the file's place either: those paths may be written by
+whoever runs 5w, which can run with more reach. Nor are the queue, the archive, `.5w.toml`, the
+links file and `PROTOCOL.md` read through one in the file's place: 5w would print what it read there
+(as rows, as `bad value`, as `no match for`), and that may be a file its caller cannot read. Each
+must be a regular file in real directories; a file the owner keeps elsewhere on purpose and links in
+is refused in one line naming the fix: for the queue or archive the `rm` and `git checkout` (or, for
+a link the trunk tracks, the git commands) above, for the others the link's `rm` and, where the
+trunk has the file, a `git checkout` of it from there — never a copy through the link, which would
+bring what it points at into the checkout. The directories on the way are checked once, before the
+read, so a directory swapped for a link during the run is still followed. A FIFO or device in place
+of any of them, the lock, or the failure record is refused before it is opened (`rm` it), rather
+than waited on, and in place of a missed-commit marker it is not opened either (the marker counts as
+unusable); only a swap in the instant between that check and the open can still make 5w wait. None
+is read past a size no honest one reaches: 32 MB for the queue, the archive and a doc a brief cites,
+1 MB for `.5w.toml`, the links file and `PROTOCOL.md`, 16 MB for a report or the failure record; a
+larger one is refused. What an error quotes from them is escaped and cut short. The hooks follow the
+same rule wherever `core.hooksPath` puts them inside a checkout, a worktree or the git directory but
+not in its `hooks` (`.githooks`, `.husky`, `.git/5w`): `hook install` and `uninstall` refuse a
+symlink at the hook or on the way to it from the root, and `update-files` leaves such a hook as it
+is, which `doctor` notes. Which tree a path lies in is decided from the top down, resolving each
+folder on the way, so a path that reaches a checkout through a linked parent (a linked home or
+projects folder, `/tmp` on macOS, `~` under a linked `HOME`) is judged as that checkout. Only
+`<common git dir>/hooks`, or a `core.hooksPath` outside every checkout, is the repository owner's,
+and a hook there may be a link on purpose: it is written where the link points (the same through
 `<link>/.git/hooks`).
 
 5w installs the hook where `core.hooksPath` leads from the primary checkout, whatever worktree you

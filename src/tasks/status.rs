@@ -183,7 +183,8 @@ fn branch_of(q: &Q, t: &Task, wts: &[git::Worktree]) -> Option<Branch> {
             Some(git::Recorded::Commit(c)) if git::is_ancestor(p, &c, &tip) => {
                 Review::Submitted(count(&c, &tip))
             }
-            Some(git::Recorded::Ambiguous | git::Recorded::Invalid) => Review::Unclear,
+            // Nor does a hand-written row that records no commit.
+            None | Some(git::Recorded::Ambiguous | git::Recorded::Invalid) => Review::Unclear,
             _ => Review::Submitted(None),
         },
         (_, Some(_), _) => Review::Rejected,

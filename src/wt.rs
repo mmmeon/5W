@@ -359,18 +359,34 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
             ));
         }
         restore_lineage(repo, &branch, &before);
-        // Git names what clears a record at the new path, not one elsewhere.
-        let clear = records
-            .iter()
-            .filter(named)
-            .find(|w| !here(&w.path) && w.path.symlink_metadata().is_err())
-            .map(|w| {
-                format!(
-                    "; nothing is there: `git worktree remove {}` drops the record",
-                    shell_path(&w.path)
-                )
-            });
-        return Err(e + &clear.unwrap_or_default());
+        // Git names what clears a record at the new path, not one elsewhere, nor a
+        // symlink to nothing: it calls that a path that exists.
+        let link = |at: &Path| at.symlink_metadata().is_ok() && nothing_at(at);
+        let then = |w: &git::Worktree| match w.locked {
+            true => drop_record(w),
+            false => format!("then {}", drop_record(w)),
+        };
+        let clear = if link(&dir) {
+            let record = records.iter().find(|w| here(&w.path));
+            let more = record.map(|w| format!(", {}", then(w)));
+            format!(
+                "; it is a symlink to nothing: `rm {}`{}",
+                shell_path(&dir),
+                more.unwrap_or_default()
+            )
+        } else if let Some(w) = records.iter().filter(named).find(|w| !here(&w.path)) {
+            match link(&w.path) {
+                true => format!(
+                    "; only a symlink to nothing is there: `rm {}`, {}",
+                    shell_path(&w.path),
+                    then(w)
+                ),
+                false => format!("; nothing is there: {}", drop_record(w)),
+            }
+        } else {
+            String::new()
+        };
+        return Err(e + &clear);
     }
     link(repo, &dir)?;
     if seen.iter().any(|s| s == "--install") {
@@ -390,14 +406,37 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     Ok(())
 }
 
+/// What drops the record `w` of a worktree that is not at its path, or keeps it. That
+/// record alone: `git worktree prune` would drop every other stale one, with the
+/// commits only a moved worktree's HEAD holds.
+fn drop_record(w: &git::Worktree) -> String {
+    let of = match &w.branch {
+        Some(b) => format!("{}'s worktree", git::esc_text(b)),
+        None => "a worktree on no branch, with any commit only it holds".to_string(),
+    };
+    let moved = "if it was moved, `git worktree repair <its new path>` keeps it";
+    match w.locked {
+        true => {
+            format!("and the record of {of} there is locked, as for a disk that is away: {moved}")
+        }
+        false => format!(
+            "`git worktree remove {}` drops the record of {of}, or {moved}",
+            shell_path(&w.path)
+        ),
+    }
+}
+
 /// Whether `w` is only a record: git would prune it, and nothing is at its path but
 /// perhaps a symlink to nothing. Locked, it may be on a disk that is away.
 fn dead(w: &git::Worktree) -> bool {
-    // Not `exists()`: a path 5w may not search is not one with nothing at it. Git's
-    // word too, as a path that is not UTF-8 is not the one read here.
-    w.held
-        && !w.locked
-        && matches!(fs::metadata(&w.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    // Git's word too, as a path that is not UTF-8 is not the one read here.
+    w.held && !w.locked && nothing_at(&w.path)
+}
+
+/// Whether `at` leads to nothing. Not `!exists()`: a path 5w may not search is not
+/// one with nothing at it.
+fn nothing_at(at: &Path) -> bool {
+    matches!(fs::metadata(at), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// What adding a worktree writes: git's directory for it under `.git/worktrees`, and

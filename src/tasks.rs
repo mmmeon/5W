@@ -1866,9 +1866,9 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::git::inner_entry_notes(&repo.wt_root_named().0));
     notes.extend(crate::writable::open_worktree_notes(&repo.common));
     notes.extend(crate::writable::config_lock_note(&repo.common));
-    notes.extend(skipped_doc_notes(&repo.cfg));
     // Nobody is briefed from a server, a bare repository with no worktree.
     if !repo.bare || git::has_linked_worktree(&repo.primary).unwrap_or(false) {
+        notes.extend(skipped_doc_notes(&repo.cfg));
         notes.extend(heavy_doc_notes(repo, &tasks));
         notes.extend(missing_context_notes(repo));
         notes.extend(section_notes(repo, &tasks));
@@ -3177,7 +3177,8 @@ fn archive(repo: &Repo) -> Res<()> {
 }
 
 /// Shorten over-long titles into title + body, in one commit: every one of them
-/// or, when a title cannot be split without making a field of its prose, none.
+/// or, when an open row's title cannot be split without making a field of its prose,
+/// none. A closed row of which that is true is named and left as it is.
 fn split(repo: &Repo, args: &[String]) -> Res<()> {
     let all = args.iter().any(|a| a == "--all");
     let max = repo.cfg.title_max;
@@ -3191,8 +3192,26 @@ fn split(repo: &Repo, args: &[String]) -> Res<()> {
         .filter(|t| (all || t.state != State::Done) && t.text.chars().count() > max)
         .map(|t| t.id)
         .collect();
+    // A closed row is not reworded, so one whose cut would read as a field is left
+    // long and named; it keeps no other row from being split.
+    let mut trial = queue::Doc::new(&repo.load()?);
+    let (mut left, mut ids) = (Vec::new(), ids);
+    ids.retain(|&id| {
+        let closed = q.tasks.iter().any(|t| t.id == id && t.state == State::Done);
+        if !closed || trial.block(id).is_none() {
+            return true;
+        }
+        let why = |_: State, w: &str| {
+            format!("#{id} is closed and stays long: split, its title would hold {w:?}, which reads as a field")
+        };
+        trial.split_title(id, max, why).map_err(|e| left.push(e)).is_ok()
+    });
+    for l in &left {
+        println!("  {l}");
+    }
     if ids.is_empty() {
-        println!("  no titles over {max} chars");
+        let other = if left.is_empty() { "" } else { "other " };
+        println!("  no {other}titles over {max} chars");
         return Ok(());
     }
     let msg = format!(
