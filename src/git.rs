@@ -2152,6 +2152,12 @@ fn copies_above(old: &[u8], hunks: &[(usize, usize, usize)]) -> Option<Vec<(usiz
 /// Each named object that exists, read in one call: its content when it is a
 /// blob, None when it is another kind of object.
 fn blobs(dir: &Path, names: &[String]) -> Res<HashMap<String, Option<Vec<u8>>>> {
+    let blob = |(name, (kind, text))| (name, (kind == "blob").then_some(text));
+    Ok(objects(dir, names)?.into_iter().map(blob).collect())
+}
+
+/// Each named object that exists, read in one call: its type and its content.
+fn objects(dir: &Path, names: &[String]) -> Res<HashMap<String, (String, Vec<u8>)>> {
     let mut found = HashMap::new();
     if names.is_empty() {
         return Ok(found);
@@ -2176,8 +2182,7 @@ fn blobs(dir: &Path, names: &[String]) -> Res<HashMap<String, Option<Vec<u8>>>> 
         if rest.len() < size + 1 {
             return Err(format!("git cat-file --batch: {name} cut short"));
         }
-        let content = (*kind == "blob").then(|| rest[..size].to_vec());
-        found.insert(name.to_string(), content);
+        found.insert(name.to_string(), (kind.to_string(), rest[..size].to_vec()));
         rest = &rest[size + 1..];
     }
     Ok(found)
@@ -3826,6 +3831,24 @@ pub fn subject_opt(dir: &Path, commit: &str) -> Option<String> {
         dir,
         &["log", "-1", "--format=%s", "--end-of-options", commit],
     )
+}
+
+/// The parents each of `commits` was written with, which a shallow clone's boundary
+/// hides from every walk.
+pub fn written_parents(dir: &Path, commits: &[String]) -> Res<HashMap<String, Vec<String>>> {
+    let parents = |text: &[u8]| {
+        String::from_utf8_lossy(text)
+            .lines()
+            // As git reads them: the lines right after `tree`, and no later one.
+            .skip(1)
+            .map_while(|l| l.strip_prefix("parent ").map(str::to_string))
+            .collect()
+    };
+    let found = objects(dir, commits)?;
+    Ok(found
+        .into_iter()
+        .map(|(name, (_, text))| (name, parents(&text)))
+        .collect())
 }
 
 /// Whether this clone's history is cut at a boundary.

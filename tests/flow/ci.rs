@@ -3406,6 +3406,20 @@ fn ci_events_submit_and_accept_a_change_request() {
     assert!(out.contains("#1 was rejected at"), "{out}");
     assert!(row(&ci).starts_with("- [ ] #1"));
     assert!(r.ok(&ci, &["show", "1"]).contains("no"));
+    // Nor where a shallow fetch left out the submit it answered (#261).
+    r.git(&ci, &["push", "-q", "origin", "refs/5w/review/1"]);
+    let cut = ci_clone(&r, &forge, "ci-cut");
+    r.git(&cut, &["update-ref", "-d", "refs/5w/review/1"]);
+    let url = format!("file://{fp}");
+    let one = "+refs/5w/review/1:refs/5w/review/1";
+    r.git(&cut, &["fetch", "-q", "--depth", "1", &url, one]);
+    let was = tip(&cut, "refs/5w/review/1");
+    let err = r.refuses(&cut, &submit);
+    assert!(
+        err.contains("#1 was rejected, and this shallow clone"),
+        "{err}"
+    );
+    assert_eq!(tip(&cut, "refs/5w/review/1"), was);
     // A new commit on the change request submits it again.
     r.commit_in(&wt, "f", "2\n");
     r.git(&r.main, &["push", "-q", fp, "a/x"]);

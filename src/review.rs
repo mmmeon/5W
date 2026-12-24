@@ -302,8 +302,16 @@ fn logged(rec: &str) -> Option<Logged<'_>> {
     Some((f.next()?, f.next()?, f.next()?, f.next()?))
 }
 
+/// The commit a chain ended at for want of a parent, and the `At:` of the event it
+/// holds, if it holds one.
+struct Root {
+    commit: String,
+    at: Option<String>,
+}
+
 /// The events of task `id` on the chain whose last commit is `tip`, newest first,
-/// and the commit the walk would have read next: `None` where the chain ended.
+/// the commit the walk would have read next (`None` where the chain ended), and the
+/// one it ended at if that has no parent, as in a shallow clone's oldest commits.
 /// `commits` is the first-parent line from `tip` down; one that is no event, a
 /// note, is passed over. The chain ends at the event that opened the review,
 /// whose one parent is the commit it submits (`record`; every later event has
@@ -316,8 +324,9 @@ fn walk<'a>(
     tip: &'a str,
     commits: impl Iterator<Item = Logged<'a>>,
     id: u64,
-) -> (Vec<Event>, Option<&'a str>) {
+) -> (Vec<Event>, Option<&'a str>, Option<Root>) {
     let mut out: Vec<Event> = Vec::new();
+    let mut root = None;
     let mut next = Some(tip);
     let mut lone = false;
     for (sha, parents, time, body) in commits {
@@ -330,6 +339,10 @@ fn walk<'a>(
             break;
         }
         next = parents.split(' ').next().filter(|p| !p.is_empty());
+        root = next.is_none().then(|| Root {
+            commit: sha.to_string(),
+            at: event.as_ref().and_then(|e| e.at.clone()),
+        });
         let Some(mut e) = event else {
             continue;
         };
@@ -344,10 +357,10 @@ fn walk<'a>(
         lone = single && matches!(e.kind, Kind::Submit | Kind::Land);
         out.push(e);
         if opens {
-            return (out, None);
+            return (out, None, None);
         }
     }
-    (out, next.filter(|_| !lone))
+    (out, next.filter(|_| !lone), root)
 }
 
 /// The events of `id` on the ref `name`, whose tip is `tip`, newest first.
@@ -364,7 +377,7 @@ fn chain(repo: &Repo, name: &str, tip: &str, id: u64, done: Option<&str>) -> Res
     // `git::review_log` is oldest first.
     let read = |not: &[&str]| {
         let text = git::review_log(p, name, not)?;
-        let (events, next) = walk(tip, text.split('\x01').rev().filter_map(logged), id);
+        let (events, next, _) = walk(tip, text.split('\x01').rev().filter_map(logged), id);
         Ok::<_, String>((events, next.is_some_and(|n| Some(n) != done)))
     };
     let not: Vec<&str> = trunk.as_deref().into_iter().chain(done).collect();
@@ -626,8 +639,9 @@ pub fn unfetched_remotes(repo: &Repo) -> Vec<String> {
 /// first: one walk of both namespaces, for `audit` and `ship`. Each ref's chain
 /// is read as `log` reads it, so a message on the submitted work is no event,
 /// and one the trunk cut short comes from a second walk without it. An error
-/// names the ref git could not read: short of it, a rejection may be missing.
-pub fn all_logs(repo: &Repo) -> Res<HashMap<u64, Vec<Event>>> {
+/// names the ref git could not read, or holds only the end of: short of it, a
+/// rejection may be missing.
+pub fn all_logs(repo: &Repo) -> Result<HashMap<u64, Vec<Event>>, Unread> {
     let p = &repo.primary;
     let trunk = format!("refs/heads/{}", repo.trunk);
     // A clone may hold the trunk only as `origin/<trunk>`.
@@ -647,6 +661,19 @@ pub fn all_logs(repo: &Repo) -> Res<HashMap<u64, Vec<Event>>> {
             }
         }
     }
+    let ends = |l: &RefLog| Some(l.root.as_ref()?.commit.clone());
+    let written = git::written_parents(p, &logs.iter().filter_map(ends).collect::<Vec<_>>());
+    let written = written.map_err(|e| unread(repo, None, &e))?;
+    if let Some(l) = logs.iter().find(|l| shallow_end(l, &written)) {
+        return Err(Unread {
+            what: format!(
+                "this clone is shallow and holds only the end of {}",
+                git::esc_text(&l.name)
+            ),
+            // Under `--refmap=` no configured refspec moves the local review refs.
+            fix: "fetch the rest (`git fetch --unshallow --no-tags --refmap= <remote> '+refs/5w/*:refs/restored/*'` leaves unpushed reviews as they are)",
+        });
+    }
     let mut out: HashMap<u64, Vec<Event>> = HashMap::new();
     for l in logs {
         out.entry(l.id).or_default().extend(l.events);
@@ -654,9 +681,29 @@ pub fn all_logs(repo: &Repo) -> Res<HashMap<u64, Vec<Event>>> {
     Ok(out)
 }
 
+/// Why the review logs were not read whole, and what mends that.
+pub struct Unread {
+    pub what: String,
+    pub fix: &'static str,
+}
+
+/// Whether a chain that ends at a commit without parents does so only because the
+/// clone is shallow there: as `written`, the commit names some. One that opens its
+/// review is the end all the same (`walk`).
+fn shallow_end(l: &RefLog, written: &HashMap<String, Vec<String>>) -> bool {
+    let Some(root) = &l.root else {
+        return false;
+    };
+    let Some(parents) = written.get(&root.commit) else {
+        return true;
+    };
+    let opens = |at: &String| parents.len() == 1 && parents[0].starts_with(&at.to_lowercase());
+    !parents.is_empty() && !root.at.as_ref().is_some_and(opens)
+}
+
 /// Why the review refs could not be read, naming the first that fails alone: git
 /// names a missing commit below a tip by its hash only.
-fn unread(repo: &Repo, not: Option<&str>, err: &str) -> String {
+fn unread(repo: &Repo, not: Option<&str>, err: &str) -> Unread {
     let p = &repo.primary;
     let not: Vec<&str> = not.into_iter().collect();
     let names = git::review_names(p).unwrap_or_default();
@@ -675,19 +722,24 @@ fn unread(repo: &Repo, not: Option<&str>, err: &str) -> String {
     };
     let why = err.lines().find_map(said).or(err.lines().next());
     let why = why.unwrap_or("").trim();
-    format!(
-        "cannot read {} ({})",
-        git::esc_text(name),
-        git::esc_text(why)
-    )
+    Unread {
+        what: format!(
+            "cannot read {} ({})",
+            git::esc_text(name),
+            git::esc_text(why)
+        ),
+        fix: "repair that ref (fetching over it drops a rejection not pushed yet)",
+    }
 }
 
 /// One review ref's events, oldest first, and whether its chain ran on to a commit
 /// that was not read.
 struct RefLog {
     id: u64,
+    name: String,
     events: Vec<Event>,
     cut: bool,
+    root: Option<Root>,
 }
 
 /// Each ref in `git::review_tips`' text, in its order, read from the commits in
@@ -716,7 +768,7 @@ fn logs_of(text: &str, tips: &str) -> Vec<RefLog> {
             continue;
         };
         let mut at = tip;
-        let (mut events, next) = walk(
+        let (mut events, next, root) = walk(
             tip,
             std::iter::from_fn(|| {
                 let c = commits.get(at)?;
@@ -727,7 +779,13 @@ fn logs_of(text: &str, tips: &str) -> Vec<RefLog> {
         );
         let cut = next.is_some_and(|n| !seen.contains(&(id, n)));
         events.reverse();
-        out.push(RefLog { id, events, cut });
+        out.push(RefLog {
+            id,
+            name: name.to_string(),
+            events,
+            cut,
+            root,
+        });
     }
     out
 }

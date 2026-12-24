@@ -647,7 +647,7 @@ fn replay(repo: &Repo, trunk_ref: &str, since: &Since) -> Res<(Found, HashMap<u6
     // `refs/5w/review/<id>`, with their own times (`review`). Latency is
     // measured from the last submit before the close that answered it.
     let reviews = crate::review::all_logs(repo).unwrap_or_else(|e| {
-        found.unread = Some(e);
+        found.unread = Some(e.what);
         HashMap::new()
     });
     // When each row closed: where the review before a reopen ended.
