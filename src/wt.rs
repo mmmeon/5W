@@ -951,6 +951,40 @@ pub struct Busy {
     pub op: &'static str,
 }
 
+/// Refuse to go on while one of `ops` (`rebase`, `bisect`) is at work on `branch` in
+/// any worktree: `then` is what to do once it is over. Moving the ref under a rebase
+/// keeps it from finishing (git writes it only where the rebase found it); a bisect
+/// writes none, but deleting the branch takes what it returns to.
+pub fn refuse_busy(repo: &Repo, branch: &str, ops: &[&str], then: &str) -> Res<()> {
+    let busy = busy_branches(repo)?;
+    let Some(Busy { dir, admin, op }) = busy.get(branch).filter(|b| ops.contains(&b.op)) else {
+        return Ok(());
+    };
+    let branch = git::esc_text(branch);
+    let at = git::esc_path(dir);
+    // Nothing can be finished in a directory that is gone, only pruned.
+    if !dir.exists() {
+        let unlock = match admin.join("locked").exists() {
+            true => format!("`git worktree unlock {}` then ", shell_path(dir)),
+            false => String::new(),
+        };
+        bail!(
+            "{branch} is mid-{op} in {at}, which is gone (if it was moved, git worktree repair <its new path> keeps the {op}); {unlock}`git worktree prune` to drop that {op}, then {then}"
+        );
+    }
+    let how = match *op {
+        "bisect" => "`git bisect reset`",
+        _ => "`git rebase --continue` or `git rebase --abort`",
+    };
+    // Its `.git` file alone can be written again; a prune would drop the
+    // operation and the commits made in it.
+    let repair = match *dir == repo.primary || dir.join(".git").exists() {
+        true => "",
+        false => "its .git file is gone: `git worktree repair`, then ",
+    };
+    bail!("{branch} is mid-{op} in {at}; {repair}finish or abort it there ({how}), then {then}");
+}
+
 /// Branches a rebase or bisect in any worktree is working on, those a
 /// `rebase --update-refs` is to rewrite at its end included. Their worktree shows
 /// detached meanwhile, or never held them, so they would otherwise look free.

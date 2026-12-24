@@ -429,35 +429,9 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // `worktree_of` does not see a branch mid-rebase or bisect (its worktree
     // shows detached), and landing it deletes the ref under the operation
     // (#220). A safety check: --force does not skip it.
-    if let Some(wt::Busy { dir, admin, op }) = wt::busy_branches(repo)?.get(&branch) {
-        let at = git::esc_path(dir);
-        // Nothing can be finished in a directory that is gone, only pruned.
-        if !dir.exists() {
-            let unlock = match admin.join("locked").exists() {
-                true => format!(
-                    "`git worktree unlock {}` then ",
-                    crate::util::shell_path(dir)
-                ),
-                false => String::new(),
-            };
-            bail!(
-                "{branch} is mid-{op} in {at}, which is gone (if it was moved, git worktree repair <its new path> keeps the {op}); {unlock}`git worktree prune` to drop that {op}, then ship again"
-            );
-        }
-        let how = match *op {
-            "bisect" => "`git bisect reset`",
-            _ => "`git rebase --continue` or `git rebase --abort`",
-        };
-        // Its `.git` file alone can be written again; a prune would drop the
-        // operation and the commits made in it.
-        let repair = match dir == p || dir.join(".git").exists() {
-            true => "",
-            false => "its .git file is gone: `git worktree repair`, then ",
-        };
-        bail!(
-            "{branch} is mid-{op} in {at}; {repair}finish or abort it there ({how}), then ship again"
-        );
-    }
+    wt::refuse_busy(repo, &branch, &["rebase", "bisect"], "ship again")?;
+    // Landing moves the trunk, which the end of its own rebase then refuses.
+    wt::refuse_busy(repo, trunk, &["rebase"], "ship again")?;
     let branch_wt = git::worktree_of(p, &branch)?;
     if let Some(w) = &branch_wt {
         // The primary worktree is not ours to remove: the ship would land, then
