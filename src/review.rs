@@ -293,42 +293,49 @@ fn tips(repo: &Repo) -> (HashMap<u64, Event>, Vec<u64>) {
     (out, silent)
 }
 
-/// The events of task `id` in `text` (`git::review_log`), newest first. Events
-/// chain first parent to first parent, and a commit among them that is none,
-/// a note, is passed over. The chain ends where it opened: at the commit its
-/// first submit submitted, below which lies the work, whose messages are the
-/// worker's and no events.
-fn chain(text: &str, id: u64) -> Vec<Event> {
-    walk(
-        text.split('\x01').rev().filter_map(|rec| {
-            let mut f = rec.trim_start_matches('\n').splitn(3, '\0');
-            Some((f.next()?, f.next()?, f.next()?))
-        }),
-        id,
-    )
+/// A commit on a review ref as `git::review_log` prints it: sha, parents, time
+/// and message.
+type Logged<'a> = (&'a str, &'a str, &'a str, &'a str);
+
+fn logged(rec: &str) -> Option<Logged<'_>> {
+    let mut f = rec.trim_start_matches('\n').splitn(4, '\0');
+    Some((f.next()?, f.next()?, f.next()?, f.next()?))
 }
 
-/// `chain` over commits already apart: sha, time and message, newest first.
-fn walk<'a>(commits: impl Iterator<Item = (&'a str, &'a str, &'a str)>, id: u64) -> Vec<Event> {
+/// The events of task `id` among `commits`, a first-parent line newest first; a
+/// commit among them that is no event, a note, is passed over. The line ends at
+/// the event that opened the review, whose one parent is the commit it submits
+/// (`record`; every later event has the one before it first): below lies the
+/// work, whose messages are the worker's and no events.
+fn walk<'a>(commits: impl Iterator<Item = Logged<'a>>, id: u64) -> Vec<Event> {
     let mut out: Vec<Event> = Vec::new();
     let mut tip = None;
-    for (sha, time, body) in commits {
+    for (sha, parents, time, body) in commits {
         let tip: &str = tip.get_or_insert(sha);
-        let work = out.last().and_then(|e| e.at.as_deref());
-        if work.is_some_and(|at| sha.starts_with(&at.to_ascii_lowercase())) {
-            break;
-        }
         let Ok(time) = time.parse::<i64>() else {
             continue;
         };
-        if let Some(mut e) = parse(sha, time, body).filter(|e| e.id == id) {
-            if out.is_empty() {
-                e.commit = tip.to_string();
-            }
-            out.push(e);
+        let Some(mut e) = parse(sha, time, body).filter(|e| e.id == id) else {
+            continue;
+        };
+        if out.is_empty() {
+            e.commit = tip.to_string();
+        }
+        let opens = e
+            .at
+            .as_ref()
+            .is_some_and(|at| !parents.contains(' ') && parents.starts_with(&at.to_lowercase()));
+        out.push(e);
+        if opens {
+            break;
         }
     }
     out
+}
+
+/// `walk` over `git::review_log`'s text, which is oldest first.
+fn chain(text: &str, id: u64) -> Vec<Event> {
+    walk(text.split('\x01').rev().filter_map(logged), id)
 }
 
 /// Every event on one task's ref, oldest first: the task's review history, and
@@ -596,23 +603,21 @@ pub fn unfetched_remotes(repo: &Repo) -> Vec<String> {
 pub fn all_logs(repo: &Repo) -> HashMap<u64, Vec<Event>> {
     let trunk = format!("refs/heads/{}", repo.trunk);
     let mut out: HashMap<u64, Vec<Event>> = HashMap::new();
+    // A clone may hold the trunk only as `origin/<trunk>`.
+    let not = git::rev(&repo.primary, &trunk).map(|_| trunk.as_str());
     let (Ok(text), Ok(tips)) = (
-        git::review_events(&repo.primary, &trunk),
+        git::review_events(&repo.primary, not),
         git::review_tips(&repo.primary),
     ) else {
         return out;
     };
-    let mut commits = HashMap::new();
-    for rec in text.split('\x01') {
-        let mut f = rec.trim_start_matches('\n').splitn(4, '\0');
-        if let (Some(sha), Some(parents), Some(time), Some(body)) =
-            (f.next(), f.next(), f.next(), f.next())
-        {
-            let parent = parents.split(' ').next().unwrap_or("");
-            commits.insert(sha, (parent, time, body));
-        }
-    }
-    // The finished rounds' refs sort first, and a live one may chain onto them.
+    let commits: HashMap<&str, Logged> = text
+        .split('\x01')
+        .filter_map(logged)
+        .map(|c| (c.0, c))
+        .collect();
+    // The finished rounds' refs sort first, and a live one of the same task may
+    // chain onto them.
     let mut seen = HashSet::new();
     for line in tips.lines() {
         let mut words = line.split_whitespace();
@@ -630,9 +635,9 @@ pub fn all_logs(repo: &Repo) -> HashMap<u64, Vec<Event>> {
         let mut at = tip;
         let mut events = walk(
             std::iter::from_fn(|| {
-                let (sha, (parent, time, body)) = commits.get_key_value(at)?;
-                at = parent;
-                seen.insert(*sha).then_some((*sha, *time, *body))
+                let c = commits.get(at)?;
+                at = c.1.split(' ').next().unwrap_or("");
+                seen.insert((id, c.0)).then_some(*c)
             }),
             id,
         );
