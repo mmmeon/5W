@@ -208,6 +208,129 @@ fn ship_refuses_before_landing_a_branch_whose_worktree_cannot_be_removed() {
     assert!(r.main.join("a").exists());
 }
 
+/// A worktree holding `sub/deep/f`, committed, whose `sub/deep` can be made read-only.
+fn worktree_with_a_subdirectory(name: &str) -> (Repo, std::path::PathBuf) {
+    let r = Repo::new(name);
+    // Committed on the trunk, so the branch holds nothing of its own to prune.
+    std::fs::create_dir_all(r.main.join("sub/deep")).unwrap();
+    r.commit_in(&r.main, "sub/deep/f", "f\n");
+    r.commit_in(&r.main, "top", "t\n");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let wt = r.wt("s/a");
+    (r, wt)
+}
+
+#[test]
+fn wt_rm_refuses_a_read_only_subdirectory_before_deleting_anything() {
+    let (r, wt) = worktree_with_a_subdirectory("rosubrm");
+    let ro = ReadOnly::new(wt.join("sub/deep"));
+    let err = r.refuses(&r.main, &["wt", "rm", "s/a"]);
+    assert!(
+        err.contains("sub/deep") && err.contains("cannot be written"),
+        "{err}"
+    );
+    assert!(wt.join("top").exists() && wt.join("sub/deep/f").exists());
+    assert!(r.git(&r.main, &["worktree", "list"]).contains("s/a"));
+    drop(ro);
+    r.ok(&r.main, &["wt", "rm", "s/a"]);
+    assert!(!wt.exists());
+}
+
+#[test]
+fn wt_prune_keeps_a_worktree_holding_a_read_only_subdirectory() {
+    let (r, wt) = worktree_with_a_subdirectory("rosubprune");
+    let ro = ReadOnly::new(wt.join("sub/deep"));
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(
+        out.contains("kept s/a") && out.contains("sub/deep") && out.contains("cannot be written"),
+        "{out}"
+    );
+    assert!(wt.join("top").exists() && wt.join("sub/deep/f").exists());
+    assert_ne!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
+    drop(ro);
+    r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(!wt.exists());
+}
+
+/// An embedded repository's own `.git` is deleted with the worktree: a read-only
+/// directory in it stops the removal as surely as one outside.
+#[test]
+fn wt_rm_refuses_a_read_only_directory_inside_an_embedded_repository() {
+    let (r, wt) = worktree_with_a_subdirectory("roemb");
+    let emb = wt.join("emb");
+    std::fs::create_dir_all(&emb).unwrap();
+    r.git(&emb, &["init", "-q", "-b", "main"]);
+    r.commit_in(&emb, "f", "f\n");
+    let ro = ReadOnly::new(emb.join(".git/objects"));
+    let err = r.refuses(&r.main, &["wt", "rm", "s/a", "--force"]);
+    assert!(err.contains("emb/.git/objects"), "{err}");
+    assert!(wt.join("top").exists() && emb.join("f").exists());
+    assert!(r.git(&r.main, &["worktree", "list"]).contains("s/a"));
+    drop(ro);
+    r.ok(&r.main, &["wt", "rm", "s/a", "--force"]);
+    assert!(!wt.exists());
+}
+
+/// An empty directory goes through its parent, so its mode does not matter; one
+/// that cannot be listed is refused, as what is in it is unknown.
+#[test]
+fn wt_rm_allows_an_empty_read_only_directory_and_refuses_an_unreadable_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let (r, wt) = worktree_with_a_subdirectory("roempty");
+    let empty = wt.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let unreadable = wt.join("sub/deep");
+    let ro = ReadOnly::new(unreadable.clone());
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o333)).unwrap();
+    let err = r.refuses(&r.main, &["wt", "rm", "s/a", "--force"]);
+    assert!(
+        err.contains("sub/deep cannot be read") && !err.contains("s-a/empty"),
+        "{err}"
+    );
+    assert!(wt.join("top").exists());
+    drop(ro);
+    r.ok(&r.main, &["wt", "rm", "s/a", "--force"]);
+    assert!(!wt.exists());
+}
+
+/// A dangling symlink where the worktree goes: `git worktree add` fails, and
+/// the branch `wt new` made for it goes too.
+#[test]
+fn wt_new_that_cannot_add_its_worktree_leaves_no_branch() {
+    let r = Repo::new("newnobranch");
+    let dir = r.root.join("wt/s-a");
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(r.root.join("nowhere"), &dir).unwrap();
+    let out = r.fails(&r.main, &["wt", "new", "s/a"]);
+    assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "", "{out}");
+    let config = std::fs::read_to_string(r.main.join(".git/config")).unwrap();
+    assert!(!config.contains("s/a"), "{config}");
+}
+
+/// A file where the worktree root goes: refused before the branch is made.
+#[test]
+fn wt_new_with_a_file_at_the_worktree_root_makes_no_branch() {
+    let r = Repo::new("newrootfile");
+    std::fs::write(r.root.join("wt"), "in the way\n").unwrap();
+    r.fails(&r.main, &["wt", "new", "s/a"]);
+    assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
+}
+
+/// A branch that was there before is never the one deleted.
+#[test]
+fn a_failed_wt_add_or_wt_new_never_deletes_a_branch_that_was_already_there() {
+    let r = Repo::new("addkeeps");
+    r.git(&r.main, &["branch", "s/a"]);
+    let tip = r.git(&r.main, &["rev-parse", "s/a"]);
+    let dir = r.root.join("wt/s-a");
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(r.root.join("nowhere"), &dir).unwrap();
+    r.fails(&r.main, &["wt", "add", "s/a"]);
+    r.fails(&r.main, &["wt", "new", "s/a"]);
+    assert_eq!(r.git(&r.main, &["rev-parse", "s/a"]), tip);
+}
+
 /// What would not touch a worktree is not refused: a branch with none needs only refs.
 #[test]
 fn wt_prune_removes_branches_without_a_worktree_when_git_worktrees_is_read_only() {

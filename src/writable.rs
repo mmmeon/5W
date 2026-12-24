@@ -33,6 +33,9 @@ pub enum Why {
     Locked(PathBuf),
     /// A mount point at or under what the removal deletes.
     Mounted(PathBuf),
+    /// A directory in the worktree a removal deletes that cannot be written, or
+    /// cannot be listed (`unwritable_dir`).
+    Inside(PathBuf),
 }
 
 impl Why {
@@ -50,6 +53,17 @@ impl Why {
                 m.display(),
                 command_line("umount", &[m.display().to_string()])
             ),
+            // The caller names it: escaped, and one shell word in the command.
+            Why::Inside(d) => {
+                let (p, can) = (git::esc_path(d), access_w(d));
+                let how = if can.is_ok() { "read" } else { "written" };
+                // A read-only filesystem answers EROFS, which no mode mends.
+                if can.is_err_and(|e| e.raw_os_error() == Some(EROFS)) {
+                    return format!("{p} cannot be written");
+                }
+                let fix = command_line("chmod", &["u+rwx".into(), d.display().to_string()]);
+                format!("{p} cannot be {how} (`{fix}` if its mode is the cause)")
+            }
         }
     }
 
@@ -57,7 +71,9 @@ impl Why {
     pub fn refusal(&self, rerun: &str) -> String {
         let clause = self.clause();
         match self {
-            Why::Unwritable(_) => format!("{clause}; run `{rerun}` where it can be"),
+            Why::Unwritable(_) | Why::Inside(_) => {
+                format!("{clause}; run `{rerun}` where it can be")
+            }
             Why::Locked(p) => format!(
                 "{clause}; run `{rerun}` once it is gone, or `{}` if it is stale (no git process and no sandboxed command running)",
                 command_line("rm", &[p.display().to_string()])
@@ -112,7 +128,8 @@ pub fn unwritable(repo: &Repo, parts: &[Part]) -> Option<Why> {
 
 /// What stops the removal of the worktree at `wt` that is its own, not the
 /// whole repository's (`.git/worktrees`): its directory, the one holding it,
-/// its own git directory, or a mount point at or under it or that directory.
+/// its own git directory, a mount point at or under it or that directory, or a
+/// directory in it that git could not empty.
 pub fn removal_blocker(wt: &Path) -> Option<Why> {
     // Git deletes the worktree's files, then its directory, then its own
     // directory under `.git/worktrees`.
@@ -125,7 +142,11 @@ pub fn removal_blocker(wt: &Path) -> Option<Why> {
     }
     let mut under = vec![wt];
     under.extend(own.as_deref());
-    mount_under(&under).map(Why::Mounted)
+    // Before the walk: a mount inside is refused as one, not walked.
+    if let Some(m) = mount_under(&under) {
+        return Some(Why::Mounted(m));
+    }
+    unwritable_dir(wt).map(Why::Inside)
 }
 
 /// `<common>/config.lock` when it is a plain file and no mount point: a lock
@@ -150,6 +171,33 @@ pub fn config_not_recorded(common: &Path, what: &str, cmd: &str) -> String {
             "{what} not recorded: .git/config could not be written; run `{cmd}` where it can be"
         ),
     }
+}
+
+/// The first directory at or under `dir` that git cannot empty: one with
+/// entries that cannot be written, or one that cannot be read, so its entries
+/// cannot be listed. That stops `git worktree remove` half done: it deletes the
+/// files it can, then fails, with the admin directory gone and the branch left.
+/// An empty directory is removed through its parent, so it is not reported.
+/// Symlinks are not followed; `.git` directories of embedded repositories are
+/// looked into, as they are deleted too.
+fn unwritable_dir(dir: &Path) -> Option<PathBuf> {
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let Ok(entries) = fs::read_dir(&d) else {
+            return Some(d);
+        };
+        let mut any = false;
+        for e in entries.flatten() {
+            any = true;
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                todo.push(e.path());
+            }
+        }
+        if any && !can_write(&d) {
+            return Some(d);
+        }
+    }
+    None
 }
 
 /// Refuse, in one line, when `parts` cannot all be changed: `rerun` is the
@@ -259,6 +307,8 @@ fn access_w(path: &Path) -> std::io::Result<()> {
         _ => Err(std::io::Error::last_os_error()),
     }
 }
+
+const EROFS: i32 = 30;
 
 fn can_write(path: &Path) -> bool {
     access_w(path).is_ok()

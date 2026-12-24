@@ -278,7 +278,10 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
     // `git town append`: that moves the current worktree onto the child.
     // The lineage is best-effort: where `.git/config` is read-only the branch and
     // worktree are still made, and a note names the command that records it.
+    // The root first: a branch made before it fails to exist would be left behind.
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     git::create_branch(&repo.primary, &branch, &parent)?;
+    let tip = git::rev(&repo.primary, &format!("refs/heads/{branch}"));
     let lineage = git::config_set(
         &repo.primary,
         &format!("git-town-branch.{branch}.parent"),
@@ -291,8 +294,19 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
             "feature",
         )
     });
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    git::worktree_add(&repo.primary, &dir, &branch)?;
+    if let Err(e) = git::worktree_add(&repo.primary, &dir, &branch) {
+        // Only the branch made above, and only while it is still where it was made.
+        if let Some(tip) = tip
+            && let Err(d) = git::delete_branch_at(&repo.primary, &branch, &tip)
+        {
+            return Err(format!(
+                "{e}; and the branch {branch} it made was not deleted ({d}): `git update-ref -d {}`",
+                crate::util::shell_word(&format!("refs/heads/{branch}"))
+            ));
+        }
+        git::config_remove_section(&repo.primary, &format!("git-town-branch.{branch}"));
+        return Err(e);
+    }
     link(repo, &dir)?;
     if seen.iter().any(|s| s == "--install") {
         install_or_note(repo, &dir)?;
