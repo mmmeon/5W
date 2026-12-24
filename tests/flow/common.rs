@@ -205,6 +205,7 @@ impl Repo {
 /// return `None`. The whole process group: 5w killed alone leaves the git it
 /// waits for, which can wait on a FIFO for ever, holding every file it
 /// inherited (#233: a lock that kept cargo off a machine for hours).
+/// The cost: Ctrl-C reaches the tests and not a 5w that hangs just then.
 pub fn within(secs: u64, c: &mut Command) -> Option<Output> {
     use std::os::unix::process::CommandExt;
     unsafe extern "C" {
@@ -216,7 +217,8 @@ pub fn within(secs: u64, c: &mut Command) -> Option<Output> {
         if std::time::Instant::now() > end {
             // SAFETY: a call with two integers; the group is `child`'s own, and
             // `child` is not waited for yet, so its id is not reused.
-            assert_eq!(unsafe { kill(-(child.id() as i32), 9) }, 0);
+            // The result says nothing: a group of zombies alone is an error on macOS.
+            unsafe { kill(-(child.id() as i32), 9) };
             let _ = child.wait();
             return None;
         }
