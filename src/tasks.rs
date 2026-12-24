@@ -1691,6 +1691,13 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
             review::ref_name(id)
         ));
     }
+    let open = |id: &u64| tasks.iter().any(|t| t.id == *id && t.state != State::Done);
+    for id in review::silent(repo).into_iter().filter(open) {
+        notes.push(format!(
+            "{} holds no review event, so #{id} reads open — `git log {0}` shows what is on it",
+            review::ref_name(id)
+        ));
+    }
     for remote in review::unfetched_remotes(repo) {
         notes.push(format!(
             "{remote} is not fetched for review refs, so submitted work reads open here — `git config --add remote.{remote}.fetch \"+refs/5w/*:refs/5w/*\"`"
