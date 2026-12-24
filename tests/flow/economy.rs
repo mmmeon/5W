@@ -42,9 +42,12 @@ fn over_long_text_becomes_title_and_body() {
 /// Over-long text for a hand-written row: the split cuts at the first `; `.
 const CUT_TAIL: &str = "then enough further words follow to push the whole line well past the title limit of one hundred and twenty characters";
 
-/// Write `rows` into the queue as a hand edit would, and commit them.
+/// Write `rows` into the queue's open section as a hand edit would, and commit them.
 fn commit_rows(r: &Repo, rows: &str) {
-    std::fs::write(r.main.join("TASKS.md"), format!("{}\n{rows}", r.tasks())).unwrap();
+    let queue = r.tasks();
+    assert!(queue.contains("## Done"), "{queue}");
+    let with = queue.replacen("## Done", &format!("{rows}\n## Done"), 1);
+    std::fs::write(r.main.join("TASKS.md"), with).unwrap();
     r.git(&r.main, &["commit", "--no-verify", "-qam", "rows by hand"]);
 }
 
@@ -112,7 +115,7 @@ fn split_passes_a_word_the_rows_own_field_follows() {
     commit_rows(
         &r,
         &format!(
-            "- [ ] #2 the blocker\n- [ ] #1 this one waits on needs:#99; {CUT_TAIL} @x !2 >agent needs:#2\n- [ ] #3 handed to >owner; {CUT_TAIL} >agent\n"
+            "- [ ] #2 the blocker\n- [ ] #1 this one waits on needs:#99; {CUT_TAIL} @x !2 >agent needs:#2\n- [ ] #3 this one is handed to >owner; {CUT_TAIL} >agent\n"
         ),
     );
     r.ok(&r.main, &["split"]);
@@ -122,7 +125,7 @@ fn split_passes_a_word_the_rows_own_field_follows() {
         "{t}"
     );
     assert!(
-        t.contains("- [ ] #3 handed to >owner >agent\n  then enough"),
+        t.contains("- [ ] #3 this one is handed to >owner >agent\n  then enough"),
         "{t}"
     );
     r.ok(&r.main, &["doctor"]);
