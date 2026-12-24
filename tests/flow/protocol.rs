@@ -3555,12 +3555,11 @@ fn a_closed_row_is_immutable_but_may_be_reflowed_or_archived() {
 /// `split` drops the punctuation it cuts a title at: no rewording of a closed row.
 #[test]
 fn a_closed_row_split_at_any_punctuation_is_reflowed_and_not_changed() {
-    let tail = "and then a good deal more text that runs on, with no stop in it, and well past the limit a title has";
+    let tail = "and then a good deal more text that runs on with no stop in it and well past the limit a title has";
     for (name, sep) in [("semicolon", ";"), ("comma", ","), ("colon", ":")] {
         let r = Repo::new(&format!("split-closed-{name}"));
         // The cut goes at the last separator before the limit: this one, as the
         // tail has none. The comma before it stays in the title.
-        let tail = tail.replace(',', "");
         let title = format!("The first, short part of a title without a stop etc…{sep} {tail}");
         r.ok(&r.main, &["add", "short"]);
         hand_edit(&r, "- [ ] #1 short", &format!("- [ ] #1 {title}"));
@@ -3580,6 +3579,17 @@ fn a_closed_row_split_at_any_punctuation_is_reflowed_and_not_changed() {
         let err = r.fails(&r.main, &["lint"]);
         assert!(err.contains("a closed row changed"), "{name}: {err}");
     }
+    // So is a word's own punctuation dropped along with a cut made by hand.
+    let r = Repo::new("split-closed-and-more");
+    r.ok(&r.main, &["add", "The first, short part; another"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    let row = r.line(1);
+    let cut = |row: &str| row.replace("; another", "") + "\n  another";
+    hand_edit(&r, &row, &cut(&row));
+    r.ok(&r.main, &["lint"]);
+    hand_edit(&r, "The first, short", "The first short");
+    let err = r.fails(&r.main, &["lint"]);
+    assert!(err.contains("a closed row changed"), "{err}");
     // So is the separator taken where no text moved to the body.
     let r = Repo::new("split-closed-unmoved");
     r.ok(&r.main, &["add", "One part of it; another"]);
