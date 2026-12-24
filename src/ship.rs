@@ -395,6 +395,19 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // --- preflight ------------------------------------------------------------------
     let branch_wt = git::worktree_of(p, &branch)?;
     if let Some(w) = &branch_wt {
+        // The primary worktree is not ours to remove: the ship would land, then
+        // fail. Refusing here also keeps a rebase from rewriting its checkout.
+        if w == p {
+            // A trunk checked out elsewhere cannot be switched to.
+            let to = match git::worktree_of(p, trunk)? {
+                Some(_) => "--detach",
+                None => trunk,
+            };
+            bail!(
+                "{branch} is checked out in the primary worktree; `git switch {to}` there, `{} add {branch}`, then ship again",
+                repo.cfg.cmd_wt
+            );
+        }
         wt::refuse_locked(w)?;
         let subs = git::submodules(w)?;
         if git::dirty_deep(w, &subs)? {
@@ -486,7 +499,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     // Eligible: before the first write (a rebase, or the landing), the worktree
     // it removes once landed has to be removable. Under `--accepted` this stops
     // the run here, with every branch before it landed whole.
-    if let Some(w) = branch_wt.as_ref().filter(|w| **w != *p) {
+    if let Some(w) = &branch_wt {
         let removal = [crate::writable::Part::Removal(w.clone())];
         crate::writable::require(repo, &removal, rerun)?;
     }

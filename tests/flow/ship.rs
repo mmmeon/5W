@@ -1782,3 +1782,98 @@ fn the_pre_commit_hook_lints_under_a_commit_run_with_dash_c() {
     assert!(!o.status.success(), "the hook did not run: {err}");
     assert!(err.contains("a queue edit is its own commit"), "{err}");
 }
+
+/// A submitted (or accepted) branch, its worktree removed and the branch checked out
+/// in the primary worktree: what no ship can finish, since that one is not removed.
+fn branch_in_the_primary(name: &str, accept: bool) -> Repo {
+    let r = Repo::new(name);
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "s/p"]);
+    let wt = r.wt("s/p");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    if accept {
+        r.ok(&r.main, &["accept", "1"]);
+    }
+    r.ok(&r.main, &["wt", "rm", "s/p"]);
+    r.git(&r.main, &["checkout", "-q", "s/p"]);
+    r
+}
+
+fn nothing_moved(r: &Repo, args: &[&str], trunk: &str, tasks: &str) {
+    let out = r.refuses(&r.main, args);
+    assert!(
+        out.contains("checked out in the primary worktree")
+            && out.contains("switch")
+            && !out.contains("landed"),
+        "{out}"
+    );
+    assert_eq!(out.trim().lines().count(), 1, "{out}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    r.git(&r.main, &["rev-parse", "--verify", "-q", "refs/heads/s/p"]);
+    assert_eq!(r.git(&r.main, &["show", "main:TASKS.md"]), tasks);
+}
+
+#[test]
+fn ship_refuses_a_branch_checked_out_in_the_primary_before_the_trunk_moves() {
+    for (name, accept, args) in [
+        ("primaryforce", false, vec!["ship", "s/p", "--force"]),
+        ("primaryplain", false, vec!["ship", "s/p"]),
+        ("primarysync", false, vec!["ship", "s/p", "--sync"]),
+        ("primaryaccepted", true, vec!["ship", "s/p"]),
+    ] {
+        let r = branch_in_the_primary(name, accept);
+        // Behind the trunk, so --sync has a rebase to make in the primary's checkout.
+        if args.contains(&"--sync") {
+            r.git(&r.main, &["checkout", "-q", "main"]);
+            r.commit_in(&r.main, "other.txt", "more\n");
+            r.git(&r.main, &["checkout", "-q", "s/p"]);
+        }
+        let trunk = r.git(&r.main, &["rev-parse", "main"]);
+        let tasks = r.git(&r.main, &["show", "main:TASKS.md"]);
+        let tip = r.git(&r.main, &["rev-parse", "s/p"]);
+        nothing_moved(&r, &args, &trunk, &tasks);
+        assert_eq!(r.git(&r.main, &["rev-parse", "s/p"]), tip);
+    }
+}
+
+/// The steps the refusal names work as written, with the trunk free and with it
+/// checked out in another worktree, where it cannot be switched to.
+#[test]
+fn the_steps_out_of_the_primary_worktree_let_the_branch_ship() {
+    for (name, elsewhere) in [("primaryfix", false), ("primaryfixelse", true)] {
+        let r = branch_in_the_primary(name, true);
+        if elsewhere {
+            let wt = r.root.join("trunk");
+            r.git(
+                &r.main,
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+            );
+        }
+        let out = r.refuses(&r.main, &["ship", "s/p"]);
+        let to = if elsewhere { "--detach" } else { "main" };
+        let steps = format!("`git switch {to}` there, `5w wt add s/p`, then ship again");
+        assert!(out.contains(&steps), "{out}");
+        r.git(&r.main, &["switch", "-q", to]);
+        r.ok(&r.main, &["wt", "add", "s/p"]);
+        r.ok(&r.main, &["ship", "s/p"]);
+        assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+    }
+}
+
+#[test]
+fn ship_accepted_stops_before_a_branch_checked_out_in_the_primary_lands() {
+    let r = branch_in_the_primary("primaryacceptedrun", true);
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let tasks = r.git(&r.main, &["show", "main:TASKS.md"]);
+    let out = r.fails(&r.main, &["ship", "--accepted"]);
+    assert!(
+        out.contains("stopped at s/p: s/p is checked out in the primary worktree")
+            && out.contains("none shipped"),
+        "{out}"
+    );
+    assert_eq!(out.trim().lines().count(), 1, "{out}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    r.git(&r.main, &["rev-parse", "--verify", "-q", "refs/heads/s/p"]);
+    assert_eq!(r.git(&r.main, &["show", "main:TASKS.md"]), tasks);
+}

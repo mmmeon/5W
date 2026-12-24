@@ -1367,7 +1367,12 @@ the same refusals as `wt rm`, whatever the ignore setting. A locked worktree is 
 by `ship` before it lands (`git worktree unlock`). So is a directory in the worktree, or in its own git directory, whose entries cannot be removed
 (`chmod 555`) or that cannot be listed, empty or not: git would delete the files it can,
 then the worktree's admin directory, and stop with the branch left. `wt rm` and `ship` refuse naming the directory, and `wt prune` keeps the
-worktree; the walk follows no symlink, and looks inside an embedded repository's `.git` too, which goes with the worktree. A worktree that only needs a submodule's files can
+worktree; the walk follows no symlink, and looks inside an embedded repository's `.git` too, which goes with the worktree.
+So is a branch checked out in the primary
+worktree, which is not 5w's to remove: `ship` (`--force` and `--sync` too, and `--accepted` when it
+reaches that branch) refuses before anything lands or is rebased, naming the switch away
+and the `wt add` that let it ship.
+A worktree that only needs a submodule's files can
 skip the checkout: have `worktrees.install` export them, e.g.
 `git --git-dir=<common>/modules/<name> archive <sha> | tar -x -C <path>`.
 
