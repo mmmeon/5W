@@ -962,6 +962,12 @@ fn raw_bytes(
 fn git_cmd() -> Command {
     let mut c = Command::new("git");
     c.args(["-c", "submodule.recurse=false"]);
+    // A directory `rr-cache` turns rerere on by itself, and a rebase that
+    // conflicts then writes the conflict, the caller's text, to files in it
+    // whose names the caller can work out and plant links at.
+    if hardened().is_some() {
+        c.args(["-c", "rerere.enabled=false"]);
+    }
     for dir in safe_directories() {
         let mut v = std::ffi::OsString::from("safe.directory=");
         v.push(dir);
@@ -3973,14 +3979,17 @@ pub fn refuse_planted() -> Res<()> {
 /// Refuse what a caller planted in the common git directory: a sandbox leaves
 /// it writable but for `config`, `hooks` and `worktrees`. A FIFO directly in
 /// it, or anything but a file or directory under `refs`, `logs`, `reftable`,
-/// `info` or `objects/info`: git waits on one forever. With `write`, a symlink
+/// `info`, `objects/info` or a rebase's own state: git waits on one forever.
+/// So is a link to such a thing, or to a directory in place of a walked one,
+/// where one could be. With `write`, a symlink
 /// at any of those too, or as the object store or directly in it: git follows
 /// it and writes outside the repository, a commit message of the caller's
 /// included (`MERGE_MSG`). Every entry directly in the directory is asked of,
 /// not a list of names, as git and 5w keep more files there than a list would
 /// hold; but for the protected ones, which a sandbox may mount a stub or
-/// `/dev/null` over, and `lfs`, which git does not write and some link
-/// elsewhere on purpose. A directory that cannot be listed is refused: git
+/// `/dev/null` over, `lfs` and `rr-cache`, which git does not write (rerere is
+/// off, `git_cmd`) and some link elsewhere on purpose, and Emacs's lock links
+/// (`.#<name>`). A directory that cannot be listed is refused: git
 /// passes through one it can only search. Check-then-use, as
 /// `refuse_linked_ref`.
 fn planted_in(common: &Path, write: bool) -> Res<()> {
@@ -4009,16 +4018,18 @@ fn planted_in(common: &Path, write: bool) -> Res<()> {
         .into_iter()
         .filter(|p| {
             let n = p.file_name().unwrap_or_default();
-            ![
-                "config",
-                "config.lock",
-                "config.worktree",
-                "hooks",
-                "worktrees",
-                "lfs",
-            ]
-            .iter()
-            .any(|k| n == *k)
+            !n.as_encoded_bytes().starts_with(b".#")
+                && ![
+                    "config",
+                    "config.lock",
+                    "config.worktree",
+                    "hooks",
+                    "worktrees",
+                    "lfs",
+                    "rr-cache",
+                ]
+                .iter()
+                .any(|k| n == *k)
         })
         .map(|p| (p, true))
         .collect();
@@ -4030,18 +4041,29 @@ fn planted_in(common: &Path, write: bool) -> Res<()> {
             Err(e) => return Err(cannot(&p, e)),
             Ok(m) => m.file_type(),
         };
+        let walked = !top
+            || [
+                "refs",
+                "logs",
+                "reftable",
+                "info",
+                "rebase-merge",
+                "rebase-apply",
+                "sequencer",
+            ]
+            .iter()
+            .any(|k| p == common.join(k));
         if t.is_symlink() {
-            if write {
+            // A read passes a link to a file, or to nothing.
+            let to = p.metadata().map(|m| m.file_type());
+            if write || to.is_ok_and(|t| !t.is_file() && (walked || !t.is_dir())) {
                 return Err(format!(
-                    "{} is a symlink; 5w lets git write in the git directory only through real files and directories — replace the link with what it points at, then run again",
+                    "{} is a symlink; 5w lets git write in the git directory only through real files and directories — remove the link (if you put it there, put what it points at in its place), then run again",
                     esc_path(&p)
                 ));
             }
         } else if t.is_dir() {
-            let walked = ["refs", "logs", "reftable", "info"]
-                .iter()
-                .any(|k| p == common.join(k));
-            if !top || walked {
+            if walked {
                 todo.extend(list(&p)?.into_iter().map(|p| (p, false)));
             }
         // Directly in it a socket is git's own (`fsmonitor--daemon.ipc`).
@@ -4081,7 +4103,7 @@ pub fn refuse_linked_ref(common: &Path, name: &str) -> Res<()> {
             match at.symlink_metadata() {
                 Ok(m) if m.file_type().is_symlink() => {
                     return Err(format!(
-                        "{} is a symlink; 5w writes a ref and its reflog only through real directories — replace the link with what it points at, then run again",
+                        "{} is a symlink; 5w writes a ref and its reflog only through real directories — remove the link (if you put it there, put what it points at in its place), then run again",
                         esc_path(&at)
                     ));
                 }
@@ -4108,7 +4130,7 @@ pub fn refuse_linked_objects(common: &Path) -> Res<()> {
     let objects = common.join("objects");
     let link = |p: &Path| {
         format!(
-            "{} is a symlink; 5w writes objects only through real directories — replace the link with what it points at, then run again",
+            "{} is a symlink; 5w writes objects only through real directories — remove the link (if you put it there, put what it points at in its place), then run again",
             esc_path(p)
         )
     };
