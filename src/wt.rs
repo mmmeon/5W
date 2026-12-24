@@ -361,33 +361,28 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
         restore_lineage(repo, &branch, &before);
         // Git names what clears a record at the new path, not one elsewhere, nor a
         // symlink to nothing: it calls that a path that exists.
-        let link = |at: &Path| at.symlink_metadata().is_ok();
-        let clear = if link(&dir) && !dir.exists() {
-            let prune = match records.iter().any(|w| here(&w.path)) {
-                true => {
-                    ", then `git worktree prune` to drop the record of the worktree that was there"
-                }
-                false => "",
-            };
+        let link = |at: &Path| at.symlink_metadata().is_ok() && !at.exists();
+        let then = |w: &git::Worktree| match w.locked {
+            true => drop_record(w),
+            false => format!("then {}", drop_record(w)),
+        };
+        let clear = if link(&dir) {
+            let record = records.iter().find(|w| here(&w.path));
+            let more = record.map(|w| format!(", {}", then(w)));
             format!(
-                "; it is a symlink to nothing: `rm {}`{prune}",
-                shell_path(&dir)
+                "; it is a symlink to nothing: `rm {}`{}",
+                shell_path(&dir),
+                more.unwrap_or_default()
             )
         } else if let Some(w) = records.iter().filter(named).find(|w| !here(&w.path)) {
-            // `git worktree remove` fails on a path where anything is.
-            let (what, drop) = match link(&w.path) {
-                true => (
-                    "only a symlink to nothing is there",
-                    "git worktree prune".to_string(),
+            match link(&w.path) {
+                true => format!(
+                    "; only a symlink to nothing is there: `rm {}`, {}",
+                    shell_path(&w.path),
+                    then(w)
                 ),
-                false => (
-                    "nothing is there",
-                    format!("git worktree remove {}", shell_path(&w.path)),
-                ),
-            };
-            format!(
-                "; {what}: `{drop}` drops the record, or if that worktree was moved, `git worktree repair <its new path>` keeps it"
-            )
+                false => format!("; nothing is there: {}", drop_record(w)),
+            }
         } else {
             String::new()
         };
@@ -409,6 +404,25 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
         shell_path(&dir)
     );
     Ok(())
+}
+
+/// What drops the record `w` of a worktree that is not at its path, or keeps it. That
+/// record alone: `git worktree prune` would drop every other stale one, with the
+/// commits only a moved worktree's HEAD holds.
+fn drop_record(w: &git::Worktree) -> String {
+    let of = w.branch.as_deref().map_or("a worktree".to_string(), |b| {
+        format!("{}'s worktree", git::esc_text(b))
+    });
+    let moved = "if it was moved, `git worktree repair <its new path>` keeps it";
+    match w.locked {
+        true => {
+            format!("and the record of {of} there is locked, as for a disk that is away: {moved}")
+        }
+        false => format!(
+            "`git worktree remove {}` drops the record of {of}, or {moved}",
+            shell_path(&w.path)
+        ),
+    }
 }
 
 /// Whether `w` is only a record: git would prune it, and nothing is at its path but

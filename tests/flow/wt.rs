@@ -491,11 +491,14 @@ fn wt_new_over_a_record_with_a_dangling_symlink_at_its_path_leaves_no_branch() {
     assert!(!config.contains("s/a"), "{config}");
     // What it names clears the way.
     assert!(
-        err.contains(&format!("`rm {}`, then `git worktree prune`", wt.display())),
+        err.contains(&format!(
+            "`rm {0}`, then `git worktree remove {0}`",
+            wt.display()
+        )) && !err.contains("prune"),
         "{err}"
     );
     std::fs::remove_file(&wt).unwrap();
-    r.git(&r.main, &["worktree", "prune"]);
+    r.git(&r.main, &["worktree", "remove", wt.to_str().unwrap()]);
     r.ok(&r.main, &["wt", "new", "s/a"]);
 }
 
@@ -508,7 +511,7 @@ fn wt_new_over_a_dangling_symlink_says_to_delete_it() {
     std::os::unix::fs::symlink(r.root.join("nowhere"), &dir).unwrap();
     let err = r.fails(&r.main, &["wt", "new", "s/a"]);
     assert!(
-        err.contains(&format!("`rm {}`", dir.display())) && !err.contains("prune"),
+        err.contains(&format!("`rm {}`", dir.display())) && !err.contains("record"),
         "{err}"
     );
     std::fs::remove_file(&dir).unwrap();
@@ -516,9 +519,9 @@ fn wt_new_over_a_dangling_symlink_says_to_delete_it() {
 }
 
 /// The record is under an earlier worktree root, with a symlink to nothing at its
-/// path: `git worktree remove` fails there, so the refusal names the prune.
+/// path: `git worktree remove` fails while that is there, so its `rm` comes first.
 #[test]
-fn wt_new_over_a_dangling_symlink_under_another_root_names_the_prune() {
+fn wt_new_over_a_dangling_symlink_under_another_root_names_both_steps() {
     let r = Repo::new("newstalelinkroot");
     let old = deleted_by_hand(&r);
     std::os::unix::fs::symlink(r.root.join("nowhere"), &old).unwrap();
@@ -531,12 +534,46 @@ fn wt_new_over_a_dangling_symlink_under_another_root_names_the_prune() {
     };
     let err = refusal(&run(), &args);
     assert!(
-        err.contains("`git worktree prune` drops the record") && !err.contains("worktree remove"),
+        err.contains(&format!(
+            "`rm {0}`, then `git worktree remove {0}`",
+            old.display()
+        )) && !err.contains("prune"),
         "{err}"
     );
     assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
-    r.git(&r.main, &["worktree", "prune"]);
+    std::fs::remove_file(&old).unwrap();
+    r.git(&r.main, &["worktree", "remove", old.to_str().unwrap()]);
     assert!(run().status.success());
+}
+
+/// The record at the new path is another branch's, of the same directory name, whose
+/// worktree was moved: it is named, and the repair keeps it. Locked, no command to
+/// drop it is.
+#[test]
+fn wt_new_over_a_moved_worktrees_record_names_its_branch_and_the_repair() {
+    for locked in [false, true] {
+        let r = Repo::new(&format!("newmoved{locked}"));
+        r.ok(&r.main, &["wt", "new", "a/b-c"]);
+        let at = r.wt("a/b-c");
+        if locked {
+            r.git(&r.main, &["worktree", "lock", at.to_str().unwrap()]);
+        }
+        let to = r.root.join("elsewhere");
+        std::fs::rename(&at, &to).unwrap();
+        std::os::unix::fs::symlink(r.root.join("nowhere"), &at).unwrap();
+        let err = r.fails(&r.main, &["wt", "new", "a-b/c"]);
+        assert!(
+            err.contains("a/b-c's worktree")
+                && err.contains("`git worktree repair <its new path>` keeps it"),
+            "{err}"
+        );
+        assert_eq!(err.contains("worktree remove"), !locked, "{err}");
+        r.git(&r.main, &["worktree", "repair", to.to_str().unwrap()]);
+        std::fs::remove_file(&at).unwrap();
+        r.ok(&r.main, &["wt", "new", "a-b/c"]);
+        let list = r.git(&r.main, &["worktree", "list"]);
+        assert!(list.contains("/elsewhere "), "{list}");
+    }
 }
 
 /// A locked worktree may be on a disk that is away: its record is not dead,
