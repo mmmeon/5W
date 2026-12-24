@@ -124,27 +124,13 @@ pub fn valid_name(key: &str, value: &str) -> Res<()> {
     }
 }
 
-/// Whether `src`, a config text, is refused for a name it gives (`valid_name`, or
-/// `file` and `archive` naming one file) and not for its syntax, a key or a
+/// Whether what `from_toml` refuses `src` for is a name it gives (`valid_name`,
+/// or `file` and `archive` naming one file) and not its syntax, a key or a
 /// value's type: the break that upgrading 5w does not mend (`store::repair_fix`).
+/// The refusal's own cause, so the advice fits the error it stands beside.
 pub fn refused_name(src: &str) -> bool {
-    let Ok(kv) = parse_toml(src) else {
-        return false;
-    };
-    let last = |key: &str| {
-        kv.iter().rev().find_map(|(k, v)| match v {
-            Val::Str(s) if k == key => Some(s.clone()),
-            _ => None,
-        })
-    };
-    let bad = kv.iter().any(|(k, v)| match v {
-        Val::Str(s) => valid_name(k, s).is_err(),
-        Val::Arr(a) => a
-            .iter()
-            .any(|x| matches!(x, Val::Str(s) if valid_name(k, s).is_err())),
-        _ => false,
-    });
-    bad || matches!((last("file"), last("archive")), (Some(f), Some(a)) if same_file(&f, &a))
+    let name = std::cell::Cell::new(false);
+    Config::read(src, &name).is_err() && name.get()
 }
 
 /// Whether the queue and its archive name one file, by their text (`./` and
@@ -649,10 +635,11 @@ impl Default for Config {
 
 impl Config {
     pub fn from_toml(src: &str) -> Res<Config> {
-        Self::read(src).map_err(one_line)
+        Self::read(src, &std::cell::Cell::new(false)).map_err(one_line)
     }
 
-    fn read(src: &str) -> Res<Config> {
+    /// `name` is set when the error returned is a refused name (`refused_name`).
+    fn read(src: &str, name: &std::cell::Cell<bool>) -> Res<Config> {
         let kv = parse_lines(src)?;
         // An error about a key names its line: `config: x` becomes `config line N: x`.
         let at = |n: usize| {
@@ -674,7 +661,9 @@ impl Config {
         // Every string, an array's entries too, judged by `valid_name`.
         let s = |v: &Val, k: &str| -> Res<String> {
             match v {
-                Val::Str(s) => valid_name(k, s).map(|()| s.clone()),
+                Val::Str(s) => valid_name(k, s)
+                    .map(|()| s.clone())
+                    .inspect_err(|_| name.set(true)),
                 _ => Err(format!("config: {k} must be a string")),
             }
         };
@@ -826,6 +815,7 @@ impl Config {
                 .collect::<Res<Vec<Lane>>>()?;
         }
         if same_file(&c.file, &c.archive) {
+            name.set(true);
             bail!(
                 "config: file and archive must name two files, not both \"{}\"",
                 crate::util::shown(&c.file, 80)
