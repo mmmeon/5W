@@ -12,7 +12,7 @@ use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const USAGE: &str = "\
 usage: 5w report <what happened> [--expected <what you expected>] [--no-last]
@@ -45,11 +45,12 @@ pub(crate) fn refuse_linked(d: &Path) -> Res<()> {
     crate::util::refuse_link(&d.join("reports"))
 }
 
-fn now() -> (u64, String) {
-    let secs = SystemTime::now()
+/// The time since the epoch, and that second as text.
+fn now() -> (Duration, String) {
+    let at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .unwrap_or_default();
+    let secs = at.as_secs();
     // UTC, from the epoch, without a date library.
     let days = secs / 86400;
     let (h, m, s) = (secs % 86400 / 3600, secs % 3600 / 60, secs % 60);
@@ -62,7 +63,7 @@ fn now() -> (u64, String) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if mo <= 2 { 1 } else { 0 };
-    (secs, format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z"))
+    (at, format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z"))
 }
 
 fn environment() -> String {
@@ -221,6 +222,17 @@ pub fn run(args: &[String]) -> Res<()> {
     }
 }
 
+/// A report's file, named to sort by time and never collide: two agents can report in
+/// one second. All from one reading of the clock: the nanoseconds of a later one, past
+/// the turn of the second, sort before a report already saved in it.
+fn file_name(at: Duration, k: u32) -> String {
+    let again = match k {
+        0 => String::new(),
+        k => format!("-{k}"),
+    };
+    format!("{}-{:09}{again}.md", at.as_secs(), at.subsec_nanos())
+}
+
 fn create(d: &Path, args: &[String]) -> Res<()> {
     let mut what = Vec::new();
     let mut expected = None;
@@ -241,7 +253,7 @@ fn create(d: &Path, args: &[String]) -> Res<()> {
     if what.trim().is_empty() {
         bail!("say what happened: 5w report \"<what happened>\"");
     }
-    let (secs, stamp) = now();
+    let (at, stamp) = now();
     let title = crate::util::truncate(what.lines().next().unwrap_or(""), 80);
     let mut body = format!("# {title}\n\n## What happened\n\n{what}\n");
     if let Some(e) = &expected {
@@ -255,15 +267,10 @@ fn create(d: &Path, args: &[String]) -> Res<()> {
     body += &format!("\n## Environment\n\n{}- reported: {stamp}\n", environment());
     let rdir = d.join("reports");
     fs::create_dir_all(&rdir).map_err(|e| e.to_string())?;
-    // Named to sort by time and never collide: two agents can report in one second.
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let mut path = rdir.join(format!("{secs}-{nanos:09}.md"));
+    let mut path = rdir.join(file_name(at, 0));
     let mut k = 1;
     while path.exists() {
-        path = rdir.join(format!("{secs}-{nanos:09}-{k}.md"));
+        path = rdir.join(file_name(at, k));
         k += 1;
     }
     {
@@ -362,4 +369,23 @@ fn send(d: &Path, args: &[String]) -> Res<()> {
     let (_, stamp) = now();
     let _ = crate::util::write_file(&path, format!("{text}\nSent: {stamp} {sent}\n"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #262: names sort as their times do, over the turn of a second too.
+    #[test]
+    fn report_files_sort_by_time() {
+        let name = |s, n| file_name(Duration::new(s, n), 0);
+        let v = [
+            name(1_799_999_999, 999_999_999),
+            name(1_800_000_000, 0),
+            name(1_800_000_000, 7),
+            name(1_800_000_000, 100_000_000),
+        ];
+        assert_eq!(v[2], "1800000000-000000007.md");
+        assert!(v.is_sorted(), "{v:?}");
+    }
 }
