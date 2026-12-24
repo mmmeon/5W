@@ -1156,8 +1156,22 @@ fn changed_per_file(old: &[String; 2], new: &[String; 2]) -> Vec<u64> {
     ids
 }
 
+/// How to settle rows that a checkout's files, or its index, have otherwise than
+/// the trunk.
+pub fn settle(repo: &Repo, checkout: &Path, ids: &[u64], staged: bool) -> String {
+    format!(
+        "settle {} by hand, `git -C {} diff{} {} -- {} {}` shows both",
+        rows(ids),
+        shell_path(checkout),
+        if staged { " --cached" } else { "" },
+        shell_word(&repo.trunk),
+        shell_word(&repo.cfg.file),
+        shell_word(&repo.cfg.archive)
+    )
+}
+
 /// `#1, #2`.
-fn rows(ids: &[u64]) -> String {
+pub fn rows(ids: &[u64]) -> String {
     let rows: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
     rows.join(", ")
 }
@@ -1264,7 +1278,10 @@ fn clear(repo: &Repo, side: Side) {
 }
 
 /// A marker recorded for a commit before the trunk takes it, so that a run
-/// killed between the two leaves no checkout behind with nothing to tell.
+/// killed between the two leaves no checkout behind with nothing to tell. Until
+/// the checkout has the commit, a moment later, a reader sees it as behind; and
+/// until the trunk moves a hook can take the marker for one left over and clear
+/// it, so a copy that did not take the commit is recorded again.
 struct Marked {
     side: Side,
     was: bool,
@@ -1518,7 +1535,7 @@ pub fn staged_undoes(repo: &Repo, staged: &[Option<String>; 2]) -> Option<String
 }
 
 /// How many of the trunk's commits `doctor` reads for a copy no marker tells of (left
-/// behind by an older 5w, or by a run killed before it wrote one), and
+/// behind by an older 5w, or whose marker could not be written), and
 /// every command for one whose marker cannot be used.
 const DEEP: usize = 1000;
 
@@ -1904,14 +1921,7 @@ impl Stand {
             );
         }
         if !self.conflicts.is_empty() {
-            out.push(format!(
-                "settle {} by hand, `git -C {} diff {} -- {} {}` shows both",
-                rows(&self.conflicts),
-                shell_path(&self.checkout),
-                shell_word(&repo.trunk),
-                shell_word(&repo.cfg.file),
-                shell_word(&repo.cfg.archive)
-            ));
+            out.push(settle(repo, &self.checkout, &self.conflicts, false));
         }
         out.join("; ")
     }
@@ -2678,6 +2688,8 @@ fn write(
                 );
             };
             if let Err(e) = mirror_index(repo, w, &changes, &blobs) {
+                record(repo, Side::Index, old, &commit);
+                record(repo, Side::Files, old, &commit);
                 landed(e);
                 return Ok(());
             }
@@ -2685,7 +2697,10 @@ fn write(
             index.taken(repo, w);
             match pending.finish() {
                 Ok(()) => files.taken(repo, w),
-                Err((e, _)) => landed(e),
+                Err((e, _)) => {
+                    record(repo, Side::Files, old, &commit);
+                    landed(e);
+                }
             }
             return Ok(());
         }

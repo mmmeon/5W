@@ -1716,7 +1716,8 @@ fn an_archived_row_reworded_in_the_checkout_is_not_archived_a_second_time() {
     let head = r.git(&r.main, &["rev-parse", "main"]);
     let out = r.ok(&r.main, &["archive"]);
     assert!(
-        out.contains("#1 already in DONE.md") && out.contains("settle by hand, `git -C "),
+        out.contains("#1 already in DONE.md and still closed in the checkout's TASKS.md")
+            && out.contains("settle #1 by hand, `git -C "),
         "{out}"
     );
     assert_eq!(r.git(&r.main, &["rev-parse", "main"]), head);
@@ -1785,11 +1786,67 @@ fn a_write_killed_once_the_trunk_moved_leaves_the_checkout_known_to_be_behind() 
     // Edited by hand after it, only a marker can tell.
     let t = r.tasks().replacen("# Tasks\n", "# Tasks\n\nmy note\n", 1);
     std::fs::write(r.main.join("TASKS.md"), t).unwrap();
-    let out = r.ok(&r.main, &["doctor"]);
+    let out = r.fails(&r.main, &["doctor"]);
     assert!(out.contains("(lacks main's #2)"), "{out}");
     let out = r.ok(&r.main, &["add", "third"]);
     assert!(out.contains("checkout caught up: #2"), "{out}");
     assert!(r.tasks().contains("#2 second") && r.tasks().contains("my note"));
+}
+
+/// The hook of a commit made meanwhile finds the marker before the trunk has
+/// moved, takes it for one left over and clears it.
+#[test]
+fn a_marker_the_hook_clears_before_the_trunk_moves_is_put_back_where_the_checkout_missed_it() {
+    let r = Repo::new("behind-hook-race");
+    r.ok(&r.main, &["add", "first"]);
+    let (path, _) = recording_git(&r.root);
+    let script = r.root.join("recording-git/git");
+    let ran = r.root.join("hook-ran");
+    let text = std::fs::read_to_string(&script).unwrap().replace(
+        "\nexec ",
+        &format!(
+            "\ncase \"$*\" in *' update-ref '*refs/heads/main*) (cd '{}' && 5w lint --staged && touch '{}');; esac\nexec ",
+            r.main.display(),
+            ran.display()
+        ),
+    );
+    std::fs::write(&script, text).unwrap();
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    let mut c = Command::new(bin5w());
+    c.args(["add", "second"]).current_dir(&r.main);
+    env(&mut c, &r.root);
+    let o = c.env("PATH", path).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && ran.exists(), "{o:?}");
+    assert!(err.contains("but the checkout was not updated"), "{err}");
+    for m in ["behind", "missed"] {
+        assert!(
+            r.main.join(format!(".git/5w-{m}-main")).exists(),
+            "{m}: {err}"
+        );
+    }
+}
+
+#[test]
+fn an_archived_row_still_staged_is_named_as_staged() {
+    let r = Repo::new("archive-twice-staged");
+    r.ok(&r.main, &["add", "first"]);
+    r.ok(&r.main, &["done", "1", "--self"]);
+    // A hand row of its own keeps the index as it is staged.
+    let t = r.tasks().replace("## Done", "- [ ] #9 by hand\n\n## Done");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    r.lands_behind(&r.main, &["archive"]);
+    std::fs::remove_file(r.main.join(".git/index.lock")).unwrap();
+    r.ok(&r.main, &["add", "third"]);
+    // Something closed on main, or there is nothing to run for.
+    r.ok(&r.main, &["done", "10", "--self"]);
+    let out = r.ok(&r.main, &["archive"]);
+    assert!(
+        out.contains("still closed in the staged TASKS.md") && out.contains(" diff --cached main "),
+        "{out}"
+    );
 }
 
 #[test]
