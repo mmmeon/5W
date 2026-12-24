@@ -422,7 +422,7 @@ where a rename from there is refused, as across bind mounts) before the commit a
 cannot be written (a directory in its place) refuses with nothing committed, and an archive in a
 directory the checkout lacks creates it. A queue or archive the trunk tracks as a symlink refuses
 every queue command, reads too (read through, a link shows whatever it points at), naming the `git rm` and copy that put the file in its place (or, when the link names a
-file that is not a queue, a checkout of `TASKS.md` alone from before the first-parent commit that set the link, so a merge
+file that is not a queue or lies outside the checkout, which no fix copies in, a checkout of `TASKS.md` alone from before the first-parent commit that set the link, so a merge
 that took the link from a side branch restores the trunk's own rows; by hand when that commit has no
 parent), and lint flags a commit
 that makes either a symlink or points one elsewhere: a retargeted link would aim
