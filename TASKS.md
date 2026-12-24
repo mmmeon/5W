@@ -149,6 +149,11 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   (2) A hand row is staged and the index is behind (an edit made while index.lock was held): the printed git apply does not apply (seen), and no write heals the index, so doctor stays at exit 1. Fix in behind() (src/store.rs): for an edited index name a 5w write while the files are behind, then git add of the queue and archive once they have caught up.
   (3) Low: a run killed between the commit and the marker, then another edit: the checkout lacks the row and doctor says ok; main too. Writing the marker before update_ref closes it. A directory at the marker path survives every write. README: 5w-missed-<trunk> now stays while the staged copy lacks missed rows.
   Acceptance: a test for (1) and for (2), running the printed commands, each failing without the fix.
+- [ ] #242 Land the six reviewed follow-ups of 2026-12-24 @ship !1 >owner
+  For the owner: accept and ship to local main, no push. Order: #217 (3c2db06), #220 (f5660a4), #219 (e066f93), #231 (d12987f), #224 (1663a74), #230 (3e69982). All six merged in this order without a conflict; lint and full suite on that tree on desktop: PASS, 635 tests.
+  Each is reviewed. Not reviewed: the last small commit on #220, #224 and #231, which fix review nits; #231's newest only moves two tests.
+  To reverse on recommendation if unwanted: #230 makes an edit that landed exit 0 with a warning when only the checkout could not be updated.
+  After landing: run 5w doctor once in any checkout an older 5w left behind (~/r/sub-android was one) with a binary built from this main.
 
 ## Done
 
