@@ -291,6 +291,11 @@ fn init(repo: &Repo) -> Res<()> {
     }
     // Refused before the files are there: a rerun would not commit them.
     git::refuse_planted()?;
+    if checkout.is_some() && [&cfg, &tf, &proto].iter().any(|f| !f.exists()) {
+        // The commit below moves the trunk, which another worktree's rebase may be
+        // set to write (`--update-refs`).
+        wt::refuse_busy(repo, &trunk, &["rebase"], "run init again")?;
+    }
     if !cfg.exists() {
         util::write_file(
             &cfg,
