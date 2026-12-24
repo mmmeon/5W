@@ -103,6 +103,14 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   PROTOCOL.md says such a commit "says nothing and is ignored". Cause: review.rs latest() reads only the commit each ref points at (git::review_refs) and drops the task when that does not parse; log() already skips a tail that is no event, so the two disagree.
   Fix: where a ref's tip is no event, take the last event down its first parents, and only then pay for the extra git call. A ref with no event at all stays ignored, and doctor notes it when it names an open row. Check that submit, reject and accept chain onto the note without losing the rounds before it, and that lint, ci and ship read the same state. Not decided here: whether 5w should offer a command to record a review note that is no verdict, which is what both sessions wanted.
   Acceptance: a test, failing without the fix, that a note leaves the task submitted in review, show, ready and ship, and that a later reject and re-submit keep every round; PROTOCOL.md and templates/PROTOCOL.md still say what the code does.
+- [ ] #219 Hook follow-ups after #182: a foreign hook 5w cannot read is overwritten, an interrupted write is disowned @upkeep !2
+  doctor misses a hook git ignores
+  From the review of #182, 2026-12-24; all on main before it, reproduced by the reviewer.
+  (1) Data loss: upkeep.rs HookAt::read turns every error into None, which hook install takes for no hook. A foreign pre-receive in <git dir>/hooks with a byte that is not UTF-8 in it, or one 5w may not read, is replaced and reported as installed; a compiled hook should go the same way (not run). Fix: only NotFound means none; look for HOOK_MARK in bytes; refuse what cannot be read.
+  (2) An install cut short (a full disk) leaves an empty hook at 0644; the retry then says it exists and is not ours, so the gate stays off. Fix: write a temporary file beside it, set its mode and rename, resolving an owner's link first; or take an empty file for no hook.
+  (3) update-files says up to date and doctor says ok for a hook of ours that is not executable, which git skips. Fix: a doctor note naming 5w hook install <kind>, and stale_hooks counts such a hook; #182 adds HookAt::is_executable.
+  (4) A FIFO at <git dir>/hooks/pre-receive hangs hook install; a directory there gives a bare OS error.
+  Acceptance: a test for each, failing without its fix; in (1) the foreign hook's bytes are unchanged.
 
 ## Done
 
