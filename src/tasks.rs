@@ -1855,6 +1855,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::wt::moved_note(repo));
     notes.extend(crate::git::inner_entry_notes(&repo.wt_root_named().0));
     notes.extend(crate::writable::open_worktree_notes(&repo.common));
+    notes.extend(crate::writable::config_lock_note(&repo.common));
     notes.extend(skipped_doc_notes(&repo.cfg));
     // Nobody is briefed from a server, a bare repository with no worktree.
     if !repo.bare || git::has_linked_worktree(&repo.primary).unwrap_or(false) {

@@ -119,10 +119,15 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
                 let mut f = l.split_whitespace();
                 Some((f.next()?.to_string(), f.next()?.to_string()))
             };
-            let new = Snap {
-                queue: show_index(repo, &env, &repo.cfg.file),
-                archive: show_index(repo, &env, &repo.cfg.archive),
+            let texts = [&repo.cfg.file, &repo.cfg.archive].map(|n| show_index(repo, &env, n));
+            // Only on the trunk is an old copy of its queue an undoing of it: not on
+            // another branch, nor in a rebase, whose HEAD is detached.
+            let undone = match git::current_branch(&repo.cwd) {
+                Some(b) if b == repo.trunk => crate::store::staged_undoes(repo, &texts),
+                _ => None,
             };
+            let [queue, archive] = texts.map(Option::unwrap_or_default);
+            let new = Snap { queue, archive };
             // A merge being committed is judged as `lint <rev>` will judge it.
             let merging = git::git_path(&repo.cwd, "MERGE_HEAD")
                 .and_then(|p| crate::util::read_nofollow(&repo.cwd.join(p)).ok());
@@ -131,6 +136,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
                     .chain(m.split_whitespace().map(String::from))
                     .collect();
                 merge(repo, &parents, &new, &staged_entry, "staged", &mut problems);
+                problems.extend(undone.map(|u| format!("staged: {u}")));
                 return report(problems);
             }
             let head = git::rev(&repo.cwd, "HEAD");
@@ -167,7 +173,12 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
                     .is_some_and(|l| !l.is_empty() && !l.starts_with("120000 "))
             });
             check(&repo.cfg, repo, &old, &new, None, "staged", &mut problems);
+            let judged = problems.len();
             unarchived(repo, &old, &new, None, missed, "staged", &mut problems);
+            // An archived row back in the queue is that same miss, its fix named.
+            if problems.len() == judged {
+                problems.extend(undone.map(|u| format!("staged: {u}")));
+            }
         }
         range => {
             // Resolve each side to a plain sha (git::rev refuses `^HEAD`).
@@ -1015,13 +1026,13 @@ pub(crate) fn describe_restore(restores: &[Restore]) -> (String, String) {
     (what, names)
 }
 
-/// A file as the index `env` names (the caller's, see `git::caller_index`) holds it.
-fn show_index(repo: &Repo, env: &[(&str, &str)], name: &str) -> String {
+/// A file as the index `env` names (the caller's, see `git::caller_index`) holds it;
+/// `None` where it does not.
+fn show_index(repo: &Repo, env: &[(&str, &str)], name: &str) -> Option<String> {
     git::show_raw(&repo.cwd, &format!(":{name}"), env)
         .ok()
         .filter(|o| o.ok)
         .map(|o| o.stdout)
-        .unwrap_or_default()
 }
 
 /// A path's mode and blob in a commit's tree.

@@ -595,7 +595,28 @@ the files restored), the marker is left over and a deliberate unarchive staged a
 limit is a row the missed commits archived themselves, which reads as the miss while the marker
 stands (`5w lint --staged` before staging that unarchive clears it). A write that catches the checkout up or updates its index removes `5w-missed-<trunk>`, and so does the hook
 (`5w lint --staged`) once it no longer stands; `5w doctor` names what catches it up while it stands and notes
-one left over, removing nothing. While the queue or archive is in conflict in the trunk checkout
+one left over, removing nothing.
+
+The working files lag the same way, and `git commit -am` stages them. So on the trunk the hook
+refuses to commit an older copy of its queue or archive while a marker stands, naming the rows it
+would undo and what catches the checkout up: either file, byte for byte, one of the trunk's versions
+back to the marker's commit; or a pair edited by hand on top of one, where all that the missed
+commits changed on a row (its fields, title, body, place) still reads as before them, whatever else
+was edited there: a row reworded in the old copy is refused until its branch, say, is the trunk's.
+Where any of it reads as the trunk has it the copy is taken to have caught up, and what reads as
+neither tells nothing. So these undoings pass: an old copy brought only part of the way and then
+edited, a missed change edited to a third value, and a row added by hand under the id of a missed
+`add`, which cannot be told from that row reworded. An old copy that was staged is still known once
+the files have caught up: the hook, or a write, then leaves the index's own marker. Where an edit
+was staged on an old copy, the fix is to unstage it and let a write take the missed rows in (files
+that are plain old copies are caught up first); what is staged that the files lack is named before
+that, to be copied there. The limit is an older version, or a
+single missed change, put back on purpose over a left-over marker, which reads as the miss: `5w lint
+--staged` before making that edit clears the marker, as any commit with the hook does, and `5w set`
+makes the change without it. A commit that leaves both files alone, one on another
+branch, and one with a detached HEAD (a rebase) are not judged by this.
+
+While the queue or archive is in conflict in the trunk checkout
 (unmerged, mid-merge), writes refuse until it is resolved and `git add`ed: one would collapse the
 conflict to a single entry and leave the markers in the file. `5w doctor` names such a conflict, a git conflict
 marker line in either file (outside ``` fences), and an id repeated within the archive as well as
@@ -751,7 +772,11 @@ from the worktree's root. A file so named, or a sibling like `app/build2`, is st
 `--discard-ignored` accepts the loss.
 
 **The trunk moves first.** The fast-forward to what lands happens before the worktree is removed or
-the branch touched, so a fast-forward git refuses leaves everything exactly as it was.
+the branch touched, so a fast-forward git refuses leaves everything exactly as it was. Where git
+refuses it and the trunk checkout's queue is behind the trunk (it missed a queue edit), the refusal
+gives git's reason and what catches the checkout up, not git's advice to commit the file, which
+would undo that edit. Only where a row reads as neither side has it is a commit the way on, once it
+is settled by hand.
 
 **Ship squashes unless told `--ff`.** By default what lands is one commit: the branch's tree, its
 message composed from the branch's commits (or `-m`), and — ungated — the row's close in it, so the
@@ -1564,16 +1589,19 @@ which parent was meant, so the fix stays a deliberate command.
 
 A sandbox can mount `.git/config` read-only (Claude Code's does, and others do on purpose, so an
 agent cannot set `core.hooksPath`). Claude Code's protects `.git/config.lock` too: inside the sandbox
-the path is an empty read-only file or `/dev/null` mounted over it, and a file there has been seen
-to exist on disk, outside the sandbox, while sandboxed commands run, so a 5w outside then finds the
-lock taken. A plain file at `.git/config.lock` is said as what it is — another git process, or a
-sandbox's placeholder, holds the config lock: retry once it is gone, or remove it if it is stale,
-which it is only when no git process and no sandboxed command is running — not as a read-only git
-directory. There the lineage is best-effort: `wt new` still makes the
-branch and its worktree, and `ship` still lands and deletes the branch (with `update-ref -d`, since
-`git branch -D` rewrites the config too). Each prints one note naming the `5w wt reparent` that
-records the missing parent; run it where the file can be written. `wt reparent` and `wt setup`
-exist only to write the config, so there they refuse, in one line naming the same fix.
+the path is an empty read-only file or `/dev/null` mounted over it, and for that it leaves an empty
+file with no write bit on disk, which stays for as long as the sandboxed session runs, so git
+outside the sandbox finds its lock taken too. 5w tells the two apart. An empty `.git/config.lock`
+that nobody may write is the placeholder, since git's own lock is always writable by its owner: run
+the command once no sandboxed session runs in the repository, and do not remove the file before that,
+as a sandbox may be mounting over it; one still there then was left behind by a session that was
+killed, and can go. Any other plain file there is git's: retry once it is gone, or remove it if it is
+stale, which it is only when no git process is running. `5w doctor` notes either. While
+the config cannot be written the lineage is best-effort: `wt new` still makes the branch and its
+worktree, and `ship` still lands and deletes the branch (with `update-ref -d`, since `git branch -D`
+rewrites the config too). Each prints one note naming the `5w wt reparent` that records the missing
+parent; run it where the file can be written. `wt reparent` and `wt setup` exist only to write the
+config, so there they refuse, in one line naming the same fix.
 
 The same sandbox can mount `.git/worktrees` and `.git/hooks` read-only too, and what writes there
 cannot carry on without it: a worktree cannot be added or removed, nor a stale hook rewritten. So
@@ -1861,10 +1889,11 @@ repository should not call out on its own. Asking is explicit:
     `1125DC32ECA09CA21A1810DE3491A839212CC7DB`, as [ci/install-5w.sh](ci/install-5w.sh) pins. A
     release not signed yet is not installed.
   - `SHA256SUMS` is exactly what `ci/release.sh` writes — every line
-    `<64 hex>  5w-<version>-<arch>-unknown-linux-musl`, newline-terminated, one version (the one
-    asked for), no name twice — or the whole file is refused. The same key signs the maintainer's
-    commits, so a signature alone does not make a text a release: a signed commit carrying a sums
-    line in its message is refused here.
+    `<64 hex>  5w-<version>-<arch>-unknown-linux-musl` (or `-apple-darwin`, for a macOS binary),
+    newline-terminated, one version (the one asked for), no name twice — or the whole file is
+    refused. On macOS the `-apple-darwin` binary is the one installed, where a release has one. The
+    same key signs the maintainer's commits, so a signature alone does not make a text a release: a
+    signed commit carrying a sums line in its message is refused here.
   - the binary's SHA-256 matches its line.
 
   Only then is the running binary replaced: written beside it, synced, and renamed over it, so an
