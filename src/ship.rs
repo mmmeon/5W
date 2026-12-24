@@ -613,6 +613,24 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             }
         };
         if !o.ok {
+            // Refused at the start, or stopped at a commit, over an untracked file
+            // in the way (a sandbox's placeholder, which the check above passes
+            // over): no conflict, and git's reason names the file.
+            let begun = git::worktree_git_dir(w).map_or(true, |g| {
+                ["rebase-merge", "rebase-apply"]
+                    .iter()
+                    .any(|d| g.join(d).exists())
+            });
+            if !begun || o.stderr.contains("would be overwritten by") {
+                if begun {
+                    git::rebase_abort(w);
+                }
+                bail!(
+                    "rebase onto {trunk} was refused in {}, {branch} is as it was: {}",
+                    git::esc_path(w),
+                    git::esc_text(&crate::util::one_line(&o.stderr))
+                );
+            }
             git::rebase_abort(w);
             bail!(
                 "rebase onto {trunk} conflicts (aborted); rebase by hand in {}, then re-review",
@@ -975,14 +993,18 @@ fn compose(p: &std::path::Path, base: &str, tip: &str) -> Res<String> {
 }
 
 /// Gitignored files in a worktree that removing it would delete: not the
-/// symlinks `wt` made, not anything in a `worktrees.disposable` directory.
+/// symlinks `wt` made, not anything in a `worktrees.disposable` directory, not a
+/// sandbox's empty placeholders.
 pub fn ignored_files(repo: &Repo, w: &std::path::Path) -> Res<Vec<String>> {
     let out = git::status_with_ignored(w)?;
     Ok(out
         .lines()
         .filter_map(|l| l.strip_prefix("!! "))
         .filter(|f| !repo.cfg.disposable.iter().any(|d| in_disposable(d, f)))
-        .filter(|f| !w.join(f.trim_end_matches('/')).is_symlink())
+        .filter(|f| {
+            let at = w.join(f.trim_end_matches('/'));
+            !at.is_symlink() && !git::placeholder(&at)
+        })
         .map(String::from)
         .collect())
 }

@@ -2241,13 +2241,16 @@ fn submit(repo: &Repo, args: &[String]) -> Res<()> {
     if !git::branch_exists(&repo.primary, &branch) {
         bail!("no branch {branch}");
     }
-    if let Some(wt) = git::worktree_of(&repo.primary, &branch)?
-        && git::dirty_deep(&wt, &git::submodules(&wt)?)?
-    {
-        bail!(
-            "{branch} has uncommitted files in {}; commit, then submit",
-            wt.display()
-        );
+    if let Some(wt) = git::worktree_of(&repo.primary, &branch)? {
+        if git::dirty_deep(&wt, &git::submodules(&wt)?)? {
+            bail!(
+                "{branch} has uncommitted files in {}; commit, then submit",
+                wt.display()
+            );
+        }
+        if let Some(s) = git::say_placeholders(git::placeholders(&wt)) {
+            println!("  {s} in {} passed over", wt.display());
+        }
     }
     let tip =
         git::rev(&repo.primary, &format!("refs/heads/{branch}")).ok_or("cannot resolve branch")?;

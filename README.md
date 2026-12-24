@@ -780,7 +780,8 @@ extraction's output or a local database dies silently otherwise. Symlinks `wt` m
 a directory `worktrees.disposable` names (default `node_modules`, `target`, `.next`) are exempt: a
 bare name is a directory of that name at any depth, an entry with a slash (`app/build`) one path
 from the worktree's root. A file so named, or a sibling like `app/build2`, is still listed.
-`--discard-ignored` accepts the loss.
+`--discard-ignored` accepts the loss. A sandbox's empty placeholders are passed over (*Worktrees*,
+below).
 
 **The trunk moves first.** The fast-forward to what lands happens before the worktree is removed or
 the branch touched, so a fast-forward git refuses leaves everything exactly as it was. Where git
@@ -1588,7 +1589,13 @@ such a worktree alone.
 The checks for uncommitted or untracked files (`submit`, `ship`, `wt rm`, `wt prune`) skip an
 untracked device, FIFO or socket: git can never record one. A sandbox mounts `/dev/null` over stub
 paths (`.mcp.json`, `.bashrc`, `.vscode`, …) for the life of a command, and git lists each as an
-untracked file.
+untracked file. Where the path did not exist it makes an empty file there to mount over, which a
+killed session leaves behind. The same checks, ship's for gitignored files too, pass over such a
+**placeholder**: a plain file of no bytes and mode 0444 at a name Claude Code's sandbox protects, in
+any directory. All three, or it is a file like any other. `submit` and a removal say how many there
+were, submodules' own apart; `status` only leaves them out of `dirty`, and `commit` takes only one
+named itself. They go with a worktree that is removed. 5w deletes none elsewhere: one that a running
+sandbox uses is part of its write protection, and `claude doctor` names those left behind.
 
 Stacking records the parent in git-town's own config keys, so `git town sync` and friends work on
 these branches when git-town is installed, and nothing requires it when it is not. `5w wt setup`
@@ -1702,20 +1709,21 @@ and nothing 5w could check afterwards makes that safe. (The gate is `commit::gat
 stdin, so one that starts with `-` is a message. `--all` takes every change git lists — tracked
 files, deletions, and untracked files no ignore rule covers (`git add -A`, not `-u`: an agent's work
 is mostly new files) — and paths after `--` take only those, relative to where you stand inside the
-worktree, else to its top. A path must stay inside the worktree by its text, is never read as a
-glob or pathspec magic, and nothing ignored is taken. Git is never handed a path to read: 5w opens
-each file itself, one directory at a time from a handle on the worktree, never following a symlink
-(a directory swapped for a link while it runs is refused, not followed), hashes what it read
+worktree, else to its top. A sandbox's empty placeholder (*Worktrees*) is taken only where the path
+itself is named, not its directory. A path must stay inside the worktree by its text, is never read
+as a glob or pathspec magic, and nothing ignored is taken. Git is never handed a path to read: 5w
+opens each file itself, one directory at a time from a handle on the worktree, never following a
+symlink (a directory swapped for a link while it runs is refused, not followed), hashes what it read
 (`hash-object --stdin --no-filters`), and sets the index entry (`update-index --index-info`); a
 symlink is recorded as a link, and only if it points inside. The commit is written from the index
 (`write-tree`, `commit-tree`, then `update-ref` of `refs/heads/<branch>` itself, from the tip it
 read), so no worktree file is read for it; the reflog says `5w commit`, never the message, which is
-the caller's text. One run at a time per worktree: an advisory lock (`flock`) on
-`5w-commit.lock` in its git directory, which ends with the process, so a killed run blocks nothing
-(the file stays; a symlink or FIFO in its place is refused, not followed or waited on). A tracked
-file replaced by a directory commits as the file's deletion plus what the directory holds; a
-submodule's entry is still refused, gone or not. It prints one line: the branch, short sha and
-subject, and the `submit` to run next when a task names the branch.
+the caller's text. One run at a time per worktree: an advisory lock (`flock`) on `5w-commit.lock` in
+its git directory, which ends with the process, so a killed run blocks nothing (the file stays; a
+symlink or FIFO in its place is refused, not followed or waited on). A tracked file replaced by a
+directory commits as the file's deletion plus what the directory holds; a submodule's entry is still
+refused, gone or not. It prints one line: the branch, short sha and subject, and the `submit` to run
+next when a task names the branch; and one more where it left placeholders out.
 
 It refuses, each in one line: the primary checkout (the queue lives there, and 5w commits queue
 edits itself), the trunk, a perennial branch, a branch ref that is a symbolic ref, a worktree

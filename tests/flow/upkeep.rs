@@ -1641,8 +1641,16 @@ fn doctor_names_a_trunk_copy_of_a_branch_and_discard_copy_takes_only_an_exact_on
     );
     r.git(&r.main, &["add", "README"]);
 
+    // A sandbox's empty placeholder is no change, and it stays.
+    use std::os::unix::fs::PermissionsExt;
+    let stub = r.main.join(".zshrc");
+    std::fs::write(&stub, "").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let doc = r.ok(&r.main, &["doctor"]);
+    assert!(doc.contains("`5w wt discard-copy a/x`"), "{doc}");
     let out = r.ok(&r.main, &["wt", "discard-copy", "a/x"]);
     assert!(out.contains("discarded 2 file(s)"), "{out}");
+    std::fs::remove_file(&stub).expect("the placeholder stays");
     assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
     assert!(!r.main.join("new").exists());
     assert_eq!(

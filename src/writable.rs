@@ -182,6 +182,7 @@ pub fn config_lock(common: &Path) -> Option<Why> {
     if mount_root(&lock) == Some(true) {
         return None;
     }
+    // `git::placeholder` is the rule for one among a worktree's files.
     let placeholder = meta.len() == 0 && meta.permissions().mode() & 0o222 == 0;
     Some(match placeholder {
         true => Why::Placeholder(lock),
