@@ -408,6 +408,8 @@ fn ci_judges_a_branch_named_like_a_help_flag() {
         let args = ["ci", "--head", "c/x", "--base", "--branch", name];
         let err = r.refuses(&r.main, &args);
         assert!(err.contains("(5w ci --help)"), "{name}: {err}");
+        let err = r.refuses(&r.main, &["ci", "--head", "c/x", name]);
+        assert!(!err.contains("usage"), "{name}: {err}");
     }
     // Two of them empty: `--branch` would take `--trunk`, a branch no task names.
     let args = [
