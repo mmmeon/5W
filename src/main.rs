@@ -76,7 +76,8 @@ fn main() {
 
 /// `--no-color` is global: taken out wherever it stands as its own argument,
 /// so every command accepts it, except where it is text — the value of a flag
-/// that takes one (`--body`, `--expected`, `-m`/`--message`), `reject`'s reason
+/// that takes one (`--body`, `--expected`, `-m`/`--message`, and `ci`'s, whose
+/// branch name is a stranger's), `reject`'s reason
 /// and `report`'s text once they begin, and anything after `--`.
 fn take_no_color(args: Vec<String>) -> (Vec<String>, bool) {
     let mut out: Vec<String> = Vec::with_capacity(args.len());
@@ -103,7 +104,8 @@ fn take_no_color(args: Vec<String>) -> (Vec<String>, bool) {
                 }
                 _ => false,
             };
-        value = matches!(a.as_str(), "--body" | "--expected" | "-m" | "--message");
+        value = matches!(a.as_str(), "--body" | "--expected" | "-m" | "--message")
+            || out.first().is_some_and(|c| c == "ci") && ci::VALUED.contains(&a.as_str());
         out.push(a);
     }
     (out, found)
