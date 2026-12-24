@@ -1970,3 +1970,8 @@ Issues go to `mmmeon/5W`; `FIVEW_ISSUES=owner/repo` points them at a fork.
 ```
 cargo test        # unit tests + end-to-end tests against scratch git repos, and the output benchmark
 ```
+
+Two of the tests make a gpg key, which needs a Unix socket for gpg-agent. In a sandbox that forbids
+those they fail, saying so, and are not skipped: they cover signed queue commits and release
+verification. Under `pud run-jailed`, whose default jail is one, run the suite as
+`pud run-jailed --offline -- cargo test`; there is nothing to download.

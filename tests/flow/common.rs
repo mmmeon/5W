@@ -1346,6 +1346,17 @@ impl Drop for Releases {
     }
 }
 
+/// A gpg step that must work, with what gpg said where it did not: in a jail that
+/// forbids Unix sockets, that gpg-agent cannot start.
+pub fn gpg_worked(o: &Output) {
+    assert!(
+        o.status.success(),
+        "gpg failed ({}): {}",
+        o.status,
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
 /// A throwaway gpg home with one signing key, exported to `<root>/<name>.asc`.
 pub fn gpg_key(root: &Path, name: &str) -> impl Fn(&[&str]) -> Output {
     let home = root.join(format!("gnupg-{name}"));
@@ -1361,17 +1372,15 @@ pub fn gpg_key(root: &Path, name: &str) -> impl Fn(&[&str]) -> Output {
             .unwrap()
     };
     let uid = format!("{name} <{name}@example.com>");
-    assert!(
-        gpg(&["--quick-generate-key", &uid, "ed25519", "sign", "never"])
-            .status
-            .success()
-    );
+    gpg_worked(&gpg(&[
+        "--quick-generate-key",
+        &uid,
+        "ed25519",
+        "sign",
+        "never",
+    ]));
     let out = root.join(format!("{name}.asc"));
-    assert!(
-        gpg(&["--armor", "--export", "-o", out.to_str().unwrap()])
-            .status
-            .success()
-    );
+    gpg_worked(&gpg(&["--armor", "--export", "-o", out.to_str().unwrap()]));
     gpg
 }
 
