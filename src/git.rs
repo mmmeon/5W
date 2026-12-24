@@ -1772,8 +1772,90 @@ pub fn worktree_of(dir: &Path, branch: &str) -> Res<Option<PathBuf>> {
         .map(|w| w.path))
 }
 
+/// Names Claude Code's Bash sandbox protects in the directory a session started in,
+/// seen left behind or named in its docs (sandbox-reference.md, errors.md).
+const SANDBOXED: [&str; 23] = [
+    ".bash_profile",
+    ".bashrc",
+    ".claude/agents",
+    ".claude/commands",
+    ".claude/hooks",
+    ".claude/launch.json",
+    ".claude/loop.md",
+    ".claude/output-styles",
+    ".claude/routines",
+    ".claude/scheduled_tasks.json",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/skills",
+    ".claude/workflows",
+    ".gitconfig",
+    ".gitmodules",
+    ".idea",
+    ".mcp.json",
+    ".profile",
+    ".ripgreprc",
+    ".vscode",
+    ".zprofile",
+    ".zshrc",
+];
+
+/// Whether `path` is a placeholder a sandbox left: at a name it protects, an empty
+/// plain file of mode 0444, made there to mount over. It holds nothing, so what asks
+/// what a worktree would lose passes over it. Never deleted on its own: one a live
+/// sandbox uses is part of its write protection.
+pub fn placeholder(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    SANDBOXED.iter().any(|n| path.ends_with(n))
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_file() && m.len() == 0 && m.permissions().mode() & 0o7777 == 0o444)
+}
+
+/// The placeholders at `path` as git status lists it: itself, or, for a `.claude/`
+/// ignored whole, all in it. `None` where anything else is there but an empty directory.
+pub fn placeholders_at(path: &Path) -> Option<usize> {
+    if placeholder(path) {
+        return Some(1);
+    }
+    let real = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    if !real || !path.ends_with(".claude") {
+        return None;
+    }
+    let mut n = 0;
+    for e in std::fs::read_dir(path).ok()? {
+        let e = e.ok()?;
+        let hollow = || {
+            e.file_type().is_ok_and(|t| t.is_dir())
+                && std::fs::read_dir(e.path()).is_ok_and(|mut d| d.next().is_none())
+        };
+        if placeholder(&e.path()) {
+            n += 1;
+        } else if !hollow() {
+            return None;
+        }
+    }
+    (n > 0).then_some(n)
+}
+
+/// How many placeholders are untracked or ignored in the worktree at `dir`.
+pub fn placeholders(dir: &Path) -> usize {
+    let Ok(out) = status_with_ignored(dir) else {
+        return 0;
+    };
+    out.lines()
+        .filter_map(|l| l.strip_prefix("!! ").or_else(|| l.strip_prefix("?? ")))
+        .filter_map(|f| placeholders_at(&dir.join(f.trim_end_matches('/'))))
+        .sum()
+}
+
+/// `2 sandbox placeholders`, or nothing for none.
+pub fn say_placeholders(n: usize) -> Option<String> {
+    let s = if n == 1 { "" } else { "s" };
+    (n > 0).then(|| format!("{n} sandbox placeholder{s}"))
+}
+
 /// Any change at all, untracked files included, except an untracked path that is a
-/// device, FIFO or socket: git can never record one. A sandbox mounts `/dev/null`
+/// sandbox's `placeholder` or a device, FIFO or socket: git can never record one. A sandbox mounts `/dev/null`
 /// over stub paths (`.mcp.json`, `.bashrc`, …) for the life of a command; the
 /// directory lists each as a file, so git reports it untracked. A submodule
 /// counts by the commit it has checked out, not by what is uncommitted in it:
@@ -1832,7 +1914,8 @@ fn changes<'a>(out: &'a [u8], dir: &'a Path) -> impl Iterator<Item = &'a [u8]> {
             if code.starts_with(b"R") || code.starts_with(b"C") {
                 entries.next(); // the path it was renamed or copied from
             }
-            if !(code == b"?? " && unrecordable(&dir.join(std::ffi::OsStr::from_bytes(path)))) {
+            let at = dir.join(std::ffi::OsStr::from_bytes(path));
+            if !(code == b"?? " && (unrecordable(&at) || placeholder(&at))) {
                 return Some(path);
             }
         }

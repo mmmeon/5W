@@ -881,6 +881,7 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         .collect();
     writable::require(repo, &removals, &rerun(repo, "prune", &["--yes".into()]))?;
     crate::lint::say_note();
+    let mut passed = 0;
     for (b, tip, w) in &go {
         // Checked again at the moment of removal: anything that changed since the
         // scan stops the run, and children went first, so no parent is left dangling.
@@ -897,6 +898,7 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         }
         if let Some(dir) = w {
             let subs = submodules_to_drop(dir, b, false)?;
+            passed += git::placeholders(dir);
             drop_submodules(dir, &subs)?;
             unlink(repo, dir)?;
             git::worktree_remove(p, dir)?;
@@ -905,6 +907,9 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         git::delete_branch_at(p, b, tip)?;
         git::config_remove_section(p, &format!("git-town-branch.{b}"));
         println!("removed {b} {}", at(w));
+    }
+    if let Some(s) = git::say_placeholders(passed) {
+        println!("wt prune: {s} went with the worktrees, empty");
     }
     println!("wt prune: removed {} branch(es)", go.len());
     finish()
@@ -1631,6 +1636,7 @@ pub fn remove(repo: &Repo, branch: &str, force: bool, discard_ignored: bool) -> 
         &[Part::Removal(dir.clone())],
         &rerun(repo, "rm", &args),
     )?;
+    let passed = git::placeholders(&dir);
     drop_submodules(&dir, &subs)?;
     let n = unlink(repo, &dir)?;
     if n > 0 {
@@ -1638,6 +1644,9 @@ pub fn remove(repo: &Repo, branch: &str, force: bool, discard_ignored: bool) -> 
     }
     git::worktree_remove(&repo.primary, &dir)?;
     println!("wt: removed {} (branch {branch} kept)", dir.display());
+    if let Some(s) = git::say_placeholders(passed) {
+        println!("wt: {s} went with it, empty");
+    }
     Ok(())
 }
 
@@ -1692,7 +1701,9 @@ fn working_changes(dir: &Path) -> Res<Changes> {
     }
     let raw = git::raw_diff(dir, "HEAD", None)?;
     let mut v = raw_changes(&raw);
-    for p in git::untracked(dir)?.split('\0').filter(|s| !s.is_empty()) {
+    let untracked = git::untracked(dir)?;
+    let real = |p: &&str| !p.is_empty() && !git::placeholder(&dir.join(p));
+    for p in untracked.split('\0').filter(real) {
         let old = v.remove(p).and_then(|(o, _)| o);
         v.insert(p.to_string(), (old, Some((String::new(), String::new()))));
     }
