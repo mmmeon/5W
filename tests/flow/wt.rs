@@ -468,7 +468,11 @@ fn wt_new_over_a_deleted_worktree_under_another_root_leaves_no_branch() {
         assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
         let config = std::fs::read_to_string(r.main.join(".git/config")).unwrap();
         assert!(!config.contains("s/a"), "{config}");
-        assert!(err.contains("`git worktree remove "), "{err}");
+        assert!(
+            err.contains(&format!("`git worktree remove {}`", old.display()))
+                && err.contains("`git worktree repair <its new path>`"),
+            "{err}"
+        );
         r.git(&r.main, &["worktree", "remove", old.to_str().unwrap()]);
         assert!(run().status.success());
     }
@@ -485,6 +489,54 @@ fn wt_new_over_a_record_with_a_dangling_symlink_at_its_path_leaves_no_branch() {
     assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
     let config = std::fs::read_to_string(r.main.join(".git/config")).unwrap();
     assert!(!config.contains("s/a"), "{config}");
+    // What it names clears the way.
+    assert!(
+        err.contains(&format!("`rm {}`, then `git worktree prune`", wt.display())),
+        "{err}"
+    );
+    std::fs::remove_file(&wt).unwrap();
+    r.git(&r.main, &["worktree", "prune"]);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+}
+
+/// The same symlink with no record of a worktree there: nothing to prune.
+#[test]
+fn wt_new_over_a_dangling_symlink_says_to_delete_it() {
+    let r = Repo::new("newlink");
+    let dir = r.root.join("wt/s-a");
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(r.root.join("nowhere"), &dir).unwrap();
+    let err = r.fails(&r.main, &["wt", "new", "s/a"]);
+    assert!(
+        err.contains(&format!("`rm {}`", dir.display())) && !err.contains("prune"),
+        "{err}"
+    );
+    std::fs::remove_file(&dir).unwrap();
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+}
+
+/// The record is under an earlier worktree root, with a symlink to nothing at its
+/// path: `git worktree remove` fails there, so the refusal names the prune.
+#[test]
+fn wt_new_over_a_dangling_symlink_under_another_root_names_the_prune() {
+    let r = Repo::new("newstalelinkroot");
+    let old = deleted_by_hand(&r);
+    std::os::unix::fs::symlink(r.root.join("nowhere"), &old).unwrap();
+    let args = ["wt", "new", "s/a"];
+    let run = || {
+        let mut c = Command::new(bin5w());
+        c.args(args).current_dir(&r.main);
+        env(&mut c, &r.root);
+        c.env("FIVEW_WT_ROOT", r.root.join("wt2")).output().unwrap()
+    };
+    let err = refusal(&run(), &args);
+    assert!(
+        err.contains("`git worktree prune` drops the record") && !err.contains("worktree remove"),
+        "{err}"
+    );
+    assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
+    r.git(&r.main, &["worktree", "prune"]);
+    assert!(run().status.success());
 }
 
 /// A locked worktree may be on a disk that is away: its record is not dead,

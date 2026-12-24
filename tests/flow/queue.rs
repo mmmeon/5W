@@ -2055,8 +2055,9 @@ fn status_groups_rows_by_who_they_wait_on() {
     assert_eq!(r.ok(&r.main, &["status", "@none"]), "(nothing open)\n");
 }
 
-/// A `submitted:` that names no one commit (a shared prefix, one too short) says nothing about whether the branch
-/// moved: neither `true` nor the `since: null` of a rewritten branch.
+/// A `submitted:` that names no one commit (a shared prefix, one too short, none at
+/// all) says nothing about whether the branch moved: neither `true` nor the
+/// `since: null` of a rewritten branch.
 #[test]
 fn status_does_not_call_a_branch_moved_over_an_unclear_submitted() {
     let r = Repo::new("statusunclear");
@@ -2070,8 +2071,12 @@ fn status_does_not_call_a_branch_moved_over_an_unclear_submitted() {
     let row = "- [ ] #1 one";
     let queue = r.tasks();
     assert!(queue.contains(row), "{queue}");
-    for sub in [&a[..7], &a[..6]] {
-        let by_hand = format!("- [~] #1 one branch:a/x submitted:{sub}");
+    for sub in [
+        format!(" submitted:{}", &a[..7]),
+        format!(" submitted:{}", &a[..6]),
+        String::new(),
+    ] {
+        let by_hand = format!("- [~] #1 one branch:a/x{sub}");
         std::fs::write(r.main.join("TASKS.md"), queue.replace(row, &by_hand)).unwrap();
         r.git(&r.main, &["commit", "-qam", "chore(tasks): submit #1"]);
         let json = r.ok(&r.main, &["status", "--json"]);

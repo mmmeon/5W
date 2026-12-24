@@ -359,18 +359,39 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
             ));
         }
         restore_lineage(repo, &branch, &before);
-        // Git names what clears a record at the new path, not one elsewhere.
-        let clear = records
-            .iter()
-            .filter(named)
-            .find(|w| !here(&w.path) && w.path.symlink_metadata().is_err())
-            .map(|w| {
-                format!(
-                    "; nothing is there: `git worktree remove {}` drops the record",
-                    shell_path(&w.path)
-                )
-            });
-        return Err(e + &clear.unwrap_or_default());
+        // Git names what clears a record at the new path, not one elsewhere, nor a
+        // symlink to nothing: it calls that a path that exists.
+        let link = |at: &Path| at.symlink_metadata().is_ok();
+        let clear = if link(&dir) && !dir.exists() {
+            let prune = match records.iter().any(|w| here(&w.path)) {
+                true => {
+                    ", then `git worktree prune` to drop the record of the worktree that was there"
+                }
+                false => "",
+            };
+            format!(
+                "; it is a symlink to nothing: `rm {}`{prune}",
+                shell_path(&dir)
+            )
+        } else if let Some(w) = records.iter().filter(named).find(|w| !here(&w.path)) {
+            // `git worktree remove` fails on a path where anything is.
+            let (what, drop) = match link(&w.path) {
+                true => (
+                    "only a symlink to nothing is there",
+                    "git worktree prune".to_string(),
+                ),
+                false => (
+                    "nothing is there",
+                    format!("git worktree remove {}", shell_path(&w.path)),
+                ),
+            };
+            format!(
+                "; {what}: `{drop}` drops the record, or if that worktree was moved, `git worktree repair <its new path>` keeps it"
+            )
+        } else {
+            String::new()
+        };
+        return Err(e + &clear);
     }
     link(repo, &dir)?;
     if seen.iter().any(|s| s == "--install") {
