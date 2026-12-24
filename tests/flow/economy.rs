@@ -299,6 +299,8 @@ fn reading_a_plain_queue_asks_git_nothing_about_links() {
         assert!(o.status.success(), "{o:?}");
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(!calls.contains("git ls-tree"), "{cmd:?}:\n{calls}");
+        // Nor whether the checkout is behind: its marker says so.
+        assert!(!calls.contains("git hash-object"), "{cmd:?}:\n{calls}");
         assert!(calls.lines().count() <= 13, "{cmd:?}:\n{calls}");
     }
 }

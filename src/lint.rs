@@ -433,7 +433,7 @@ fn unarchived(
             // No marker: a deliberate move, judged by its subject once committed.
             let Some(fix) = missed else { return };
             let why = format!(
-                "the trunk checkout missed a commit to {}, and `{fix}` catches it up",
+                "the trunk checkout missed a commit to {} — {fix}",
                 repo.trunk
             );
             for id in back {

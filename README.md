@@ -527,28 +527,51 @@ such fix is `git -C <checkout>` with absolute paths, so typed in a worktree it s
 trunk checkout; and `5w ci --branch` reports a queue or archive that is a
 symlink on the trunk rather than reading the link as an empty queue. A temporary file or private index a killed run left in the
 git dir (`5w-write-<pid>-<n>-<file>`, `5w-index-<pid>`) is removed by the next write, under the lock. If the checkout cannot take a change the trunk already has
-(its `index.lock` held), the refusal names the rows committed and a fix that applies that commit's
-own diff to the working files and index, keeping anything else in them (`--3way` where a hand
-edit is in the way); both index entries change in one `update-index`, so a failure leaves neither
+(its `index.lock` held, or its files read-only, as a sandbox mounts them), the edit has landed: it
+exits 0, since a caller that reads a failure repeats the edit and an `add` adds twice, and says on
+stderr which rows were committed and a fix. A commit that did not land still exits 1. The fix is one
+command for every commit the checkout missed so far, the same one `5w doctor` names: it applies the trunk's
+diff to the working files and index, each where it is behind. Where a working file is edited by hand a diff can meet the
+edit (and `git apply --3way` refuses a file that is not as the index has it), so the message names a write instead: any 5w edit made
+where the checkout can be written takes the missed rows in and keeps the hand edits; both index entries change in one `update-index`, so a failure leaves neither
 moved and that diff applies. Left so, the next write usually catches the checkout up first (`checkout caught up:
-#2`): where its index entries are a recent trunk commit's files exactly, the index takes the
+#2`): where its index entries are, exactly, the files of a trunk commit since the marker's (with no marker, one of the last ten before the tip), the index takes the
 trunk's, and each working row changed since takes the trunk's version unless edited there by
-hand. Not after a repo's first archive: the checkout's queue still holds the rows the trunk's new
-archive has, so every command refuses on duplicate ids before a write can run, and that refusal
-names the same diff to apply. Its index lacks the archive too, so an ordinary `git commit` there
-would take the archive off the trunk (after a later archive, its new rows): `5w doctor` names that
-diff as well, and `lint` (the pre-commit hook, a push) refuses the closed rows it would move back into
+hand.
+
+Until then the checkout's files are behind the trunk, and a marker says so: `5w-behind-<trunk>` in
+the git dir, holding the trunk's tip before the first commit the working files missed and after the
+last. With no marker, a read takes the working file as before and pays one file lookup for the queue and one for the archive, and no git
+command, to know it. With one, the working files are compared, byte for byte, with the trunk's versions
+from its tip back to that commit and no further, however long the history. Files that are one of those versions
+hold no edit, so every command, reads and edits, takes the trunk's committed copy. With a hand edit in either
+file (a row added on top of an old copy), both are read as the checkout has them, the archive without the rows
+the checkout's queue still holds. The checkout is behind while a row the missed commits changed reads there
+otherwise than the trunk has it, and one line on stderr says so: the rows it lacks, which the next write that can reach the
+files takes in, and the rows it differs on (an id both took, a row reworded or deleted), which stay as they are and
+are named, and the marker kept, until they are settled by hand. A marker whose first commit is not on the trunk's history
+(reset, rewritten), or that is garbage or no regular file, is not trusted: the trunk's last 1000 commits are looked through instead, and a file
+that is none of their versions is read as it is. An older version put back by hand while no commit
+was missed has no marker, and is read as it is, like any other hand edit; put back while a marker stands, it
+cannot be told from the miss, and reads as the trunk. `5w doctor` notes files left behind. It also looks
+through the trunk's last 1000 commits where there is no marker, for a checkout an older 5w left behind, so it notes
+such a hand revert too. The next write that reaches the checkout, or `5w lint --staged`, removes a
+marker the checkout has caught up with.
+
+After a missed first archive the checkout reads as above, but its index lacks the archive too, so an ordinary `git commit` there
+would take the archive off the trunk (after a later archive, its new rows): `5w doctor` names
+what catches it up as well (that diff, or a write), and `lint` (the pre-commit hook, a push) refuses the closed rows it would move back into
 the queue. The hook cannot see the commit's subject yet, and a missed archive stages exactly what a
 deliberate unarchive does, so a commit the checkout's index missed leaves a marker,
 `5w-missed-<trunk>` in the git dir, holding the trunk's tip before and after: the hook reads an
-archived row back in the queue as the missed commit, naming the diff, only while the marker stands
+archived row back in the queue as the missed commit, naming the same, only while the marker stands
 for the checkout — while a row those commits changed or moved reads, in its staged queue and
 archive, otherwise than the trunk has it. Other staged edits do not matter: a row added by hand
-over a missed archive is still refused. Once the checkout is fixed by hand (that diff applied, or
+over a missed archive is still refused. Once the checkout is fixed by hand (the diff applied, or
 the files restored), the marker is left over and a deliberate unarchive staged after passes; its
 limit is a row the missed commits archived themselves, which reads as the miss while the marker
-stands (`5w lint --staged` before staging that unarchive clears it). A write that catches the checkout up or updates its index removes it, and so does the hook
-(`5w lint --staged`) once it no longer stands; `5w doctor` names the diff while it stands and notes
+stands (`5w lint --staged` before staging that unarchive clears it). A write that catches the checkout up or updates its index removes `5w-missed-<trunk>`, and so does the hook
+(`5w lint --staged`) once it no longer stands; `5w doctor` names what catches it up while it stands and notes
 one left over, removing nothing. While the queue or archive is in conflict in the trunk checkout
 (unmerged, mid-merge), writes refuse until it is resolved and `git add`ed: one would collapse the
 conflict to a single entry and leave the markers in the file. `5w doctor` names such a conflict, a git conflict
@@ -1837,8 +1860,8 @@ git commands) above, for the others the link's `rm` and, where the trunk has the
 checkout` of it from there — never a copy through the link, which would bring what it points at
 into the checkout. The directories on the way are checked once, before the read, so a directory
 swapped for a link during the run is still followed. A FIFO or device in place of
-any of them, the lock, the failure record or the missed-archive marker is refused before it is
-opened (`rm` it), rather than waited on; only a swap in the instant between that check and the
+any of them, the lock, or the failure record is refused before it is
+opened (`rm` it), rather than waited on, and in place of a missed-commit marker it is not opened either (the marker counts as unusable); only a swap in the instant between that check and the
 open can still make 5w wait. None is read past a size no honest one reaches: 32 MB for the queue,
 the archive and a doc a brief cites, 1 MB for `.5w.toml`, the links file and `PROTOCOL.md`, 16 MB
 for a report or the failure record; a larger one is refused. What an error quotes from them is escaped and cut short. The hooks follow the same rule wherever

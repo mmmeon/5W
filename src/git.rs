@@ -3715,19 +3715,6 @@ pub fn verify(dir: &Path, spec: &str) -> Option<String> {
     )
 }
 
-/// Whether `rev` names a commit this repository has.
-pub fn has_commit(dir: &Path, rev: &str) -> bool {
-    ok(
-        dir,
-        &[
-            "cat-file",
-            "-e",
-            "--end-of-options",
-            &format!("{rev}^{{commit}}"),
-        ],
-    )
-}
-
 /// A blob's bytes as they are, for a caller that reads the failure.
 pub fn blob_raw(dir: &Path, oid: &str) -> Res<Out> {
     raw(
