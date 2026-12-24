@@ -895,11 +895,10 @@ pub fn busy_branches(repo: &Repo) -> Res<std::collections::BTreeMap<String, Busy
                 held.push((s.strip_prefix("refs/heads/").unwrap_or(s).to_string(), op));
             }
         }
-        // Three lines an entry: the ref, its old id, its new one.
+        // Three lines an entry: the ref, then two object ids.
         if let Some(s) = read("rebase-merge/update-refs") {
             held.extend(
                 s.lines()
-                    .step_by(3)
                     .filter_map(|l| l.strip_prefix("refs/heads/"))
                     .map(|b| (b.to_string(), "rebase")),
             );

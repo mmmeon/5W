@@ -2167,25 +2167,47 @@ fn run_the_named(r: &Repo, out: &str) -> Vec<String> {
         .map(String::from)
         .collect();
     for c in &cmds {
-        let words: Vec<&str> = c.split(' ').collect();
-        assert_eq!(words[0], "git", "{out}");
-        r.git(&r.main, &words[1..]);
+        assert!(c.starts_with("git "), "{out}");
+        let mut sh = Command::new("sh");
+        sh.args(["-ec", c]).current_dir(&r.main);
+        env(&mut sh, &r.root);
+        let o = sh.output().unwrap();
+        assert!(o.status.success(), "{c}: {o:?}");
     }
     cmds
 }
 
-/// #220: with the worktree's directory gone there is nowhere to finish or abort
+/// #220: with the worktree's directory or `.git` file gone there is nowhere to finish or abort
 /// the rebase: what is left of it is pruned, after an unlock if it is locked.
 #[test]
 fn ship_names_the_prune_for_a_rebase_in_a_worktree_that_is_gone() {
-    for (name, locked) in [("busygone", false), ("busygonelocked", true)] {
+    for (name, locked, whole) in [
+        ("busygone", false, true),
+        ("busygonegit", false, false),
+        ("busygonelocked", true, true),
+    ] {
         let (r, wt) = branch_in_a_worktree(name);
+        // A path the shell splits, unless it is quoted.
+        let moved = r.root.join("a worktree");
+        r.git(
+            &r.main,
+            &[
+                "worktree",
+                "move",
+                wt.to_str().unwrap(),
+                moved.to_str().unwrap(),
+            ],
+        );
+        let wt = moved;
         stop_a_rebase(&r, &wt);
         let at = std::fs::canonicalize(&wt).unwrap();
         if locked {
             r.git(&r.main, &["worktree", "lock", at.to_str().unwrap()]);
         }
-        std::fs::remove_dir_all(&wt).unwrap();
+        match whole {
+            true => std::fs::remove_dir_all(&wt).unwrap(),
+            false => std::fs::remove_file(wt.join(".git")).unwrap(),
+        }
         let trunk = r.git(&r.main, &["rev-parse", "main"]);
         let out = r.refuses(&r.main, &["ship", "s/p"]);
         assert!(out.contains("s/p is mid-rebase in "), "{out}");
@@ -2193,7 +2215,7 @@ fn ship_names_the_prune_for_a_rebase_in_a_worktree_that_is_gone() {
         assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
         let mut want = vec![];
         if locked {
-            want.push(format!("git worktree unlock {}", at.display()));
+            want.push(format!("git worktree unlock '{}'", at.display()));
         }
         want.push("git worktree prune".to_string());
         assert_eq!(run_the_named(&r, &out), want, "{out}");
