@@ -1691,6 +1691,13 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
             review::ref_name(id)
         ));
     }
+    let open = |id: &u64| tasks.iter().any(|t| t.id == *id && t.state != State::Done);
+    for id in review::silent(repo).into_iter().filter(open) {
+        notes.push(format!(
+            "{} holds no review event, so #{id} reads open — `git log {0}` shows what is on it, and `git update-ref -d {0}` clears it so that the task can be submitted",
+            review::ref_name(id)
+        ));
+    }
     for remote in review::unfetched_remotes(repo) {
         notes.push(format!(
             "{remote} is not fetched for review refs, so submitted work reads open here — `git config --add remote.{remote}.fetch \"+refs/5w/*:refs/5w/*\"`"
@@ -2147,6 +2154,16 @@ pub fn submit_at(
         && *b != branch
     {
         bail!("#{id} names branch {b}, not {branch}");
+    }
+    // Its own review's last commit is no work, and submitted would read as the
+    // one the review opened on: every round below it would be lost.
+    if [review::ref_name(id), review::log_ref_name(id)]
+        .iter()
+        .any(|r| git::rev(&repo.primary, r).as_deref() == Some(tip))
+    {
+        bail!(
+            "{branch} is at #{id}'s review ref, not at work of its own; put it back on your commits (`git branch -f {branch} <commit>`), then submit"
+        );
     }
     let prev = review::last(repo, id);
     let mut worker = worker.clone();

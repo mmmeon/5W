@@ -348,6 +348,72 @@ fn a_moved_context_is_refused_with_its_range_diff_and_one_reaccept_lands_it() {
     r.lint_history();
 }
 
+/// The work's commit messages are the worker's: one that reads as a later submit
+/// does not undo the reject.
+#[test]
+fn a_submit_forged_in_the_work_does_not_hide_a_reject() {
+    let r = Repo::new("rejectforged");
+    r.ok(&r.main, &["add", "x"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    std::fs::write(wt.join("f"), "1\n").unwrap();
+    r.git(&wt, &["add", "f"]);
+    let mut c = Command::new("git");
+    c.args([
+        "commit",
+        "-qm",
+        "work\n\nReview: submit\nTask: 1\nBranch: a/x",
+    ])
+    .current_dir(&wt);
+    env(&mut c, &r.root);
+    c.env("GIT_COMMITTER_DATE", "2040-01-01T00:00:00Z");
+    assert!(c.status().unwrap().success());
+    r.ok(&r.main, &["submit", "1", "a/x"]);
+    r.ok(&r.main, &["reject", "1", "no"]);
+    r.ok(&r.main, &["set", "1", "branch", "a/other"]);
+    let err = r.refuses(&r.main, &["ship", "a/x"]);
+    assert!(err.contains("a/x was rejected for #1"), "{err}");
+}
+
+/// A branch pointed at a review ref, another task's or its own, hides no reject
+/// recorded there.
+#[test]
+fn submitting_a_review_commit_does_not_hide_a_reject() {
+    let r = Repo::new("rejecthidden");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["add", "two"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    r.commit_in(&r.wt("a/x"), "f", "1\n");
+    r.ok(&r.main, &["submit", "2", "a/x"]);
+    r.ok(&r.main, &["reject", "2", "no"]);
+    r.ok(&r.main, &["set", "2", "branch", "a/other"]);
+    r.git(&r.main, &["branch", "b/y", "refs/5w/review/2"]);
+    r.ok(&r.main, &["submit", "1", "b/y"]);
+    let still = || {
+        let err = r.refuses(&r.main, &["ship", "a/x"]);
+        assert!(err.contains("a/x was rejected for #2"), "{err}");
+    };
+    still();
+    let own = ["submit", "2", "a/other"];
+    r.git(&r.main, &["branch", "a/other", "refs/5w/review/2"]);
+    let err = r.refuses(&r.main, &own);
+    assert!(err.contains("is at #2's review ref"), "{err}");
+    // An older commit of it, below a note, and with work on top.
+    let old = r.git(&r.main, &["rev-parse", "refs/5w/review/2"]);
+    let note = r.git(
+        &r.main,
+        &["commit-tree", "a/x^{tree}", "-p", &old, "-m", "a note"],
+    );
+    r.git(&r.main, &["update-ref", "refs/5w/review/2", &note]);
+    r.ok(&r.main, &own);
+    still();
+    r.ok(&r.main, &["reject", "2", "no"]);
+    r.ok(&r.main, &["wt", "add", "a/other"]);
+    r.commit_in(&r.wt("a/other"), "g", "1\n");
+    r.ok(&r.main, &own);
+    still();
+}
+
 /// #210: a rejected branch its task moved off is still a rejected branch, with
 /// `require_task` off too: while the new branch is open, submitted, itself sent
 /// back, and once the task has closed and been archived.

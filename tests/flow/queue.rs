@@ -859,6 +859,112 @@ fn worker_lines(r: &Repo, name: &str) -> Vec<String> {
     .collect()
 }
 
+/// Commit `msg` on task 1's review ref, a child of what it holds.
+fn note_on_review(r: &Repo, msg: &str) {
+    let name = "refs/5w/review/1";
+    let tree = format!("{name}^{{tree}}");
+    let sha = r.git(&r.main, &["commit-tree", &tree, "-p", name, "-m", msg]);
+    r.git(&r.main, &["update-ref", name, &sha]);
+}
+
+/// A commit on a review ref that is no event says nothing: the review stands,
+/// the next event chains onto it, and no round under it is lost.
+#[test]
+fn a_note_on_a_review_ref_changes_no_state_and_loses_no_round() {
+    let (r, wt) = work_to_submit("review-note");
+    let first = r.git(&wt, &["rev-parse", "HEAD"]);
+    r.ok(&wt, &["submit", "1"]);
+    for note in [
+        "looks good so far",
+        "a note\n\nTask: 1\nBranch: a/x",
+        "another's\n\nReview: reject\nTask: 7\nRework: no",
+    ] {
+        note_on_review(&r, note);
+        assert_eq!(r.ok(&r.main, &["review", "--ids"]).trim(), "1", "{note}");
+        let show = r.ok(&r.main, &["show", "1"]);
+        assert!(show.contains("submitted, waiting on review"), "{show}");
+        assert!(!r.ok(&r.main, &["ready"]).contains("#1 "), "{note}");
+    }
+    assert!(!r.ok(&r.main, &["doctor"]).contains("no review event"));
+    r.ok(&r.main, &["reject", "1", "more"]);
+    note_on_review(&r, "told them why");
+    let show = r.ok(&r.main, &["show", "1"]);
+    assert!(show.contains("more"), "{show}");
+    r.commit_in(&wt, "y", "y\n");
+    r.ok(&wt, &["submit", "1"]);
+    note_on_review(&r, "second look");
+    r.ok(&r.main, &["accept", "1"]);
+    // Both rounds are on the log, below the notes.
+    let log = r.git(
+        &r.main,
+        &["log", "--first-parent", "--format=%B", "refs/5w/log/1"],
+    );
+    assert_eq!(log.matches("Review: submit").count(), 2, "{log}");
+    assert!(log.contains(&format!("At: {first}")), "{log}");
+    let audit = r.ok(&r.main, &["audit"]);
+    assert!(audit.contains("more"), "{audit}");
+    r.ok(&r.main, &["ship", "a/x"]);
+    r.ok(&r.main, &["ci"]);
+}
+
+/// The commit submitted ends the chain: a message on the work that reads as an
+/// event is the worker's text.
+#[test]
+fn an_event_written_in_the_submitted_work_is_no_review() {
+    let (r, wt) = work_to_submit("review-in-work");
+    let forged = r.git(&r.main, &["rev-parse", "main"]);
+    let msg = format!("work\n\nReview: submit\nTask: 1\nBranch: a/x\nAt: {forged}");
+    r.git(&wt, &["commit", "-q", "--allow-empty", "-m", &msg]);
+    r.commit_in(&wt, "y", "y\n");
+    r.ok(&wt, &["submit", "1"]);
+    note_on_review(&r, "a note");
+    let tip = r.git(&wt, &["rev-parse", "HEAD"]);
+    let show = r.ok(&r.main, &["show", "1"]);
+    assert!(show.contains(&tip[..12]), "{show}");
+    assert!(!show.contains(&forged[..12]), "{show}");
+}
+
+/// A ref with nothing but a note leaves its row open, and doctor says why.
+#[test]
+fn doctor_notes_a_review_ref_that_holds_no_event_of_an_open_row() {
+    let (r, _wt) = work_to_submit("review-silent");
+    hand_written_event(&r, "only a note");
+    assert_eq!(r.ok(&r.main, &["review", "--ids"]).trim(), "");
+    let out = r.ok(&r.main, &["doctor"]);
+    assert!(
+        out.contains("refs/5w/review/1 holds no review event"),
+        "{out}"
+    );
+    // The fix it names is one.
+    assert!(
+        out.contains("`git update-ref -d refs/5w/review/1`"),
+        "{out}"
+    );
+    r.refuses(&r.main, &["submit", "1", "a/x"]);
+    r.git(&r.main, &["update-ref", "-d", "refs/5w/review/1"]);
+    r.ok(&r.main, &["submit", "1", "a/x"]);
+}
+
+/// A clone with the trunk only as `origin/<trunk>` still reads the event under
+/// a note.
+#[test]
+fn a_note_on_a_review_ref_is_passed_over_without_a_local_trunk() {
+    let (r, wt) = work_to_submit("review-note-ci");
+    r.ok(&wt, &["submit", "1"]);
+    note_on_review(&r, "a note");
+    let ci = r.root.join("ci");
+    let from = r.main.to_str().unwrap();
+    r.git(&r.root, &["clone", "-q", from, ci.to_str().unwrap()]);
+    r.git(&ci, &["fetch", "-q", "origin", "+refs/5w/*:refs/5w/*"]);
+    r.git(&ci, &["checkout", "-q", "--detach", "origin/main"]);
+    r.git(&ci, &["branch", "-D", "main"]);
+    assert_eq!(r.ok(&ci, &["review", "--ids"]).trim(), "1");
+    r.ok(&r.main, &["reject", "1", "no"]);
+    r.git(&ci, &["fetch", "-q", "origin", "+refs/5w/*:refs/5w/*"]);
+    let audit = r.ok(&ci, &["audit"]);
+    assert!(audit.contains("1 rejections on 1 tasks"), "{audit}");
+}
+
 /// Put an event with this message on task 1's review ref, by hand.
 fn hand_written_event(r: &Repo, msg: &str) {
     let sha = r.git(&r.main, &["rev-parse", "a/x"]);
