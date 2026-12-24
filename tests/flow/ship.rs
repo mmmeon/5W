@@ -2421,6 +2421,128 @@ fn ship_refuses_a_branch_mid_rebase_in_a_linked_worktree() {
     assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
 }
 
+/// #236: with the trunk itself mid-rebase no worktree shows it checked out: a landing
+/// or a queue commit moved its ref, and the rebase could not finish.
+#[test]
+fn nothing_moves_a_trunk_that_is_mid_rebase() {
+    let (r, _) = branch_in_a_worktree("busytrunk");
+    r.ok(&r.main, &["add", "other"]);
+    stop_a_rebase(&r, &r.main);
+    let state = || {
+        [
+            r.git(&r.main, &["rev-parse", "main"]),
+            r.git(&r.main, &["rev-parse", "s/p"]),
+            r.git(&r.main, &["for-each-ref", "refs/5w"]),
+            r.git(&r.main, &["status"]),
+        ]
+    };
+    let before = state();
+    let at = std::fs::canonicalize(&r.main).unwrap();
+    for (args, then) in [
+        (&["ship", "s/p", "--sync"][..], "ship again"),
+        (&["ship", "s/p", "--force"], "ship again"),
+        (&["add", "third"], "repeat the queue edit"),
+        (&["set", "2", "level", "1"], "repeat the queue edit"),
+        (&["accept", "1"], "repeat the queue edit"),
+        (&["done", "2", "--self"], "repeat the queue edit"),
+    ] {
+        let err = r.refuses(&r.main, args);
+        assert!(
+            err.contains(&format!(
+                "main is mid-rebase in {}; finish or",
+                at.display()
+            )) && err.trim_end().ends_with(&format!("then {then}")),
+            "{args:?}: {err}"
+        );
+        assert_eq!(state(), before, "{args:?}");
+    }
+    // What moves no trunk goes on, and the rebase finishes.
+    r.ok(&r.main, &["ready"]);
+    r.git(&r.main, &["rebase", "--continue"]);
+    r.ok(&r.main, &["accept", "1"]);
+    r.ok(&r.main, &["ship", "s/p", "--sync"]);
+    assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+
+    // A bisect of the trunk writes no ref.
+    r.git(&r.main, &["bisect", "start", "HEAD", "HEAD~2"]);
+    r.ok(&r.main, &["add", "during a bisect"]);
+    r.git(&r.main, &["bisect", "reset"]);
+    assert!(r.tasks().contains("during a bisect"));
+}
+
+/// #236: a trunk moved under its own rebase: an abort would put it back where that
+/// began, dropping what landed since, so the refusal names what ends it in place.
+#[test]
+fn a_trunk_moved_under_its_rebase_is_never_told_to_abort_it() {
+    let r = Repo::new("busymoved");
+    r.ok(&r.main, &["add", "one"]);
+    stop_a_rebase(&r, &r.main);
+    let tree = r.git(&r.main, &["rev-parse", "main^{tree}"]);
+    let landed = r.git(
+        &r.main,
+        &["commit-tree", "-p", "main", "-m", "landed", &tree],
+    );
+    r.git(&r.main, &["update-ref", "refs/heads/main", &landed]);
+    let err = r.refuses(&r.main, &["add", "two"]);
+    assert!(
+        err.contains("has moved since that began")
+            && err.contains("`git rebase --quit` there")
+            && !err.contains("finish or abort"),
+        "{err}"
+    );
+    r.git(&r.main, &["rebase", "--quit"]);
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), landed);
+    r.git(&r.main, &["switch", "-q", "main"]);
+    r.ok(&r.main, &["add", "two"]);
+    assert_eq!(r.git(&r.main, &["rev-parse", "main~1"]), landed);
+}
+
+/// #236: another worktree's `rebase --update-refs` is to write the trunk at its end,
+/// though the primary has it checked out, and a bisect of it there does not hide that.
+#[test]
+fn nothing_moves_a_trunk_another_worktrees_rebase_is_to_write() {
+    let r = Repo::new("busyupdaterefs");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["add", "two"]);
+    r.ok(&r.main, &["wt", "new", "s/p"]);
+    let wt = r.wt("s/p");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    // Git leaves out a branch some worktree has checked out when the rebase begins.
+    r.git(&r.main, &["checkout", "-q", "--detach"]);
+    r.git(
+        &wt,
+        &[
+            "-c",
+            "sequence.editor=sed -i 1s/pick/edit/",
+            "rebase",
+            "-qi",
+            "--update-refs",
+            "HEAD~2",
+        ],
+    );
+    r.git(&r.main, &["switch", "-q", "main"]);
+    let main = r.git(&r.main, &["rev-parse", "main"]);
+    let at = std::fs::canonicalize(&wt).unwrap();
+    let says = format!("main is mid-rebase in {}; finish or abort", at.display());
+    let err = r.refuses(&r.main, &["add", "three"]);
+    assert!(err.contains(&says), "{err}");
+    std::fs::remove_file(r.main.join("PROTOCOL.md")).unwrap();
+    let err = r.refuses(&r.main, &["init"]);
+    assert!(
+        err.contains(&says) && err.contains("then run init again"),
+        "{err}"
+    );
+    assert!(!r.main.join("PROTOCOL.md").exists());
+    r.git(&r.main, &["checkout", "--", "PROTOCOL.md"]);
+    r.git(&r.main, &["bisect", "start", "HEAD", "HEAD~2"]);
+    let err = r.refuses(&r.main, &["add", "three"]);
+    assert!(err.contains(&says), "{err}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), main);
+    r.git(&r.main, &["bisect", "reset"]);
+    r.git(&wt, &["rebase", "--abort"]);
+    r.ok(&r.main, &["add", "three"]);
+}
+
 /// #220: a bisect detaches the worktree the same way, and --force is no way past.
 #[test]
 fn ship_force_refuses_a_branch_being_bisected() {

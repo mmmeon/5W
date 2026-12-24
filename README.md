@@ -766,8 +766,10 @@ commits; merge instead, or ship again.
 or more than one row still `[~]` on the branch; stacked on an unshipped parent (ship the bottom
 first; children are reparented after); behind the trunk by anything but queue commits (use
 `--sync`); a branch a rebase (`--update-refs` included) or bisect in any worktree is working on
-(finish or abort it first; `--force` does not skip it); a dirty branch worktree; tracked changes in
-the trunk's checkout (uncommitted queue rows excepted). Untracked strays do not block it.
+(finish or abort it first; `--force` does not skip it); a trunk mid-rebase, which could not finish
+once the trunk has moved (a queue edit refuses then too, a bisect of the trunk stops neither); a
+dirty branch worktree; tracked changes in the trunk's checkout (uncommitted queue rows excepted).
+Untracked strays do not block it.
 
 **Behind by queue commits alone, ship syncs itself.** A branch carries no queue changes, so
 replaying it over an accept, an archive or another task's row can conflict with nothing (its own
