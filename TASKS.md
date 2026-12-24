@@ -125,6 +125,12 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   (1) With the hook installed: an edit (set 1 branch s/new) that the checkout missed, then git commit -am "chore(tasks): set #1 title" there. It exits 0 and the trunk is back to the old branch. A missed add is refused already ("deleted"). Fix: lint --staged reads the marker of #230; refuse when the staged queue file is, byte for byte, one of the older trunk versions while the marker stands, naming the fix.
   (2) ship with a checkout that is behind stops on git's own "Please commit your changes or stash them", and committing there is the harmful move of (1). Fix: name 5w's fix in that refusal.
   Acceptance: a test for each, failing without the fix; the trunk's row unchanged in (1).
+- [ ] #239 hook install and update-files write where a caller steers them when the hook or its folder leads into the checkout @upkeep !3 needs:219 from:#219
+  From the review of #219, 2026-12-24; on main before it. Only in two layouts, and the content written is always 5w's own script; git already runs a caller-writable hook there as the owner, so little is gained beyond that.
+  (a) The owner's .git/hooks/pre-commit is a link into the checkout: the caller makes the file there a dangling link, and the owner's hook install creates a 0755 file wherever it points (reproduced, no race). Planted during the run, an existing file is replaced (reproduced with a delay).
+  (b) core.hooksPath inside the checkout: the hooks folder swapped for a link after judge(); the script lands in the linked folder over an existing pre-commit (reproduced with a delay).
+  Fix: (a) refuse when the link's resolved target lies in a checkout; (b) open the folder once and work relative to that handle, as #202 does for links. See also #184.
+  Acceptance: (a) as a test, failing without the fix; the outside file is not created.
 
 ## Done
 
