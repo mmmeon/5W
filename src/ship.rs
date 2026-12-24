@@ -25,7 +25,7 @@ use crate::bail;
 use crate::git;
 use crate::queue::{self, State};
 use crate::store::Repo;
-use crate::util::{Res, shell_word, short};
+use crate::util::{Res, one_line, shell_word, short};
 use crate::wt;
 use std::collections::HashSet;
 
@@ -760,13 +760,16 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         ),
     };
     if let Err(e) = ff {
-        // Git's own words say to commit the file, which would undo what it missed.
-        if [&repo.cfg.file, &repo.cfg.archive]
-            .iter()
-            .any(|n| e.contains(n.as_str()))
-            && let Some(why) = behind_refusal(repo)
-        {
-            bail!("fast-forward of {trunk} to {branch} failed; nothing was changed: {why}");
+        if let Some(why) = behind_refusal(repo) {
+            // Git's advice is to commit the file, which would undo what it missed.
+            let reason: Vec<&str> = e
+                .lines()
+                .filter(|l| !l.starts_with("Please commit your changes") && *l != "Aborting")
+                .collect();
+            bail!(
+                "fast-forward of {trunk} to {branch} failed; nothing was changed: {} — {why}",
+                one_line(&reason.join("\n"))
+            );
         }
         bail!("fast-forward of {trunk} to {branch} failed; nothing was changed: {e}");
     }
@@ -910,6 +913,12 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
 /// trunk, with 5w's fix: a commit there, as git advises, would undo queue edits.
 fn behind_refusal(repo: &Repo) -> Option<String> {
     let b = crate::store::behind(repo, false)?;
+    if b.settle {
+        return Some(format!(
+            "{} — {}; commit that, then ship again",
+            b.what, b.remedy
+        ));
+    }
     Some(format!(
         "{}; do not commit it there, that undoes what it missed — {}, then ship again",
         b.what, b.remedy

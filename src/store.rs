@@ -1301,9 +1301,10 @@ fn share_marker(repo: &Repo, w: &Path) {
     if !marked(repo, Side::Files) {
         return;
     }
-    let Some((from, last)) = git::rev(&repo.primary, &format!("refs/heads/{}", repo.trunk))
-        .and_then(|tip| read_marker(repo, Side::Files, &tip))
-    else {
+    let Some(tip) = git::rev(&repo.primary, &format!("refs/heads/{}", repo.trunk)) else {
+        return;
+    };
+    let Some((from, last)) = read_marker(repo, Side::Files, &tip) else {
         return;
     };
     let staged = [&repo.cfg.file, &repo.cfg.archive].map(|n| {
@@ -1312,6 +1313,15 @@ fn share_marker(repo: &Repo, w: &Path) {
     });
     let told = |side| matches!(undoes(repo, side, &staged), Ok(Some(_)));
     if told(Side::Files) && !told(Side::Index) {
+        // Both ranges, where the index has a marker already.
+        let (from, last) = match read_marker(repo, Side::Index, &tip) {
+            Some((f, l)) => {
+                let older = |a: &str, b: &str| git::is_ancestor(&repo.primary, a, b);
+                let from = if older(&f, &from) { f } else { from };
+                (from, if older(&l, &last) { last } else { l })
+            }
+            None => (from, last),
+        };
         let _ =
             crate::util::write_file(&marker_path(repo, Side::Index), format!("{from} {last}\n"));
     }
@@ -1330,10 +1340,13 @@ struct Undone {
 /// without a marker, or where nothing shows that the copies are old ones.
 ///
 /// Either file, byte for byte, one of the trunk's earlier versions back to the
-/// marker's is old. So is an edited pair in which no row the missed commits
-/// changed reads as the trunk has it and one still reads as before them. One
-/// that does read as the trunk's shows a copy that has caught up, and one that
-/// reads as neither alone shows nothing: that is what an honest edit looks like.
+/// marker's is old. So is an edited pair where, on a row the missed commits
+/// changed, everything they changed (a field, the title, the body, its place)
+/// still reads as before them, whatever else was edited there. Anything of theirs
+/// that reads as the trunk has it shows a copy that has caught up, and what reads
+/// as neither shows nothing: that is what an honest edit looks like. So a row
+/// added by hand under an id a missed `add` took passes: it reads as that row
+/// reworded.
 fn undoes(repo: &Repo, side: Side, staged: &Pair) -> Res<Option<Undone>> {
     if !marked(repo, side) || staged[0].is_none() {
         return Ok(None);
@@ -1357,9 +1370,7 @@ fn undoes(repo: &Repo, side: Side, staged: &Pair) -> Res<Option<Undone>> {
     if *now == blobs {
         return Ok(None);
     }
-    let of = |[q, a]: &Pair| -> Res<[String; 2]> { Ok([blob_text(repo, q)?, blob_text(repo, a)?]) };
     let here = staged.clone().map(Option::unwrap_or_default);
-    let after = of(now)?;
     let named = |is: &dyn Fn(usize) -> bool| -> Vec<String> {
         let at = (0..2).filter(|&i| blobs[i] != now[i] && is(i));
         at.map(|i| names[i].to_string()).collect()
@@ -1368,26 +1379,32 @@ fn undoes(repo: &Repo, side: Side, staged: &Pair) -> Res<Option<Undone>> {
     if !old.is_empty() {
         return Ok(Some(Undone {
             names: old,
-            rows: changed_per_file(&here, &after),
+            rows: changed_per_file(&here, &pair_text(repo, now)?),
             edited: false,
         }));
     }
-    let Some((from, last)) = mark else {
+    let Some(mark) = mark else {
         return Ok(None);
     };
-    let before = of(&versions(repo, &from, 1, names)?[0].1)?;
-    let missed = of(&versions(repo, &last, 1, names)?[0].1)?;
-    let read = |t: &[String; 2], id| row([&t[0], &t[1]], id);
+    let [before, missed, after] = around(repo, &mark, now, names)?;
     let mut rows = Vec::new();
     for id in changed_per_file(&before, &missed) {
-        let (r, was, is) = (read(&here, id), read(&before, id), read(&after, id));
-        if was == is {
-            continue;
-        }
-        if r == is {
+        let [r, was, then, is] = [&here, &before, &missed, &after].map(|t| parts(t, id));
+        // Which parts the missed commits changed; a row they added is one part.
+        let (r, was, then, is) = match (r, was, then, is) {
+            (Some(r), Some(w), Some(t), Some(i)) => (r, w, t, i),
+            (r, w, t, i) => {
+                let [r, w, t, i] = [r, w, t, i].map(|p| vec![format!("{p:?}")]);
+                (r, w, t, i)
+            }
+        };
+        let theirs: Vec<usize> = (0..was.len())
+            .filter(|&n| was[n] != then[n] && was[n] != is[n])
+            .collect();
+        if theirs.iter().any(|&n| r[n] == is[n]) {
             return Ok(None);
         }
-        if r == was {
+        if !theirs.is_empty() && theirs.iter().all(|&n| r[n] == was[n]) {
             rows.push(id);
         }
     }
@@ -1396,6 +1413,32 @@ fn undoes(repo: &Repo, side: Side, staged: &Pair) -> Res<Option<Undone>> {
         rows,
         edited: true,
     }))
+}
+
+/// A row's parts, each comparable on its own: its place, its state, its fields,
+/// its title and its body.
+fn parts(texts: &[String; 2], id: u64) -> Option<Vec<String>> {
+    texts.iter().enumerate().find_map(|(f, text)| {
+        let t = queue::parse(text).into_iter().find(|t| t.id == id)?;
+        Some(vec![
+            format!("{f} {:?}", t.section),
+            format!("{:?}", t.state),
+            format!("{:?}", t.area),
+            format!("{:?}", t.level),
+            format!("{:?}", t.lane),
+            format!("{:?}", t.needs),
+            format!("{:?}", t.from),
+            format!("{:?} {:?}", t.branch, t.bad_branch),
+            format!("{:?}", t.rework),
+            format!("{:?}", t.via),
+            format!("{:?}", t.by),
+            format!("{:?}", t.answer),
+            format!("{:?}", t.submitted),
+            format!("{:?}", t.reviewed),
+            t.text,
+            t.body.join("\n"),
+        ])
+    })
 }
 
 /// For `lint --staged` on the trunk: why `staged` is not to be committed, a copy
@@ -1455,6 +1498,10 @@ struct Stand {
     before: [String; 2],
     /// Where a file is edited, both as the copy has them.
     here: [String; 2],
+    /// Where a file is edited, both as the trunk's tip has them.
+    after: [String; 2],
+    /// Which file is, byte for byte, one of `revs`.
+    held: [bool; 2],
     /// Where a file is edited, the rows missed that it has as they were before.
     lacks: Vec<u64>,
     /// And those it has otherwise than either: edited there, changed on the trunk.
@@ -1516,6 +1563,7 @@ fn stand(repo: &Repo, w: &Path, side: Side, unmarked: usize) -> Res<Option<Stand
         None if blobs[i].is_none() => Place::Tip,
         None => Place::Edited,
     });
+    let held = [0, 1].map(|i| revs.iter().any(|(_, b)| b[i] == blobs[i]));
     let mut st = Stand {
         side,
         checkout: w.to_path_buf(),
@@ -1523,6 +1571,8 @@ fn stand(repo: &Repo, w: &Path, side: Side, unmarked: usize) -> Res<Option<Stand
         at,
         before: Default::default(),
         here: Default::default(),
+        after: Default::default(),
+        held,
         lacks: Vec::new(),
         conflicts: Vec::new(),
     };
@@ -1530,14 +1580,10 @@ fn stand(repo: &Repo, w: &Path, side: Side, unmarked: usize) -> Res<Option<Stand
         let old = st.at.iter().any(|p| matches!(p, Place::Old(_)));
         return Ok(old.then_some(st));
     }
-    let Some((from, last)) = mark else {
+    let Some(mark) = mark else {
         return Ok(None);
     };
-    let of = |c: &str| -> Res<[String; 2]> {
-        let [q, a] = &versions(repo, c, 1, names)?[0].1;
-        Ok([blob_text(repo, q)?, blob_text(repo, a)?])
-    };
-    let (before, missed, after) = (of(&from)?, of(&last)?, of(&tip)?);
+    let [before, missed, after] = around(repo, &mark, &st.revs[0].1, names)?;
     if let Side::Index = side {
         for (t, b) in texts.iter_mut().zip(&blobs) {
             *t = Some(blob_text(repo, b)?);
@@ -1556,6 +1602,7 @@ fn stand(repo: &Repo, w: &Path, side: Side, unmarked: usize) -> Res<Option<Stand
         }
     }
     st.before = before;
+    st.after = after;
     let behind = !st.lacks.is_empty() || !st.conflicts.is_empty();
     Ok(behind.then_some(st))
 }
@@ -1587,6 +1634,22 @@ fn blob_text(repo: &Repo, blob: &Option<String>) -> Res<String> {
         Some(b) => git::blob_raw(&repo.primary, b)?.stdout,
         None => String::new(),
     })
+}
+
+/// The queue and the archive of a version.
+fn pair_text(repo: &Repo, [q, a]: &Pair) -> Res<[String; 2]> {
+    Ok([blob_text(repo, q)?, blob_text(repo, a)?])
+}
+
+/// Both files before the commits a marker tells of, after them, and `now`.
+fn around(
+    repo: &Repo,
+    (from, last): &(String, String),
+    now: &Pair,
+    names: [&str; 2],
+) -> Res<[[String; 2]; 3]> {
+    let at = |c: &str| pair_text(repo, &versions(repo, c, 1, names)?[0].1);
+    Ok([at(from)?, at(last)?, pair_text(repo, now)?])
 }
 
 /// The first parents of `range`, newest first and at most `max`, each with its
@@ -1684,9 +1747,10 @@ impl Stand {
         Some(steps.join(" && "))
     }
 
-    /// For an index edited by hand: the `git reset` that drops what is staged,
-    /// where the working files hold its every row but those missed. A diff can
-    /// meet the edit, and a write leaves such an index alone.
+    /// What to do about an index edited by hand: a diff can meet the edit, and a
+    /// write leaves such an index alone, so what is staged is dropped with a `git
+    /// reset`. Lines it holds that neither the working files nor the trunk's
+    /// versions before and now do would be lost: they are named, to be kept first.
     fn unstage(&self, repo: &Repo) -> Option<String> {
         if !self.edited() {
             return None;
@@ -1698,20 +1762,42 @@ impl Stand {
                 .flatten()
                 .unwrap_or_default()
         });
-        let own = changed_per_file(&self.here, &files);
-        if !own.iter().all(|id| self.lacks.contains(id)) {
-            return None;
-        }
+        let kept: HashSet<&str> = [&files, &self.before, &self.after]
+            .into_iter()
+            .flatten()
+            .flat_map(|t| t.lines())
+            .collect();
+        let lost: HashSet<&str> = (0..2)
+            .filter(|&i| !self.held[i])
+            .flat_map(|i| self.here[i].lines())
+            .filter(|l| !kept.contains(l))
+            .collect();
         let staged: Vec<String> = names
             .into_iter()
             .zip(&self.at)
             .filter(|(_, at)| !matches!(at, Place::Tip))
             .map(|(n, _)| shell_word(n))
             .collect();
+        let staged = staged.join(" ");
+        let g = format!("git -C {}", shell_word(&self.checkout.to_string_lossy()));
+        let reset = format!("`{g} reset -q -- {staged}` drops what is staged there");
+        if lost.is_empty() {
+            return Some(format!("{reset}, which the files hold too"));
+        }
+        let here = [&*self.here[0], &*self.here[1]];
+        let ids: Vec<u64> = queue::parse_all(here)
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| {
+                row(here, *id).is_some_and(|(_, _, r)| r.iter().any(|l| lost.contains(&**l)))
+            })
+            .collect();
+        let what = match ids.is_empty() {
+            true => "text".to_string(),
+            false => rows(&ids),
+        };
         Some(format!(
-            "git -C {} reset -q -- {}",
-            shell_word(&self.checkout.to_string_lossy()),
-            staged.join(" ")
+            "what is staged there has {what} as the files do not: `{g} diff --cached -- {staged}` shows it, copy what is to stay into the files; then {reset}"
         ))
     }
 
@@ -1792,6 +1878,9 @@ pub struct Behind {
     /// working files and the index, each where it is behind, or what to do
     /// where the files are edited by hand.
     pub remedy: String,
+    /// Every row missed is in, but for some that read as neither the trunk's nor
+    /// the old one: once settled by hand, a commit of them is the way on.
+    pub settle: bool,
 }
 
 /// Where the trunk checkout's working files or index miss trunk commits; `deep`
@@ -1805,14 +1894,25 @@ pub fn behind(repo: &Repo, deep: bool) -> Option<Behind> {
     let files = stand(repo, &w, Side::Files, unmarked).ok()?;
     let index = stand(repo, &w, Side::Index, unmarked).ok()?;
     let what = files.as_ref().or(index.as_ref())?.says(repo);
-    // A write catches up an index with nothing of its own staged.
-    let staged = index.as_ref().is_some_and(Stand::edited);
+    let settled = |st: &Stand| st.edited() && st.lacks.is_empty();
     let unstage = index.as_ref().and_then(|st| st.unstage(repo));
-    let dropped = "drops what is staged there, which the files hold too";
     let remedy = match (&files, unstage) {
-        (None, Some(u)) => format!("`{u}` {dropped}"),
-        (Some(st), Some(u)) if st.edited() => format!("`{u}` {dropped}; then {}", st.by_hand(repo)),
-        (Some(st), None) if st.edited() && !staged => st.by_hand(repo),
+        (None, Some(u)) => u,
+        (Some(st), Some(u)) => match st.apply(repo) {
+            Some(fix) if !st.edited() => format!("{u}; then `{fix}` catches the files up"),
+            _ => format!("{u}; then {}", st.by_hand(repo)),
+        },
+        // A write catches up an index with nothing of its own staged.
+        // With no row for one to take in, the index has its own fix.
+        (Some(st), None) if st.edited() => match &index {
+            Some(ix)
+                if settled(st)
+                    && let Some(fix) = ix.apply(repo) =>
+            {
+                format!("`{fix}` catches the index up; then {}", st.by_hand(repo))
+            }
+            _ => st.by_hand(repo),
+        },
         _ => {
             let steps: Vec<String> = [&files, &index]
                 .into_iter()
@@ -1826,6 +1926,7 @@ pub fn behind(repo: &Repo, deep: bool) -> Option<Behind> {
         what,
         index: index.is_some() && marked(repo, Side::Index),
         remedy,
+        settle: files.as_ref().is_some_and(settled) && index.as_ref().is_none_or(settled),
     })
 }
 

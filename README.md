@@ -599,12 +599,14 @@ one left over, removing nothing.
 
 The working files lag the same way, and `git commit -am` stages them. So on the trunk the hook refuses to commit
 an older copy of its queue or archive while a marker stands, naming the rows it would undo and what catches the checkout up:
-either file, byte for byte, one of the trunk's versions back to the marker's commit; or a pair edited by hand on top of one, in which a
-row the missed commits changed still reads as before them and none reads as the trunk has it. A row edited to read as
-neither does not count alone, and one that reads as the trunk has it says the copy has caught up: those are honest edits,
-so an old copy brought only part of the way and then edited passes too. An old copy
+either file, byte for byte, one of the trunk's versions back to the marker's commit; or a pair edited by hand on top of one, where
+all that the missed commits changed on a row (its fields, title, body, place) still reads as before them, whatever else was
+edited there: a row reworded in the old copy is refused until its branch, say, is the trunk's. Where any of it reads as the trunk has it
+the copy is taken to have caught up, and what reads as neither tells nothing. So these undoings pass: an old copy brought
+only part of the way and then edited, a missed change edited to a third value, and a row added by hand under the id
+of a missed `add`, which cannot be told from that row reworded. An old copy
 that was staged is still known once the files have caught up: the hook, or a write, then leaves the index's own marker. Where an edit was staged on an old copy,
-and the files hold it too, the fix is to unstage it and let a write take the missed rows in. The limit is an
+the fix is to unstage it and let a write take the missed rows in; what is staged that the files lack is named first, to be copied there. The limit is an
 older version put back on purpose over a left-over marker, which reads as the miss: `5w lint --staged` before
 making that edit clears the marker, as any commit with the hook does. A commit that leaves both files alone, one
 on another branch, and one with a detached HEAD (a rebase) are not judged by this.
@@ -766,8 +768,9 @@ from the worktree's root. A file so named, or a sibling like `app/build2`, is st
 
 **The trunk moves first.** The fast-forward to what lands happens before the worktree is removed or
 the branch touched, so a fast-forward git refuses leaves everything exactly as it was. Where git refuses it
-because the trunk checkout's queue is behind the trunk (it missed a queue edit), the refusal names what
-catches the checkout up, not git's advice to commit the file, which would undo that edit.
+and the trunk checkout's queue is behind the trunk (it missed a queue edit), the refusal gives git's reason and what
+catches the checkout up, not git's advice to commit the file, which would undo that edit. Only where a row reads as neither side
+has it is a commit the way on, once it is settled by hand.
 
 **Ship squashes unless told `--ff`.** By default what lands is one commit: the branch's tree, its
 message composed from the branch's commits (or `-m`), and — ungated — the row's close in it, so the
