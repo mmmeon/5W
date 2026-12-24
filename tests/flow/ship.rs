@@ -648,6 +648,8 @@ fn a_review_log_a_shallow_fetch_cut_ships_nothing() {
     r.git(&r.root, &["clone", "-q", &url, "shallow"]);
     r.git(&clone, &["branch", "a/x", "origin/a/x"]);
     r.git(&clone, &["branch", "b/y", "origin/b/y"]);
+    // Of its own for `--sync`, so that only the review log is in the ship's way.
+    r.ok(&clone, &["wt", "add", "a/x"]);
     let own = |id: u64| format!("+refs/5w/review/{id}:refs/5w/review/{id}");
     r.git(&clone, &["fetch", "-q", "--depth", "1", "origin", &own(3)]);
     let audit = r.ok(&clone, &["audit", "--json"]);
