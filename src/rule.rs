@@ -297,8 +297,9 @@ impl Grant {
 
     /// A commit among `new` that a task other than `id` was rejected at, and
     /// that task: a stacked branch carries its parent's commits. Not once a
-    /// fix of that task was reviewed and is in `new` too.
-    fn rejected_below(&self, id: u64, new: &[&str]) -> Res<Option<(u64, String)>> {
+    /// fix built on that commit was reviewed since and is in `new` too: a
+    /// review of the task without it, rewound or rebuilt, says nothing of it.
+    fn rejected_below(&self, p: &Path, id: u64, new: &[&str]) -> Res<Option<(u64, String)>> {
         let Some(d) = self.held()? else {
             return Ok(None);
         };
@@ -307,14 +308,18 @@ impl Grant {
             let Some(other) = name.to_str().and_then(|n| n.parse::<u64>().ok()) else {
                 continue;
             };
-            let last = self.read(other)?.into_iter().rfind(|r| {
-                matches!(r.what.as_str(), "rejected" | "reviewed") && new.contains(&r.at.as_str())
-            });
-            if let Some(r) = last
-                && other != id
-                && r.what == "rejected"
-            {
-                return Ok(Some((other, r.at)));
+            if other == id {
+                continue;
+            }
+            let all = self.read(other)?;
+            let here = |r: &Record, what: &str| r.what == what && new.contains(&r.at.as_str());
+            for (i, r) in all.iter().enumerate().filter(|(_, r)| here(r, "rejected")) {
+                let fixed = all[i + 1..].iter().any(|v| {
+                    here(v, "reviewed") && v.at != r.at && git::is_ancestor(p, &r.at, &v.at)
+                });
+                if !fixed {
+                    return Ok(Some((other, r.at.clone())));
+                }
             }
         }
         Ok(None)
@@ -502,7 +507,7 @@ fn evidence(repo: &Repo, g: &Grant, id: u64) -> Res<(String, String)> {
     }
     let new = git::rev_list(&repo.primary, &format!("{base}..{tip}"))?;
     let new: Vec<&str> = new.lines().collect();
-    if let Some((by, at)) = g.rejected_below(id, &new)? {
+    if let Some((by, at)) = g.rejected_below(&repo.primary, id, &new)? {
         bail!(
             "{b} holds {}, which #{by} was rejected at; #{by}'s fix is reviewed first",
             short(&at)

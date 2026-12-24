@@ -435,6 +435,9 @@ fn a_rejected_parent_does_not_land_through_its_child() {
         return;
     }
     let (r, w) = submitted("rule-stack", PASS, "");
+    let below = tip(&r);
+    r.commit_in(&w, "bad", "1\n");
+    ok(&r, "author", &["submit", "1", "f/x"]);
     r.ok(&r.main, &["add", "the child"]);
     r.git(&w, &["branch", "f/y", "f/x"]);
     r.ok(&r.main, &["wt", "add", "f/y"]);
@@ -444,12 +447,25 @@ fn a_rejected_parent_does_not_land_through_its_child() {
     ok(&r, "y", &["reviewed", "2", "--at", &at]);
     ok(&r, "x", &["accept", "--by-rule", "2", "--dry-run"]);
     ok(&r, "y", &["reject", "1", "no"]);
-    no(
-        &r,
-        "x",
-        &["accept", "--by-rule", "2"],
-        "which #1 was rejected at",
-    );
+    let child = &["accept", "--by-rule", "2"];
+    no(&r, "x", child, "which #1 was rejected at");
+    // #1 without the rejected commit is good; the child still holds it.
+    let bad = tip(&r);
+    r.git(&w, &["reset", "-q", "--hard", &below]);
+    ok(&r, "author", &["submit", "1", "f/x"]);
+    ok(&r, "y", &["reviewed", "1", "--at", &below]);
+    no(&r, "x", child, "which #1 was rejected at");
+    // A reviewed fix on top of it, in the child as well, clears it.
+    r.git(&w, &["reset", "-q", "--hard", &bad]);
+    r.commit_in(&w, "fix", "1\n");
+    ok(&r, "author", &["submit", "1", "f/x"]);
+    ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
+    let y = r.wt("f/y");
+    r.git(&y, &["rebase", "-q", "f/x"]);
+    ok(&r, "author", &["submit", "2", "f/y"]);
+    let at = r.git(&y, &["rev-parse", "HEAD"]);
+    ok(&r, "y", &["reviewed", "2", "--at", &at]);
+    ok(&r, "x", &["accept", "--by-rule", "2", "--dry-run"]);
 }
 
 #[test]
