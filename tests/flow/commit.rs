@@ -205,11 +205,10 @@ fn commit_handles_any_byte_in_a_name() {
     r.ok(&wt, &["commit", "-m", "ok", "--", "ok"]);
     assert_eq!(head_files(&r, &wt), "ok");
     r.ok(&wt, &["commit", "-m", "odd", "--all"]);
-    let o = Command::new("git")
-        .args(["ls-files", "-z"])
-        .current_dir(&wt)
-        .output()
-        .unwrap();
+    let mut c = Command::new("git");
+    c.args(["ls-files", "-z"]).current_dir(&wt);
+    env(&mut c, &r.root);
+    let o = c.output().unwrap();
     assert!(o.stdout.windows(6).any(|w| w == b"odd-\xff\n"));
 }
 

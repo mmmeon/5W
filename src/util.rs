@@ -475,32 +475,20 @@ pub fn shown(s: &str, n: usize) -> String {
 }
 
 /// `fs::write`, refusing anything but a regular file in `path`'s place.
-pub fn write_file(path: &std::path::Path, contents: impl AsRef<[u8]>) -> Res<()> {
-    write_file_mode(path, contents, None)
-}
-
-/// `write_file`, the file's permissions set to `mode` on the open handle (never
-/// by a path that could be swapped meanwhile). Judged by `plain_file` first: a
-/// file that is not there is created with `O_EXCL`, so nothing put in its place
-/// after the `lstat` is opened; one that is there is opened with `O_NOFOLLOW`
-/// and its handle judged again before a byte is written. The race left is the
+///
+/// Judged by `plain_file` first: a file that is not there is created with
+/// `O_EXCL`, so nothing put in its place after the `lstat` is opened; one that
+/// is there is opened with `O_NOFOLLOW` and its handle judged again before a
+/// byte is written. The race left is the
 /// one `read_nofollow` names: a regular file swapped for a FIFO between the
 /// `lstat` and the open makes the open wait for a reader.
-pub fn write_file_mode(
-    path: &std::path::Path,
-    contents: impl AsRef<[u8]>,
-    mode: Option<u32>,
-) -> Res<()> {
+pub fn write_file(path: &std::path::Path, contents: impl AsRef<[u8]>) -> Res<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let cannot = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
     let open = || -> Res<std::io::Result<std::fs::File>> {
         Ok(match plain_file(path)? {
             true => write_options().open(path),
-            false => write_options()
-                .create_new(true)
-                .mode(mode.unwrap_or(0o666))
-                .open(path),
+            false => write_options().create_new(true).open(path),
         })
     };
     // Created by someone else between the `lstat` and the open: judge it again.
@@ -518,10 +506,6 @@ pub fn write_file_mode(
     }
     f.set_len(0).map_err(cannot)?;
     f.write_all(contents.as_ref()).map_err(cannot)?;
-    if let Some(m) = mode {
-        f.set_permissions(std::fs::Permissions::from_mode(m))
-            .map_err(cannot)?;
-    }
     Ok(())
 }
 

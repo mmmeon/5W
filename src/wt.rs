@@ -323,23 +323,22 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
         // branch some worktree is on, or may be, is never deleted.
         let real = root.canonicalize().map(|r| r.join(slug(&branch)));
         let here = |at: &Path| at == dir || real.as_ref().is_ok_and(|r| at == r);
-        match git::worktree_of(&repo.primary, &branch) {
-            Ok(None) => {}
-            // A record alone, left by a worktree of the name deleted by hand:
-            // git refused over it, and names what clears it.
-            Ok(Some(at)) if here(&at) && dir.symlink_metadata().is_err() => {}
-            Ok(Some(at)) => {
-                let more = match here(&at) {
-                    true => format!(
-                        "; {branch} and its worktree {} are there all the same: `{}` links it",
-                        dir.display(),
-                        rerun(repo, "link", std::slice::from_ref(&branch))
-                    ),
-                    false => format!("; {branch} is checked out in {}", at.display()),
-                };
-                return Err(format!("{e}{more}"));
-            }
-            Err(_) => return Err(format!("{e}; the branch {branch} it made is kept")),
+        let Ok(records) = git::worktrees(&repo.primary) else {
+            return Err(format!("{e}; the branch {branch} it made is kept"));
+        };
+        let named = |w: &&git::Worktree| w.branch.as_deref() == Some(branch.as_str());
+        // A dead record, left by a worktree of the name deleted by hand, keeps
+        // nothing.
+        if let Some(w) = records.iter().filter(named).find(|w| !dead(w)) {
+            let more = match here(&w.path) && dir.is_dir() {
+                true => format!(
+                    "; {branch} and its worktree {} are there all the same: `{}` links it",
+                    dir.display(),
+                    rerun(repo, "link", std::slice::from_ref(&branch))
+                ),
+                false => format!("; {branch} is checked out in {}", w.path.display()),
+            };
+            return Err(format!("{e}{more}"));
         }
         // Only the branch made above, and only while it is still where it was
         // made. The command names that commit too: a branch moved since is
@@ -353,7 +352,18 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
             ));
         }
         restore_lineage(repo, &branch, &before);
-        return Err(e);
+        // Git names what clears a record at the new path, not one elsewhere.
+        let clear = records
+            .iter()
+            .filter(named)
+            .find(|w| !here(&w.path) && w.path.symlink_metadata().is_err())
+            .map(|w| {
+                format!(
+                    "; nothing is there: `git worktree remove {}` drops the record",
+                    crate::util::shell_word(&w.path.to_string_lossy())
+                )
+            });
+        return Err(e + &clear.unwrap_or_default());
     }
     link(repo, &dir)?;
     if seen.iter().any(|s| s == "--install") {
@@ -371,6 +381,16 @@ fn new(repo: &Repo, rest: &[String]) -> Res<()> {
         dir.display()
     );
     Ok(())
+}
+
+/// Whether `w` is only a record: git would prune it, and nothing is at its path but
+/// perhaps a symlink to nothing. Locked, it may be on a disk that is away.
+fn dead(w: &git::Worktree) -> bool {
+    // Not `exists()`: a path 5w may not search is not one with nothing at it. Git's
+    // word too, as a path that is not UTF-8 is not the one read here.
+    w.held
+        && !w.locked
+        && matches!(fs::metadata(&w.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// What adding a worktree writes: git's directory for it under `.git/worktrees`, and
@@ -699,7 +719,7 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         if git::count_opt(p, &range).as_deref() != Some("0") {
             continue;
         }
-        if busy.contains(b) {
+        if busy.contains_key(b) {
             kept.push((b.clone(), "a rebase or bisect is in progress on it".into()));
             continue;
         }
@@ -814,7 +834,7 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         let moved = git::rev(p, &format!("refs/heads/{b}")).as_deref() != Some(tip.as_str());
         let why = if moved {
             Some("its branch moved".to_string())
-        } else if busy_branches(repo)?.contains(b) {
+        } else if busy_branches(repo)?.contains_key(b) {
             Some("a rebase or bisect started on it".to_string())
         } else {
             w.as_deref().and_then(|d| worktree_blocker(repo, d))
@@ -863,26 +883,64 @@ fn worktree_blocker(repo: &Repo, dir: &Path) -> Option<String> {
     }
 }
 
-/// Branches a rebase or bisect in any worktree is working on. Their worktree shows
-/// detached meanwhile, so the branch would otherwise look free.
-fn busy_branches(repo: &Repo) -> Res<std::collections::BTreeSet<String>> {
+/// A rebase or bisect holding a branch: the worktree it runs in, that
+/// worktree's admin directory, and `rebase` or `bisect`.
+pub struct Busy {
+    pub dir: PathBuf,
+    pub admin: PathBuf,
+    pub op: &'static str,
+}
+
+/// Branches a rebase or bisect in any worktree is working on, those a
+/// `rebase --update-refs` is to rewrite at its end included. Their worktree shows
+/// detached meanwhile, or never held them, so they would otherwise look free.
+pub fn busy_branches(repo: &Repo) -> Res<std::collections::BTreeMap<String, Busy>> {
     let common = PathBuf::from(git::common_dir(&repo.primary)?);
     let mut dirs = vec![common.clone()];
     if let Ok(rd) = fs::read_dir(common.join("worktrees")) {
         dirs.extend(rd.flatten().map(|e| e.path()));
     }
-    let mut v = std::collections::BTreeSet::new();
-    for d in dirs {
-        for f in [
-            "rebase-merge/head-name",
-            "rebase-apply/head-name",
-            "BISECT_START",
+    let mut v = std::collections::BTreeMap::new();
+    for d in &dirs {
+        // The caller may write the git dir: no link followed, no FIFO waited on.
+        let read = |f: &str| crate::util::read_nofollow(&d.join(f)).ok();
+        let mut held = Vec::new();
+        for (f, op) in [
+            ("rebase-merge/head-name", "rebase"),
+            ("rebase-apply/head-name", "rebase"),
+            ("BISECT_START", "bisect"),
         ] {
-            // The caller may write the git dir: no link followed, no FIFO waited on.
-            if let Ok(s) = crate::util::read_nofollow(&d.join(f)) {
+            if let Some(s) = read(f) {
                 let s = s.trim();
-                v.insert(s.strip_prefix("refs/heads/").unwrap_or(s).to_string());
+                held.push((s.strip_prefix("refs/heads/").unwrap_or(s).to_string(), op));
             }
+        }
+        // Three lines an entry: the ref, then two object ids.
+        if let Some(s) = read("rebase-merge/update-refs") {
+            held.extend(
+                s.lines()
+                    .filter_map(|l| l.strip_prefix("refs/heads/"))
+                    .map(|b| (b.to_string(), "rebase")),
+            );
+        }
+        for (b, op) in held {
+            // A linked worktree's admin directory names its `.git` file, maybe
+            // relative to itself.
+            let dir = match *d == common {
+                true => repo.primary.clone(),
+                false => read("gitdir")
+                    .and_then(|g| {
+                        git::lexical(&d.join(g.trim()))
+                            .parent()
+                            .map(Path::to_path_buf)
+                    })
+                    .unwrap_or_else(|| d.clone()),
+            };
+            v.entry(b).or_insert(Busy {
+                dir,
+                admin: d.clone(),
+                op,
+            });
         }
     }
     Ok(v)

@@ -414,6 +414,182 @@ fn submitting_a_review_commit_does_not_hide_a_reject() {
     still();
 }
 
+/// #2 with `a/x` rejected, then moved to `a/other`.
+fn rejected_and_moved_two(name: &str, require_task: bool) -> Repo {
+    let r = Repo::new(name);
+    if require_task {
+        let cfg = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+        let on = cfg.replace("require_task = false", "require_task = true");
+        assert_ne!(on, cfg);
+        std::fs::write(r.main.join(".5w.toml"), on).unwrap();
+        r.git(&r.main, &["commit", "-qam", "chore: require a task"]);
+    }
+    for t in ["one", "two", "three"] {
+        r.ok(&r.main, &["add", t]);
+    }
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    r.commit_in(&r.wt("a/x"), "f", "1\n");
+    r.ok(&r.main, &["submit", "2", "a/x"]);
+    r.ok(&r.main, &["reject", "2", "no"]);
+    r.ok(&r.main, &["set", "2", "branch", "a/other"]);
+    r
+}
+
+/// #231: a branch landed as it is, with another task's review ref for a parent,
+/// puts that task's events on the trunk. They are read all the same: the reject
+/// still holds `ship`, and the next submit chains onto it.
+#[test]
+fn a_landed_review_ref_hides_no_reject_and_jams_no_submit() {
+    for require_task in [false, true] {
+        let r = rejected_and_moved_two("reviewlanded", require_task);
+        let m = r.git(
+            &r.main,
+            &[
+                "commit-tree",
+                "main^{tree}",
+                "-p",
+                "main",
+                "-p",
+                "refs/5w/review/2",
+                "-m",
+                "feat: three",
+            ],
+        );
+        r.git(&r.main, &["branch", "b/y", &m]);
+        r.ok(&r.main, &["submit", "3", "b/y"]);
+        r.ok(&r.main, &["ship", "--ff", "b/y"]);
+        r.git(
+            &r.main,
+            &["merge-base", "--is-ancestor", "refs/5w/review/2", "main"],
+        );
+        let still = || {
+            let before = r.git(&r.main, &["rev-parse", "main", "a/x"]);
+            let err = r.refuses(&r.main, &["ship", "--sync", "a/x"]);
+            assert!(err.contains("a/x was rejected for #2"), "{err}");
+            assert_eq!(r.git(&r.main, &["rev-parse", "main", "a/x"]), before);
+        };
+        still();
+        assert!(r.ok(&r.main, &["show", "2"]).contains("rework:"));
+        assert!(!r.ok(&r.main, &["doctor"]).contains("refs/5w/review/2"));
+
+        // The rework chains onto the reject, which stays readable below it.
+        let reject = r.git(&r.main, &["rev-parse", "refs/5w/review/2"]);
+        r.ok(&r.main, &["wt", "new", "a/other"]);
+        r.commit_in(&r.wt("a/other"), "g", "1\n");
+        r.ok(&r.main, &["submit", "2", "a/other"]);
+        assert_eq!(r.git(&r.main, &["rev-parse", "refs/5w/review/2^"]), reject);
+        still();
+        r.ok(&r.main, &["ship", "a/other"]);
+        still();
+        let audit = r.ok(&r.main, &["audit"]);
+        assert!(audit.contains("1 rejections on 1 tasks"), "{audit}");
+        r.ok(&r.main, &["doctor"]);
+        r.ok(&r.main, &["ci"]);
+    }
+}
+
+/// The same by a plain `git merge`, with a note on the ref that the trunk does
+/// not hold: the note is no event, and the reject below it is the last one.
+#[test]
+fn a_merged_review_ref_under_a_note_still_reads_as_rejected() {
+    let r = rejected_and_moved_two("reviewmerged", false);
+    let ours = ["merge", "-q", "-s", "ours", "--no-edit", "refs/5w/review/2"];
+    r.git(&r.main, &ours);
+    let note = r.git(
+        &r.main,
+        &[
+            "commit-tree",
+            "refs/5w/review/2^{tree}",
+            "-p",
+            "refs/5w/review/2",
+            "-m",
+            "told them why",
+        ],
+    );
+    r.git(&r.main, &["update-ref", "refs/5w/review/2", &note]);
+    let doctor = r.ok(&r.main, &["doctor"]);
+    assert!(!doctor.contains("holds no review event"), "{doctor}");
+    assert!(r.ok(&r.main, &["show", "2"]).contains("rework:"));
+    r.git(&r.main, &["branch", "a/other", "a/x"]);
+    r.commit_in(&r.wt("a/x"), "f", "2\n");
+    r.git(&r.main, &["branch", "-f", "a/other", "a/x"]);
+    r.ok(&r.main, &["submit", "2", "a/other"]);
+    assert_eq!(r.git(&r.main, &["rev-parse", "refs/5w/review/2^"]), note);
+}
+
+/// A finished round's log on the trunk: a new round opens on it, and both the
+/// reject in it and the commit a close was submitted at are still read.
+#[test]
+fn a_merged_review_log_still_answers_for_its_rounds() {
+    let r = rejected_and_moved_two("logmerged", false);
+    let base = r.git(&r.main, &["rev-parse", "main"]);
+    folded(&r, "2", "a/other", "g");
+    r.git(
+        &r.main,
+        &["merge", "-q", "-s", "ours", "--no-edit", "refs/5w/log/2"],
+    );
+    // The fold is held to what #2 submitted.
+    r.ok(&r.main, &["lint", &format!("{base}..main")]);
+    r.ok(&r.main, &["reopen", "2"]);
+    r.ok(&r.main, &["set", "2", "branch", "a/third"]);
+    r.ok(&r.main, &["wt", "new", "a/third"]);
+    r.commit_in(&r.wt("a/third"), "h", "1\n");
+    r.ok(&r.main, &["submit", "2", "a/third"]);
+    let err = r.refuses(&r.main, &["ship", "--sync", "a/x"]);
+    assert!(err.contains("a/x was rejected for #2"), "{err}");
+}
+
+/// A rewritten submit keeps one parent and a stale `At:`; where that parent is
+/// an event of the task, the rounds below it are still read.
+#[test]
+fn a_one_parent_submit_on_an_event_keeps_the_rounds_below() {
+    let r = rejected_and_moved_two("lonesubmit", false);
+    let gone = "1234567890".repeat(4);
+    let msg = format!("s\n\nReview: submit\nTask: 2\nBranch: a/other\nAt: {gone}");
+    let name = "refs/5w/review/2";
+    let s = r.git(
+        &r.main,
+        &["commit-tree", "main^{tree}", "-p", name, "-m", &msg],
+    );
+    r.git(&r.main, &["update-ref", name, &s]);
+    let err = r.refuses(&r.main, &["ship", "--sync", "a/x"]);
+    assert!(err.contains("a/x was rejected for #2"), "{err}");
+}
+
+/// One task's cut chain does not make a landed work message count for another.
+#[test]
+fn a_cut_chain_adds_no_event_to_another_task() {
+    let r = rejected_and_moved_two("cutother", false);
+    let forged = "work\n\nReview: reject\nTask: 1\nBranch: a/z\nRework: forged";
+    let w = r.git(
+        &r.main,
+        &["commit-tree", "main^{tree}", "-p", "main", "-m", forged],
+    );
+    let gone = "1234567890".repeat(4);
+    let msg = format!("s\n\nReview: submit\nTask: 1\nBranch: a/y\nAt: {gone}");
+    let o = r.git(
+        &r.main,
+        &["commit-tree", "main^{tree}", "-p", &w, "-m", &msg],
+    );
+    r.git(&r.main, &["update-ref", "refs/5w/log/1", &o]);
+    let land = [
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        "main",
+        "-p",
+        &w,
+        "-p",
+        "refs/5w/review/2",
+        "-m",
+        "land",
+    ];
+    let m = r.git(&r.main, &land);
+    r.git(&r.main, &["update-ref", "refs/heads/main", &m]);
+    let audit = r.ok(&r.main, &["audit"]);
+    assert!(audit.contains("1 rejections on 1 tasks"), "{audit}");
+}
+
 /// #210: a rejected branch its task moved off is still a rejected branch, with
 /// `require_task` off too: while the new branch is open, submitted, itself sent
 /// back, and once the task has closed and been archived.
@@ -1986,4 +2162,271 @@ fn ship_accepted_stops_before_a_branch_checked_out_in_the_primary_lands() {
     assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
     r.git(&r.main, &["rev-parse", "--verify", "-q", "refs/heads/s/p"]);
     assert_eq!(r.git(&r.main, &["show", "main:TASKS.md"]), tasks);
+}
+
+/// Stop an interactive rebase of the worktree at `dir` at its last commit, as
+/// an `edit` does: the worktree is detached and clean until it goes on.
+fn stop_a_rebase(r: &Repo, dir: &Path) {
+    r.git(
+        dir,
+        &[
+            "-c",
+            "sequence.editor=sed -i 1s/pick/edit/",
+            "rebase",
+            "-qi",
+            "HEAD~1",
+        ],
+    );
+    assert_eq!(r.git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+}
+
+/// Each of `runs` is refused in one line naming the worktree and the operation,
+/// with the trunk, the branch, the row and the detached checkout as they were.
+fn busy_refusal(r: &Repo, dir: &Path, op: &str, runs: &[&[&str]]) {
+    let state = || {
+        [
+            r.git(&r.main, &["rev-parse", "main"]),
+            r.git(&r.main, &["rev-parse", "refs/heads/s/p"]),
+            r.git(&r.main, &["show", "main:TASKS.md"]),
+            r.ok(&r.main, &["review", "--ids"]),
+            r.git(dir, &["rev-parse", "HEAD"]),
+            r.git(dir, &["status"]),
+        ]
+    };
+    let before = state();
+    let at = std::fs::canonicalize(dir).unwrap();
+    for args in runs {
+        let out = r.refuses(&r.main, args);
+        assert!(
+            out.contains(&format!("s/p is mid-{op} in {}", at.display()))
+                && out.contains("finish or abort it"),
+            "{args:?}: {out}"
+        );
+        assert_eq!(state(), before, "{args:?}");
+    }
+}
+
+/// #220: `git worktree list` shows a worktree mid-rebase as detached, so the
+/// branch looked free: ship landed the tip from before the rebase and deleted
+/// the ref the rebase was to write.
+#[test]
+fn ship_refuses_a_branch_mid_rebase_in_the_primary_worktree() {
+    let r = branch_in_the_primary("busyprimary", false);
+    stop_a_rebase(&r, &r.main);
+    busy_refusal(
+        &r,
+        &r.main,
+        "rebase",
+        &[
+            &["ship", "s/p"],
+            &["ship", "s/p", "--sync"],
+            &["ship", "s/p", "--force"],
+        ],
+    );
+    r.git(&r.main, &["rebase", "--abort"]);
+    r.git(&r.main, &["switch", "-q", "main"]);
+    r.ok(&r.main, &["ship", "s/p"]);
+    assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+}
+
+/// A submitted `s/p` in its own worktree, two commits on the trunk.
+fn branch_in_a_worktree(name: &str) -> (Repo, PathBuf) {
+    let r = Repo::new(name);
+    r.ok(&r.main, &["add", "thing"]);
+    r.ok(&r.main, &["wt", "new", "s/p"]);
+    let wt = r.wt("s/p");
+    r.commit_in(&wt, "first.txt", "first\n");
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    (r, wt)
+}
+
+/// #220. First level with the trunk, where only the rebase stops the landing;
+/// then behind it, where `--sync` asked for a worktree the branch already has.
+#[test]
+fn ship_refuses_a_branch_mid_rebase_in_a_linked_worktree() {
+    let (r, wt) = branch_in_a_worktree("busylinked");
+    stop_a_rebase(&r, &wt);
+    busy_refusal(&r, &wt, "rebase", &[&["ship", "s/p"]]);
+    r.commit_in(&r.main, "later.txt", "later\n");
+    busy_refusal(
+        &r,
+        &wt,
+        "rebase",
+        &[
+            &["ship", "s/p", "--sync"],
+            &["ship", "s/p"],
+            &["ship", "s/p", "--force"],
+        ],
+    );
+    r.git(&wt, &["rebase", "--abort"]);
+    r.ok(&r.main, &["ship", "s/p", "--sync"]);
+    assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+}
+
+/// #220: a bisect detaches the worktree the same way, and --force is no way past.
+#[test]
+fn ship_force_refuses_a_branch_being_bisected() {
+    let (r, wt) = branch_in_a_worktree("busybisect");
+    r.git(&wt, &["bisect", "start", "HEAD", "HEAD~2"]);
+    assert_eq!(r.git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+    busy_refusal(&r, &wt, "bisect", &[&["ship", "s/p", "--force"]]);
+    r.git(&wt, &["bisect", "reset"]);
+    r.ok(&r.main, &["ship", "s/p"]);
+    assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+}
+
+/// #220, the run over every accepted branch.
+#[test]
+fn ship_accepted_stops_before_a_branch_mid_rebase_lands() {
+    let (r, wt) = branch_in_a_worktree("busyaccepted");
+    r.ok(&r.main, &["accept", "1"]);
+    // The accept moved the trunk: level again, or the run stops for --sync.
+    r.git(&wt, &["rebase", "-q", "main"]);
+    stop_a_rebase(&r, &wt);
+    busy_refusal(&r, &wt, "rebase", &[&["ship", "--accepted"]]);
+    r.git(&wt, &["rebase", "--abort"]);
+    r.ok(&r.main, &["ship", "--accepted"]);
+    assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+}
+
+/// #220: `rebase --update-refs` rewrites every branch in its range at the end,
+/// each named only in `rebase-merge/update-refs`.
+#[test]
+fn ship_refuses_a_branch_a_stacked_rebase_is_to_update() {
+    let r = Repo::new("busyupdaterefs");
+    r.ok(&r.main, &["add", "below"]);
+    r.ok(&r.main, &["wt", "new", "a/p"]);
+    let a = r.wt("a/p");
+    r.commit_in(&a, "a.txt", "a\n");
+    r.ok(&a, &["submit", "1"]);
+    r.ok(&r.main, &["wt", "new", "b/p", "--from", "a/p"]);
+    let b = r.wt("b/p");
+    r.commit_in(&b, "b.txt", "b\n");
+    r.ok(&r.main, &["wt", "rm", "a/p"]);
+    r.git(
+        &b,
+        &[
+            "-c",
+            "sequence.editor=sed -i 1s/pick/edit/",
+            "rebase",
+            "-qi",
+            "--update-refs",
+            "HEAD~2",
+        ],
+    );
+    let state = || {
+        [
+            r.git(&r.main, &["rev-parse", "main", "refs/heads/a/p"]),
+            r.git(&r.main, &["show", "main:TASKS.md"]),
+        ]
+    };
+    let before = state();
+    let out = r.refuses(&r.main, &["ship", "a/p"]);
+    let at = std::fs::canonicalize(&b).unwrap();
+    assert!(
+        out.contains(&format!("a/p is mid-rebase in {}", at.display())),
+        "{out}"
+    );
+    assert_eq!(state(), before);
+    r.git(&b, &["rebase", "--continue"]);
+    r.ok(&r.main, &["ship", "a/p"]);
+    assert_eq!(r.git(&r.main, &["show", "main:a.txt"]), "a");
+}
+
+/// The commands a refusal puts in backticks, run in order where it says.
+fn run_the_named(r: &Repo, out: &str) -> Vec<String> {
+    let cmds: Vec<String> = out
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(String::from)
+        .collect();
+    for c in &cmds {
+        assert!(c.starts_with("git "), "{out}");
+        let mut sh = Command::new("sh");
+        sh.args(["-ec", c]).current_dir(&r.main);
+        env(&mut sh, &r.root);
+        let o = sh.output().unwrap();
+        assert!(o.status.success(), "{c}: {o:?}");
+    }
+    cmds
+}
+
+/// #220: with the worktree's directory gone there is nowhere to finish or abort
+/// the rebase: what is left of it is pruned, after an unlock if it is locked.
+#[test]
+fn ship_names_the_prune_for_a_rebase_in_a_worktree_that_is_gone() {
+    for (name, locked) in [("busygone", false), ("busygonelocked", true)] {
+        let (r, wt) = branch_in_a_worktree(name);
+        // A path the shell splits, unless it is quoted.
+        let moved = r.root.join("a worktree");
+        r.git(
+            &r.main,
+            &[
+                "worktree",
+                "move",
+                wt.to_str().unwrap(),
+                moved.to_str().unwrap(),
+            ],
+        );
+        let wt = moved;
+        stop_a_rebase(&r, &wt);
+        let at = std::fs::canonicalize(&wt).unwrap();
+        if locked {
+            r.git(&r.main, &["worktree", "lock", at.to_str().unwrap()]);
+        }
+        std::fs::remove_dir_all(&wt).unwrap();
+        let trunk = r.git(&r.main, &["rev-parse", "main"]);
+        let out = r.refuses(&r.main, &["ship", "s/p"]);
+        assert!(out.contains("s/p is mid-rebase in "), "{out}");
+        assert!(!out.contains("abort it there"), "{out}");
+        assert!(
+            out.contains("if it was moved, git worktree repair"),
+            "{out}"
+        );
+        assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+        let mut want = vec![];
+        if locked {
+            want.push(format!("git worktree unlock '{}'", at.display()));
+        }
+        want.push("git worktree prune".to_string());
+        assert_eq!(run_the_named(&r, &out), want, "{out}");
+        r.ok(&r.main, &["ship", "s/p"]);
+        assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+    }
+}
+
+/// #220: where only the worktree's `.git` file is gone, the rebase can still be
+/// saved: the refusal names the repair, not a prune that would drop it.
+#[test]
+fn ship_names_the_repair_for_a_busy_worktree_that_lost_its_git_file() {
+    let (r, wt) = branch_in_a_worktree("busygonegit");
+    stop_a_rebase(&r, &wt);
+    r.commit_in(&wt, "during.txt", "kept");
+    let during = r.git(&wt, &["rev-parse", "HEAD"]);
+    std::fs::remove_file(wt.join(".git")).unwrap();
+    let trunk = r.git(&r.main, &["rev-parse", "main"]);
+    let out = r.refuses(&r.main, &["ship", "s/p"]);
+    assert!(out.contains("`git worktree repair`, then finish"), "{out}");
+    assert!(!out.contains("prune"), "{out}");
+    assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk);
+    r.git(&r.main, &["worktree", "repair"]);
+    assert_eq!(r.git(&wt, &["rev-parse", "HEAD"]), during);
+    r.git(&wt, &["rebase", "--abort"]);
+    r.ok(&r.main, &["ship", "s/p"]);
+}
+
+/// #220: `worktree.useRelativePaths` records the worktree relative to its admin
+/// directory; the refusal names the directory itself.
+#[test]
+fn ship_names_a_busy_worktree_recorded_by_a_relative_path() {
+    let (r, wt) = branch_in_a_worktree("busyrelative");
+    stop_a_rebase(&r, &wt);
+    let at = std::fs::canonicalize(&wt).unwrap();
+    let admin = PathBuf::from(r.git(&wt, &["rev-parse", "--absolute-git-dir"]));
+    let up = "../".repeat(admin.components().count() - 1);
+    let rel = format!("{up}{}/.git\n", at.strip_prefix("/").unwrap().display());
+    std::fs::write(admin.join("gitdir"), rel).unwrap();
+    busy_refusal(&r, &wt, "rebase", &[&["ship", "s/p"]]);
 }
