@@ -154,6 +154,7 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   Each is reviewed. Not reviewed: the last small commit on #220, #224 and #231, which fix review nits; #231's newest only moves two tests.
   To reverse on recommendation if unwanted: #230 makes an edit that landed exit 0 with a warning when only the checkout could not be updated.
   After landing: run 5w doctor once in any checkout an older 5w left behind (~/r/sub-android was one) with a binary built from this main.
+  Hold #220 (2026-12-24, later): the review of its last commit f5660a4 found that it names git worktree prune where git worktree repair would save the rebase. Fixed in 05dccbf, which waits for its suite and a new submit; f5660a4 is not to land. The last commits of #224 (1663a74) and #231 (d12987f) are now reviewed: approve with nits, unchanged.
 
 ## Done
 
