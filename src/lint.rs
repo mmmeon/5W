@@ -1877,7 +1877,8 @@ pub fn hook(repo: &Repo, args: &[String]) -> Res<()> {
             }
             // A server's pin is a write to the git config: asked about, then
             // written, before the hook, so that a config git will not write
-            // leaves no half-install. A pin without a hook does nothing.
+            // leaves no half-install. A pin whose hook then fails to be written
+            // stays, and judges nothing until one is.
             let pin = pending_pin(repo, kind).map(|_| Part::Config);
             match ours {
                 Some(true) if text.as_deref() == Some(script.as_str()) => {
