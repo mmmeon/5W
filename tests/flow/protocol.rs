@@ -1355,6 +1355,44 @@ fn a_queue_the_trunk_tracks_as_a_link_outside_is_never_read() {
     assert!(err.contains("TASKS.md is a symlink on main"), "{err}");
 }
 
+/// A queue linked to a `.md` file outside the checkout: the fix the refusal
+/// names restores the queue, and never copies or stages the outside file.
+#[test]
+fn the_fix_for_a_queue_linked_outside_never_copies_the_outside_file() {
+    // Named absolutely, by climbing, and through a symlink the checkout holds.
+    for (i, to) in ["", "../secret.md", "docs/secret.md"].iter().enumerate() {
+        let r = Repo::new(&format!("queue-link-copies-outside-{i}"));
+        r.ok(&r.main, &["add", "first"]);
+        let queue = r.tasks();
+        let secret = r.main.parent().unwrap().join("secret.md");
+        std::fs::write(&secret, "TOP SECRET\n").unwrap();
+        let to = match *to {
+            "" => secret.clone(),
+            to => PathBuf::from(to),
+        };
+        std::os::unix::fs::symlink("..", r.main.join("docs")).unwrap();
+        std::fs::remove_file(r.main.join("TASKS.md")).unwrap();
+        std::os::unix::fs::symlink(&to, r.main.join("TASKS.md")).unwrap();
+        r.git(&r.main, &["add", "TASKS.md", "docs"]);
+        r.git(&r.main, &["commit", "-qm", "link out", "--no-verify"]);
+        let err = r.refuses(&r.main, &["add", "second"]);
+        follow_fix(&r, &err);
+        assert_eq!(r.tasks(), queue, "{to:?}: {err}");
+        let staged = r.git(&r.main, &["show", ":TASKS.md"]);
+        assert_eq!(staged.trim(), queue.trim(), "{to:?}: {err}");
+        assert!(err.contains("outside the checkout"), "{to:?}: {err}");
+        assert!(!err.contains("cp "), "{to:?}: {err}");
+        r.git(&r.main, &["commit", "-qm", "queue back in place"]);
+        r.ok(&r.main, &["add", "second"]);
+
+        // With no checkout of the trunk, no copy is named either.
+        r.git(&r.main, &["reset", "-q", "--hard", "HEAD~2"]);
+        r.git(&r.main, &["checkout", "-q", "--detach"]);
+        let err = r.refuses(&r.main, &["ls"]);
+        assert!(!err.contains("cp "), "{to:?}: {err}");
+    }
+}
+
 #[test]
 fn a_queue_links_text_is_printed_escaped() {
     let r = Repo::new("queue-link-text");

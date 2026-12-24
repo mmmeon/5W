@@ -1393,8 +1393,15 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
     let (git_c, name_p) = in_checkout(checkout, name);
     let name_w = shell_word(name);
     let trunk = &repo.trunk;
-    if at.extension().is_none_or(|e| e != "md") {
-        // Copying a source file over the queue would not restore it; the queue
+    let inside = copy_stays_inside(repo, checkout, old, &at);
+    if !inside || at.extension().is_none_or(|e| e != "md") {
+        let what = if inside {
+            "not a queue file"
+        } else {
+            "outside the checkout"
+        };
+        // Copying a source file over the queue would not restore it, and copying
+        // one from outside would commit whatever the link's author named; the queue
         // file as it was before the commit that set this link does, and only it.
         // First parent: a merge that took the link from a side branch is where
         // the trunk's own queue ends, not the side commit, whose parent predates
@@ -1406,12 +1413,12 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
             && entry(repo, &before, name).is_some_and(|(m, _)| m != "120000" && m != "040000");
         if !restorable {
             bail!(
-                "{name} is a symlink on {trunk} to {}, not a queue file, and no commit before it holds the file; replace the link with the queue file by hand and commit",
+                "{name} is a symlink on {trunk} to {}, {what}, and no commit before it holds the file; replace the link with the queue file by hand and commit",
                 crate::util::shown(&at.to_string_lossy(), 120)
             )
         }
         bail!(
-            "{name} is a symlink on {trunk} to {}, not a queue file; restore the file from before {by}, which set the link (`{git_c} checkout {before} -- {name_w}`), and commit",
+            "{name} is a symlink on {trunk} to {}, {what}; restore the file from before {by}, which set the link (`{git_c} checkout {before} -- {name_w}`), and commit",
             crate::util::shown(&at.to_string_lossy(), 120)
         )
     }
@@ -1427,6 +1434,21 @@ fn refuse_link(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> R
     bail!(
         "{name} is a symlink on {trunk}; replace it with the file (`{fix}`) and commit — 5w edits the queue file itself"
     )
+}
+
+/// Whether copying `at`, a tracked link's target from the top of the checkout,
+/// reads a file inside it. By name first, so nothing outside is looked at; then
+/// through the symlinks the checkout holds, as `cp` would go. With no checkout,
+/// only a regular file the trunk tracks at that path counts.
+fn copy_stays_inside(repo: &Repo, checkout: Option<&Path>, old: &str, at: &Path) -> bool {
+    let Some(w) = checkout else {
+        return at.is_relative()
+            && !at.starts_with("..")
+            && entry(repo, old, &at.to_string_lossy()).is_some_and(|(m, _)| m.starts_with("100"));
+    };
+    let path = normalize(&w.join(at));
+    path.starts_with(w)
+        && fs::canonicalize(w).is_ok_and(|w| resolve(&path).is_some_and(|p| p.starts_with(w)))
 }
 
 /// Refuse a queue write where the trunk checkout holds `name` as a symlink the
