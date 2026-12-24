@@ -24,6 +24,7 @@ fn grant(r: &Repo, check: &str, extra: &str) {
     );
     std::fs::write(grant_file(r), text).unwrap();
     std::fs::set_permissions(grant_file(r), std::fs::Permissions::from_mode(0o644)).unwrap();
+    allowlist(r, &[r.main.to_str().unwrap()]);
 }
 
 /// `5w args` as `session` runs it.
@@ -122,6 +123,11 @@ fn a_reviewed_and_checked_task_lands_and_is_undone() {
     assert!(!r.main.join("new").exists() && r.main.join("later").exists());
     assert!(r.line(1).starts_with("- [ ]") && !r.line(1).contains("by:"));
     r.lint_history();
+    // Undone stays undone: the review was good for one landing.
+    let old = log.split(' ').nth(1).unwrap();
+    r.git(&r.main, &["branch", "f/x", old]);
+    ok(&r, "author", &["submit", "1", "f/x"]);
+    no(&r, "x", BY_RULE, "already landed by rule");
 }
 
 #[test]
@@ -314,6 +320,8 @@ fn grant_prints_a_file_5w_reads_and_writes_nothing() {
     }
     let (r, _) = submitted("rule-print", PASS, "");
     let main = r.main.to_str().unwrap();
+    // Under a file, where no directory can be made.
+    let nowhere = format!("{main}/README/x");
     let text = r.ok(
         &r.root,
         &[
@@ -322,13 +330,13 @@ fn grant_prints_a_file_5w_reads_and_writes_nothing() {
             "--check",
             "/bin/echo \"a\\b\"",
             "--records",
-            "/x",
+            &nowhere,
         ],
     );
     std::fs::write(grant_file(&r), &text).unwrap();
     std::fs::set_permissions(grant_file(&r), std::fs::Permissions::from_mode(0o644)).unwrap();
     // Read: it gets as far as the records directory, which it cannot make.
-    no(&r, "x", BY_RULE, "cannot make /x/repo");
+    no(&r, "x", BY_RULE, &format!("cannot make {nowhere}/repo"));
     r.refuses(&r.root, &["grant", main]);
     r.refuses(&r.root, &["grant", main, "--check", "cargo test"]);
 }
@@ -355,4 +363,162 @@ fn pending_lists_every_allowed_repository() {
     ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
     let out = ok(&r, "x", &["pending"]);
     assert!(out.contains("by rule: `5w accept --by-rule 1`"), "{out}");
+}
+
+#[test]
+fn a_grant_needs_the_allowlist() {
+    if !testable() {
+        return;
+    }
+    let (r, _) = submitted("rule-soft", PASS, "");
+    ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
+    std::fs::remove_file(r.root.join("config/5w/repos")).unwrap();
+    no(&r, "x", BY_RULE, "only with the repository allowlist");
+}
+
+#[test]
+fn a_reject_that_cannot_be_recorded_is_refused() {
+    if !testable() {
+        return;
+    }
+    let (r, _) = submitted("rule-lost", PASS, "");
+    let f = r.root.join("records/r/1");
+    std::fs::remove_file(&f).unwrap();
+    std::fs::create_dir(&f).unwrap();
+    no(&r, "z", &["reject", "1", "no"], "#1 is not sent back");
+    assert!(r.ok(&r.main, &["review", "--ids"]).contains('1'));
+}
+
+#[test]
+fn a_rejected_parent_does_not_land_through_its_child() {
+    if !testable() {
+        return;
+    }
+    let (r, w) = submitted("rule-stack", PASS, "");
+    r.ok(&r.main, &["add", "the child"]);
+    r.git(&w, &["branch", "f/y", "f/x"]);
+    r.ok(&r.main, &["wt", "add", "f/y"]);
+    r.commit_in(&r.wt("f/y"), "child", "1\n");
+    ok(&r, "author", &["submit", "2", "f/y"]);
+    let at = r.git(&r.main, &["rev-parse", "f/y"]);
+    ok(&r, "y", &["reviewed", "2", "--at", &at]);
+    ok(&r, "x", &["accept", "--by-rule", "2", "--dry-run"]);
+    ok(&r, "y", &["reject", "1", "no"]);
+    no(
+        &r,
+        "x",
+        &["accept", "--by-rule", "2"],
+        "rejected at review of #1",
+    );
+}
+
+#[test]
+fn the_check_sees_every_file() {
+    if !testable() {
+        return;
+    }
+    let (r, _) = submitted(
+        "rule-sparse",
+        "/bin/sh -c 'test -f README && test -f new'",
+        "",
+    );
+    r.git(&r.main, &["config", "core.sparseCheckout", "true"]);
+    std::fs::create_dir_all(r.main.join(".git/info")).unwrap();
+    std::fs::write(r.main.join(".git/info/sparse-checkout"), "/README\n").unwrap();
+    ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
+    // Merged and checked whole, or refused: never checked without a file.
+    let o = as_session(&r, "x", BY_RULE);
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(!err.contains("the check exited"), "{err}");
+    assert!(
+        std::fs::read_to_string(r.root.join("records/r/1.log")).is_ok(),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_landing_whose_cleanup_fails_is_still_recorded() {
+    if !testable() {
+        return;
+    }
+    let (r, _) = submitted("rule-cleanup", PASS, "");
+    ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
+    // The check locks the worktree, which then cannot be removed.
+    grant(
+        &r,
+        &format!(
+            "/usr/bin/env git -C {} worktree lock {}",
+            r.main.display(),
+            r.wt("f/x").display()
+        ),
+        "",
+    );
+    let o = as_session(&r, "x", BY_RULE);
+    let log = std::fs::read_to_string(r.root.join("records/r/1")).unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    let landed = r.line(1).contains("by:rule");
+    assert_eq!(landed, log.contains("\nlanded "), "{log}{out}");
+    assert_eq!(landed, out.contains("To undo it"), "{out}");
+    assert_eq!(!landed, log.contains("\nunused "), "{log}");
+}
+
+#[test]
+fn a_killed_runs_checkout_is_cleared_and_a_live_one_refuses() {
+    if !testable() {
+        return;
+    }
+    let (r, _) = submitted("rule-killed", PASS, "");
+    ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
+    let left = r.root.join("records/.check/r-1");
+    std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+    let left = left.to_str().unwrap();
+    r.git(
+        &r.main,
+        &["worktree", "add", "-q", "--detach", left, "main"],
+    );
+    let lock = r.root.join("records/r/1.lock");
+    let h = std::fs::File::create(lock).unwrap();
+    h.lock().unwrap();
+    no(&r, "x", BY_RULE, "another accept --by-rule 1 is running");
+    drop(h);
+    ok(&r, "x", BY_RULE);
+    assert_eq!(r.git(&r.main, &["worktree", "list"]).lines().count(), 1);
+}
+
+#[test]
+fn a_branch_moved_during_the_check_does_not_land() {
+    if !testable() {
+        return;
+    }
+    let (r, w) = submitted("rule-swap", PASS, "");
+    ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
+    grant(
+        &r,
+        &format!(
+            "/usr/bin/env git -C {} -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m x",
+            w.display()
+        ),
+        "",
+    );
+    no(&r, "x", BY_RULE, "not at the submitted");
+    assert!(!r.main.join("new").exists());
+}
+
+#[test]
+fn a_decision_and_a_gated_trunk_stay_the_owners() {
+    if !testable() {
+        return;
+    }
+    let (r, _) = submitted("rule-lanes", PASS, "");
+    ok(&r, "y", &["reviewed", "1", "--at", &tip(&r)]);
+    r.ok(&r.main, &["set", "1", "lane", "owner"]);
+    no(&r, "x", BY_RULE, ">owner: the owner's");
+    r.ok(&r.main, &["set", "1", "lane", "agent"]);
+    let toml = std::fs::read_to_string(r.main.join(".5w.toml")).unwrap();
+    let gated: String = toml
+        .lines()
+        .filter(|l| !l.contains("gate_trunk"))
+        .fold("gate_trunk = true\n".into(), |s, l| s + l + "\n");
+    r.commit_in(&r.main, ".5w.toml", &gated);
+    no(&r, "x", BY_RULE, "gate_trunk is on");
 }

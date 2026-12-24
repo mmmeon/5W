@@ -138,6 +138,17 @@ fn parse(text: &str) -> Res<Vec<Grant>> {
                             bail!("{key} must be a list of paths");
                         };
                         g.owner_paths = v.iter().map(one).collect::<Res<_>>()?;
+                        // One that can match nothing would protect nothing.
+                        if let Some(p) = g.owner_paths.iter().find(|p| {
+                            p.contains(['*', '?', '[', '\\'])
+                                || p.trim_end_matches('/')
+                                    .split('/')
+                                    .any(|c| matches!(c, "" | "." | ".."))
+                        }) {
+                            bail!(
+                                "{key}: {p} is not a plain path from the repository's root, as `ci` or `src/main.rs`"
+                            );
+                        }
                     }
                     _ => bail!("unknown key {key} (path, rule, check, owner_paths)"),
                 }
@@ -171,9 +182,18 @@ fn covering(repo: &Repo) -> Res<Option<Grant>> {
         return Ok(None);
     };
     let here = std::fs::canonicalize(&repo.primary).map_err(|e| e.to_string())?;
-    Ok(all
+    let found = all
         .into_iter()
-        .find(|g| std::fs::canonicalize(&g.path).is_ok_and(|p| p == here)))
+        .find(|g| std::fs::canonicalize(&g.path).is_ok_and(|p| p == here));
+    // Unhardened, the trunk's `.5w.toml` picks where 5w makes worktrees: a
+    // session could have it write files of a branch over the records.
+    if found.is_some() && git::hardened().is_none() {
+        bail!(
+            "a grant counts only with the repository allowlist; the owner lists {} in ~/.config/5w/repos (README: Setup)",
+            here.display()
+        );
+    }
+    Ok(found)
 }
 
 fn needed(repo: &Repo) -> Res<Grant> {
@@ -201,11 +221,23 @@ impl Grant {
             .filter(|v| config::is_worker_value(v))
     }
 
-    /// The directory of this repository's records, made where missing.
-    fn dir(&self) -> Res<PathBuf> {
+    /// The directory of this repository's records, or `None` where nothing was
+    /// recorded yet.
+    fn held(&self) -> Res<Option<PathBuf>> {
+        let d = self.records.join(&self.name);
+        if d.symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(None);
+        }
+        self.made(&self.name).map(Some)
+    }
+
+    /// `records/<sub>`, made where missing, and the user's alone.
+    fn made(&self, sub: &str) -> Res<PathBuf> {
         // SAFETY: takes nothing and cannot fail.
         let uid = unsafe { geteuid() };
-        let d = self.records.join(&self.name);
+        let d = self.records.join(sub);
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -219,7 +251,10 @@ impl Grant {
     /// Every record of `id`, oldest first. A line 5w did not write that way is
     /// a refusal: it may be a verdict cut short.
     fn read(&self, id: u64) -> Res<Vec<Record>> {
-        let f = self.dir()?.join(id.to_string());
+        let Some(d) = self.held()? else {
+            return Ok(Vec::new());
+        };
+        let f = d.join(id.to_string());
         let text = match crate::util::read_nofollow(&f) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -240,8 +275,45 @@ impl Grant {
             .collect()
     }
 
+    /// Every commit rejected under any task: a stacked branch carries its
+    /// parent's commits, and a parent's rejection is its child's.
+    fn rejects(&self) -> Res<Vec<(u64, String)>> {
+        let Some(d) = self.held()? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))? {
+            let name = e.map_err(|e| e.to_string())?.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.parse::<u64>().ok()) else {
+                continue;
+            };
+            out.extend(
+                self.read(id)?
+                    .into_iter()
+                    .filter(|r| r.what == "rejected")
+                    .map(|r| (id, r.at)),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Hold `id` for one run: a second waits for nothing and is refused.
+    fn hold(&self, id: u64) -> Res<std::fs::File> {
+        let f = self.made(&self.name)?.join(format!("{id}.lock"));
+        crate::util::plain_file(&f)?;
+        let h = crate::util::write_options()
+            .create(true)
+            .mode(0o600)
+            .open(&f)
+            .map_err(|e| format!("{}: {e}", f.display()))?;
+        if h.try_lock().is_err() {
+            bail!("another accept --by-rule {id} is running; wait for it");
+        }
+        Ok(h)
+    }
+
     fn write(&self, id: u64, what: &str, at: &str) -> Res<()> {
-        let f = self.dir()?.join(id.to_string());
+        let f = self.made(&self.name)?.join(id.to_string());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -257,8 +329,9 @@ impl Grant {
     }
 }
 
-/// One line of a task's records: `submit`, `reviewed`, `rejected`, `using` or
-/// `landed`, a commit, and the session that ran 5w.
+/// One line of a task's records: what happened, a commit, and the session that
+/// ran 5w. `submit`, `reviewed`, `rejected`, `using` (a landing begins) and
+/// `unused` (it did not happen) name the branch's commit; `landed` the trunk's.
 #[derive(Debug)]
 struct Record {
     what: String,
@@ -266,24 +339,23 @@ struct Record {
     session: Option<String>,
 }
 
-/// Best effort, beside an event the review ref already holds: without the
-/// record the rule refuses, and nothing else changes.
-fn note(repo: &Repo, id: u64, what: &str, at: &str) {
-    let r = covering(repo).and_then(|g| g.map_or(Ok(()), |g| g.write(id, what, at)));
-    if let Err(e) = r {
+fn note(repo: &Repo, id: u64, what: &str, at: &str) -> Res<()> {
+    covering(repo)?.map_or(Ok(()), |g| g.write(id, what, at))
+}
+
+/// `id` was submitted at `at` by this session. Best effort: without the record
+/// the rule refuses that commit, and nothing else changes.
+pub fn submitted(repo: &Repo, id: u64, at: &str) {
+    if let Err(e) = note(repo, id, "submit", at) {
         eprintln!("note: #{id}: no session recorded, so accept --by-rule will refuse it ({e})");
     }
 }
 
-/// `id` was submitted at `at` by this session.
-pub fn submitted(repo: &Repo, id: u64, at: &str) {
-    note(repo, id, "submit", at);
-}
-
-/// `id` was sent back at `at`: that commit never lands by rule, whatever is
+/// `id` is sent back at `at`: that commit never lands by rule, whatever is
 /// written to its review ref later.
-pub fn rejected(repo: &Repo, id: u64, at: &str) {
-    note(repo, id, "rejected", at);
+pub fn rejected(repo: &Repo, id: u64, at: &str) -> Res<()> {
+    note(repo, id, "rejected", at)
+        .map_err(|e| format!("#{id} is not sent back, since its rejection cannot be recorded: {e}"))
 }
 
 /// Whether a grant covers `repo` and holds no session for `id`'s submit at `at`.
@@ -400,10 +472,26 @@ fn evidence(repo: &Repo, g: &Grant, id: u64) -> Res<(String, String)> {
             bail!("#{id} changes {}: the owner's to accept", git::esc_text(n));
         }
     }
-    let all = g.read(id)?;
-    if all.iter().any(|r| r.what == "rejected" && r.at == tip) {
+    let new = git::rev_list(&repo.primary, &format!("{base}..{tip}"))?;
+    if let Some((by, at)) = g
+        .rejects()?
+        .into_iter()
+        .find(|(_, r)| *r == tip || new.lines().any(|c| c == r))
+    {
         bail!(
-            "#{id} was rejected at {}; a fix is a new commit",
+            "{b} holds {}, which was rejected at review of #{by}; a fix is a new commit",
+            short(&at)
+        );
+    }
+    let all = g.read(id)?;
+    // A review is good for one landing: the owner may have undone it since.
+    if all
+        .iter()
+        .rfind(|r| r.at == tip && matches!(r.what.as_str(), "using" | "unused"))
+        .is_some_and(|r| r.what == "using")
+    {
+        bail!(
+            "{} was already landed by rule (or that run died): submit a new commit, or the owner accepts it",
             short(&tip)
         );
     }
@@ -461,11 +549,18 @@ fn check(repo: &Repo, g: &Grant, id: u64, branch: &str, tip: &str) -> Res<String
     }
     let tree = m.stdout.lines().next().unwrap_or_default().to_string();
     let merged = git::commit_tree_unsigned(p, &tree, &base, "5w: a merge under check")?;
-    let at = g.dir()?;
-    let dir = at.join(format!("check-{id}-{}", std::process::id()));
+    // Apart from the records. A run that was killed left its own here; `id` is
+    // held, so whatever is there is no one's.
+    let dir = g.made(".check")?.join(format!("{}-{id}", g.name));
+    if dir.symlink_metadata().is_ok() {
+        git::worktree_remove(p, &dir)?;
+    }
     git::worktree_add_detached(p, &dir, &merged)?;
     let tree = Checkout { repo, dir };
-    let log = at.join(format!("{id}.log"));
+    if !git::whole_checkout(&tree.dir)? {
+        bail!("the merge is not checked out whole, so a check would prove nothing; nothing landed");
+    }
+    let log = g.made(&g.name)?.join(format!("{id}.log"));
     crate::util::plain_file(&log)?;
     let out = crate::util::write_options()
         .create(true)
@@ -499,6 +594,7 @@ fn check(repo: &Repo, g: &Grant, id: u64, branch: &str, tip: &str) -> Res<String
     }
     if git::rev(&tree.dir, "HEAD").as_deref() != Some(merged.as_str())
         || !git::tracked_changes(&tree.dir)?.is_empty()
+        || !git::whole_checkout(&tree.dir)?
     {
         bail!("files under check changed while it ran, so it proves nothing; nothing landed");
     }
@@ -525,6 +621,10 @@ pub fn accept(repo: &Repo, args: &[String]) -> Res<()> {
         bail!("accept --by-rule lands a branch: run it alone, not in a batch");
     }
     let g = needed(repo)?;
+    let _held = match dry {
+        true => None,
+        false => Some(g.hold(id)?),
+    };
     let (branch, tip) = evidence(repo, &g, id)?;
     crate::ship::by_rule(repo, &branch, None)?;
     if dry {
@@ -537,37 +637,49 @@ pub fn accept(repo: &Repo, args: &[String]) -> Res<()> {
     if evidence(repo, &g, id)? != (branch.clone(), tip.clone()) {
         bail!("#{id} changed during the check; run it again");
     }
-    g.write(id, "using", &checked)?;
-    crate::ship::by_rule(repo, &branch, Some(&checked))?;
-    // Read back what the trunk holds, not what ship says it did.
     let p = &repo.primary;
-    let now = git::rev(p, &format!("refs/heads/{}", repo.trunk)).ok_or("cannot read the trunk")?;
-    let row = queue::parse_all([
-        &repo.committed()?.unwrap_or_default(),
-        &repo.committed_archive()?,
-    ])
-    .into_iter()
-    .find(|t| t.id == id);
-    let closed = row.is_some_and(|t| t.state == State::Done && t.by.as_deref() == Some("rule"));
-    if !closed || !same_code(repo, &checked, &now)? {
+    let trunk = format!("refs/heads/{}", repo.trunk);
+    let before = git::rev(p, &trunk).ok_or("cannot read the trunk")?;
+    g.write(id, "using", &tip)?;
+    let shipped = crate::ship::by_rule(repo, &branch, Some(&checked));
+    // Read back what the trunk holds, not what ship says it did: it can land
+    // the branch and then fail to remove its worktree.
+    let Some(landed) = landing(repo, id, &before, &checked)? else {
+        g.write(id, "unused", &tip)?;
+        shipped?;
         bail!(
-            "{} does not read back as #{id} landed by rule; look at `git log {}`",
-            repo.trunk,
+            "{0} does not read back as #{id} landed by rule; look at `git log {0}`",
             repo.trunk
         );
-    }
-    g.write(id, "landed", &now)?;
+    };
+    g.write(id, "landed", &landed)?;
     let files: Vec<&str> = [repo.cfg.file.as_str(), repo.cfg.archive.as_str()]
         .into_iter()
-        .filter(|f| git::has_file(p, &now, f))
+        .filter(|f| git::has_file(p, &landed, f))
         .collect();
     println!(
-        "rule: #{id} landed by rule on the local {}, not pushed. To undo it, on {0}: git revert --no-commit {now} && git restore --staged --worktree --source=HEAD -- {} && git commit -m 'revert: #{id}' && {} reopen {id}",
+        "rule: #{id} landed by rule on the local {}, not pushed. To undo it, on {0}: git revert --no-commit {before}..{landed} && git restore --staged --worktree --source=HEAD -- {} && git commit -m 'revert: #{id}' && {} reopen {id}",
         repo.trunk,
         files.join(" "),
         repo.cfg.cmd_tasks
     );
-    Ok(())
+    shipped
+}
+
+/// The first commit after `before` on the trunk that closes `id` by rule and
+/// holds the checked files.
+fn landing(repo: &Repo, id: u64, before: &str, checked: &str) -> Res<Option<String>> {
+    let p = &repo.primary;
+    let new = git::rev_list_reverse(p, &format!("{before}..refs/heads/{}", repo.trunk))?;
+    for c in new.lines() {
+        let closed = queue::parse(&git::show_file(p, c, &repo.cfg.file).unwrap_or_default())
+            .iter()
+            .any(|t| t.id == id && t.state == State::Done && t.by.as_deref() == Some("rule"));
+        if closed && same_code(repo, checked, c)? {
+            return Ok(Some(c.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether `a` and `b` hold the same files, the queue's aside.
@@ -626,7 +738,7 @@ pub fn grant(args: &[String]) -> Res<()> {
         (None, Err(_)) => bail!("HOME is not set; name the records directory with --records"),
     };
     let mut out = format!(
-        "# {GRANTS}: root's file. Remove it to withdraw every grant.\n# records: a directory no session's sandbox may write.\nrecords = {}\nsession_env = {}\n",
+        "# {GRANTS}: root's file. Remove it to withdraw every grant.\n# check: runs a branch's own code, so it must jail it: unjailed, that code can write the records.\n# records: a directory no session's sandbox may write.\nrecords = {}\nsession_env = {}\n",
         toml_text(&records),
         toml_text(&env)
     );
@@ -776,6 +888,10 @@ mod tests {
             ("\"reviewed-and-checked\"", "\"anything\""),
             ("\"/bin/true\"", "\"true\""),
             ("check =", "chekc ="),
+            ("check =", "owner_paths = [\"./ci\"]\ncheck ="),
+            ("check =", "owner_paths = [\"/ci\"]\ncheck ="),
+            ("check =", "owner_paths = [\"ci/*\"]\ncheck ="),
+            ("check =", "owner_paths = [\"a/../ci\"]\ncheck ="),
         ] {
             let bad = OK.replace(from, to);
             assert_ne!(bad, OK);

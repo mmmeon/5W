@@ -2650,6 +2650,11 @@ fn reject(repo: &Repo, args: &[String]) -> Res<()> {
         ),
         State::Review => {}
     }
+    // First, and a refusal if it fails: a rejection the grant's records miss
+    // would leave the commit free to land by rule once submitted again.
+    if let Some(at) = q.get(id)?.submitted.as_deref() {
+        crate::rule::rejected(repo, id, at)?;
+    }
     // A verdict is a review event, not a queue commit: the row never left `[ ]`.
     let prev = review::last(repo, id);
     let branch = prev.as_ref().and_then(|p| p.branch.clone());
@@ -2667,9 +2672,6 @@ fn reject(repo: &Repo, args: &[String]) -> Res<()> {
         },
         prev.as_ref(),
     )?;
-    if let Some(at) = q.get(id)?.submitted.as_deref() {
-        crate::rule::rejected(repo, id, at);
-    }
     println!("  #{id} sent back");
     if let Some(h) = review::push_hint(repo, id) {
         println!("{h}");

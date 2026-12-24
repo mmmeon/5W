@@ -413,7 +413,7 @@ An accept is the owner's word. The owner can instead grant one rule, once, and l
 *reviewed by another session, and the full check passes on the merge into the trunk as it is now*.
 
 ```bash
-5w grant ~/r/app --check '/usr/bin/make -C {dir} test'    # prints the grant; the owner installs it
+5w grant ~/r/app --check '<jail> make -C {dir} test'      # prints the grant; the owner installs it
 5w submit 14                                              # author's session
 5w reviewed 14 --at <commit>                              # another session, once it has read it
 5w accept --by-rule 14                                    # any session: checks, merges, tests, lands
@@ -424,15 +424,18 @@ An accept is the owner's word. The owner can instead grant one rule, once, and l
 it and nobody else can write it; no variable moves it. 5w prints it and never installs it: root
 should not run a binary your sessions may be able to replace. Which session submitted and which
 reviewed comes from the environment variable `session_env` names, written by 5w to the directory
-`records` names, never from the review refs or the queue, which any session can write. Every session
-that ever submitted the task counts as its author, a rejected commit never lands by rule, and
-neither does a branch that moved after its submit. 5w then merges the branch into the trunk, checks
+`records` names (and only while the allowlist, `~/.config/5w/repos`, lists the repository), never from the review refs or the queue, which any session can write. Every session
+that ever submitted the task counts as its author. A commit rejected under any task never lands by
+rule, in its own branch or in one stacked on it; nor does a branch that moved after its submit, nor
+one commit twice, so what the owner undid stays undone. 5w then merges the branch into the trunk, checks
 the merge out under `records`, runs `check` there (`{dir}` is its path), and lands only the files
 that passed: new code on the trunk meanwhile refuses, queue commits do not.
 
-**Two assumptions carry it.** Sessions run in a sandbox that cannot write `records`, and 5w runs
+**Three assumptions carry it.** Sessions run in a sandbox that cannot write `records`, and 5w runs
 outside it as a bare call, so its environment is the harness's. Without a sandbox a session can
-write the records, and the rule stops mistakes, not a forger. And two sessions are not two minds: an
+write the records, and the rule stops mistakes, not a forger. **`check` jails what it runs**
+(`<jail>`, by absolute path): it runs the branch's code, and the trunk's, both written by sessions;
+unjailed, that code writes the records with your account. And two sessions are not two minds: an
 author can ask another session to vouch. A subagent has its parent's session, so its review does not
 count. [docs/accept-by-rule.md](docs/accept-by-rule.md) lists each piece of evidence and what could
 still forge it.

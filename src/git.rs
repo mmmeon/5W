@@ -2268,6 +2268,9 @@ pub fn worktree_add_detached(dir: &Path, path: &Path, commit: &str) -> Res<()> {
     let r = git(
         dir,
         &[
+            // Every file, whatever the repository's own checkouts leave out.
+            "-c",
+            "core.sparseCheckout=false",
             "worktree",
             "add",
             "--quiet",
@@ -2280,6 +2283,14 @@ pub fn worktree_add_detached(dir: &Path, path: &Path, commit: &str) -> Res<()> {
     .map(|_| ());
     forget_trees();
     r
+}
+
+/// Whether every file of `dir`'s index is checked out and compared by status:
+/// none marked skip-worktree or assume-unchanged.
+pub fn whole_checkout(dir: &Path) -> Res<bool> {
+    Ok(git(dir, &["ls-files", "-v", "-z"])?
+        .split('\0')
+        .all(|l| !l.starts_with(|c: char| c == 'S' || c.is_ascii_lowercase())))
 }
 
 /// Remove the worktree at `path`, changes and all: the caller checks first
