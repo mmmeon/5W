@@ -1581,16 +1581,19 @@ which parent was meant, so the fix stays a deliberate command.
 
 A sandbox can mount `.git/config` read-only (Claude Code's does, and others do on purpose, so an
 agent cannot set `core.hooksPath`). Claude Code's protects `.git/config.lock` too: inside the sandbox
-the path is an empty read-only file or `/dev/null` mounted over it, and a file there has been seen
-to exist on disk, outside the sandbox, while sandboxed commands run, so a 5w outside then finds the
-lock taken. A plain file at `.git/config.lock` is said as what it is — another git process, or a
-sandbox's placeholder, holds the config lock: retry once it is gone, or remove it if it is stale,
-which it is only when no git process and no sandboxed command is running — not as a read-only git
-directory. There the lineage is best-effort: `wt new` still makes the
-branch and its worktree, and `ship` still lands and deletes the branch (with `update-ref -d`, since
-`git branch -D` rewrites the config too). Each prints one note naming the `5w wt reparent` that
-records the missing parent; run it where the file can be written. `wt reparent` and `wt setup`
-exist only to write the config, so there they refuse, in one line naming the same fix.
+the path is an empty read-only file or `/dev/null` mounted over it, and for that it leaves an empty
+file with no write bit on disk, which stays for as long as the sandboxed session runs, so git
+outside the sandbox finds its lock taken too. 5w tells the two apart. An empty `.git/config.lock`
+that nobody may write is the placeholder, since git's own lock is always writable by its owner: run
+the command once no sandboxed session runs in the repository, and do not remove the file before that,
+as a sandbox may be mounting over it; one still there then was left behind by a session that was
+killed, and can go. Any other plain file there is git's: retry once it is gone, or remove it if it is
+stale, which it is only when no git process is running. `5w doctor` notes either. While
+the config cannot be written the lineage is best-effort: `wt new` still makes the branch and its
+worktree, and `ship` still lands and deletes the branch (with `update-ref -d`, since `git branch -D`
+rewrites the config too). Each prints one note naming the `5w wt reparent` that records the missing
+parent; run it where the file can be written. `wt reparent` and `wt setup` exist only to write the
+config, so there they refuse, in one line naming the same fix.
 
 The same sandbox can mount `.git/worktrees` and `.git/hooks` read-only too, and what writes there
 cannot carry on without it: a worktree cannot be added or removed, nor a stale hook rewritten. So
