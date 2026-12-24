@@ -110,23 +110,26 @@ fn take_no_color(args: Vec<String>) -> (Vec<String>, bool) {
     (out, found)
 }
 
-/// The help of a command that keeps its own, when `rest` asks for it: `help`
-/// first, or a help flag anywhere (for `report`, whose arguments may be text,
-/// first or after a subcommand).
+/// The help of a command that keeps its own, when `rest` asks for it: `help` or
+/// a help flag first. After that only where no argument is a value or text:
+/// `ci --branch --help` judges a branch somebody named that, and `ci` and
+/// `audit` find a help flag among their own.
 fn own_help(cmd: &str, rest: &[String]) -> Option<&'static str> {
-    let usage = match cmd {
-        "wt" => wt::USAGE,
-        "lint" => lint::USAGE,
-        "ci" => ci::USAGE,
-        "audit" => audit::USAGE,
-        "report" => report::USAGE,
-        _ => return None,
-    };
     let flag = |a: &String| a == "-h" || a == "--help";
     let first = rest.first()?;
-    let anywhere =
-        cmd != "report" || matches!(first.as_str(), "list" | "ls" | "show" | "rm" | "send");
-    (first == "help" || flag(first) || anywhere && rest.iter().any(flag)).then_some(usage)
+    let later = rest.iter().any(flag);
+    let (usage, later) = match cmd {
+        "wt" => (wt::USAGE, later),
+        "lint" => (lint::USAGE, later),
+        "ci" => (ci::USAGE, false),
+        "audit" => (audit::USAGE, false),
+        "report" => (
+            report::USAGE,
+            later && matches!(first.as_str(), "list" | "ls" | "show" | "rm" | "send"),
+        ),
+        _ => return None,
+    };
+    (first == "help" || flag(first) || later).then_some(usage)
 }
 
 fn dispatch(args: Vec<String>) -> Res<()> {
