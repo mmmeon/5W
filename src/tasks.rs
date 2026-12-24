@@ -220,12 +220,10 @@ impl<'a> Q<'a> {
                     repo.cfg.file, repo.cfg.archive
                 ));
             }
-            let missed = match store::behind(repo, store::Look::Deep) {
+            let missed = match store::behind(repo, true) {
                 Some(b) => format!(
-                    "; the trunk checkout missed a commit to {}, and `{}` catches it up{}",
-                    repo.trunk,
-                    b.fix,
-                    store::THREE_WAY
+                    "; the trunk checkout missed a commit to {} — {}",
+                    repo.trunk, b.remedy
                 ),
                 None => String::new(),
             };
@@ -1587,29 +1585,19 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     // After a later one only the marker a missed commit leaves tells. Read
     // only: a stale marker is noted, and cleared by a write or the hook.
     // Working files alone behind are a note: no index is waiting to be committed.
-    let marker = store::missed_marker(repo);
-    let behind = store::behind(repo, store::Look::Deep);
     let mut behind_note = None;
-    match (&behind, &marker) {
-        (Some(b), m) if cross || matches!(m, Some(store::Missed::Live(_))) => say(format!(
-            "the trunk checkout missed a commit to {} (a commit there would undo it) — `{}` catches it up",
-            repo.trunk, b.fix
+    match store::behind(repo, true) {
+        Some(b) if cross || b.index => say(format!(
+            "the trunk checkout missed a commit to {} (a commit there would undo it) — {}",
+            repo.trunk, b.remedy
         )),
-        (Some(b), _) => {
+        Some(b) => {
             behind_note = Some(format!(
-                "{} behind {} in {} (a commit of it there would undo what it lacks) — `{}` catches it up{}",
-                b.files,
-                repo.trunk,
-                b.checkout.display(),
-                b.fix,
-                if b.edited { store::THREE_WAY } else { "" }
+                "{}; a commit of it there would undo what it missed — {}",
+                b.what, b.remedy
             ))
         }
-        (None, Some(store::Missed::Live(fix))) => say(format!(
-            "the trunk checkout missed a commit to {} (a commit there would undo it) — `{fix}` catches it up",
-            repo.trunk
-        )),
-        _ => {}
+        None => {}
     }
     // A root `wt new` refuses: every worktree is blocked until it is fixed.
     if let Err(e) = repo.wt_root() {
@@ -1732,7 +1720,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
         ));
     }
     notes.extend(behind_note);
-    if matches!(marker, Some(store::Missed::Stale)) || store::behind_marker_stale(repo) {
+    if store::marker_left_over(repo) {
         notes.push(format!(
             "a missed-commit marker for {} is left over — any 5w write or `5w lint --staged` clears it",
             repo.trunk
