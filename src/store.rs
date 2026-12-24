@@ -595,7 +595,8 @@ impl Repo {
     }
 
     /// What reads see: the trunk checkout's working copy when there is one (so a
-    /// just-added row is visible), otherwise the trunk's committed copy.
+    /// just-added row is visible), otherwise the trunk's committed copy — also
+    /// where that checkout missed a commit and holds no edit of its own (`stand`).
     fn load_file(&self, name: &str) -> Res<Option<String>> {
         // Inside a batch, the edits before this one are written nowhere yet.
         let pending = BATCH.with(|b| {
@@ -634,11 +635,23 @@ impl Repo {
                 refuse_working_link(self, w, &tip, name)?;
             }
         }
-        if let Some(w) = checkout
-            && let Some(s) =
-                crate::util::read_in(&w, name, crate::util::QUEUE_CAP, Some(&self.trunk))?
-        {
-            return Ok(Some(s));
+        if let Some(w) = checkout {
+            let here = crate::util::read_in(&w, name, crate::util::QUEUE_CAP, Some(&self.trunk))?;
+            if let Some(st) = stand(self, &w, Side::Files, 0)? {
+                let archive = name != self.cfg.file;
+                if st.edited() {
+                    st.say_behind(self);
+                    if archive {
+                        let text = here.or(self.committed_file(name)?);
+                        return Ok(text.map(|t| st.archive_beside(&t)));
+                    }
+                } else if matches!(st.at[usize::from(archive)], Place::Old(_)) {
+                    return self.committed_file(name);
+                }
+            }
+            if here.is_some() {
+                return Ok(here);
+            }
         }
         if self.local_trunk() {
             return self.committed_file(name);
@@ -918,7 +931,10 @@ struct Copies {
     name: String,
     old_blob: Option<String>,
     committed: String,
+    /// The checkout's text with the commits it missed taken in (`catch_up`).
     working: Option<String>,
+    /// The checkout's text as it is on disk.
+    disk: Option<String>,
     staged_blob: Option<String>,
     staged: Option<String>,
 }
@@ -944,6 +960,7 @@ fn copies(repo: &Repo, checkout: Option<&Path>, old: &str, name: &str) -> Res<Co
         name: name.to_string(),
         old_blob,
         committed,
+        disk: working.clone(),
         working,
         staged_blob,
         staged,
@@ -995,7 +1012,7 @@ fn begin(repo: &Repo) -> Res<(Lock, String, Option<PathBuf>, Copies, Copies)> {
             refuse_working_link(repo, w, &old, name)?;
         }
     }
-    let q = copies(repo, checkout.as_deref(), &old, &repo.cfg.file)?;
+    let mut q = copies(repo, checkout.as_deref(), &old, &repo.cfg.file)?;
     if q.old_blob.is_none() {
         bail!(
             "{} is not committed on {} — `{} init`",
@@ -1004,8 +1021,10 @@ fn begin(repo: &Repo) -> Res<(Lock, String, Option<PathBuf>, Copies, Copies)> {
             repo.cfg.cmd_tasks
         );
     }
-    let a = copies(repo, checkout.as_deref(), &old, &repo.cfg.archive)?;
-    let (q, a) = catch_up(repo, checkout.as_deref(), &old, q, a)?;
+    let mut a = copies(repo, checkout.as_deref(), &old, &repo.cfg.archive)?;
+    if let Some(w) = checkout.as_deref() {
+        catch_up(repo, w, &old, &mut q, &mut a)?;
+    }
     Ok((lock, old, checkout, q, a))
 }
 
@@ -1031,283 +1050,598 @@ fn in_checkout(checkout: Option<&Path>, name: &str) -> (String, String) {
     }
 }
 
-/// How far back the checkout's index is looked for among the trunk's versions.
-const CATCH_UP_DEPTH: usize = 10;
-
-/// Catch up a checkout that missed trunk commits — the trunk moved, then the
-/// mirror failed (its `index.lock` held): left so, the next write would carry
-/// the checkout's stale copies forward, and they would read as a revert.
+/// Bring a trunk checkout that missed commits up to the trunk — the trunk moved,
+/// then the checkout could not be written: left so, the next write would carry
+/// its stale copies forward, and they would read as a revert.
 ///
-/// Only where the checkout's index entries are exactly the files of a recent
-/// trunk commit, so nothing is staged of its own: the index takes the trunk's
-/// files, and the working files take each row changed since that the checkout
-/// still has as that commit did — a row edited there by hand is left. Under the
-/// lock, before planning; a copy that cannot be written is left for the write's
-/// own refusal. Returns the copies as they now are.
-fn catch_up(
-    repo: &Repo,
-    checkout: Option<&Path>,
-    old: &str,
-    q: Copies,
-    a: Copies,
-) -> Res<(Copies, Copies)> {
-    let Some(w) = checkout else {
-        return Ok((q, a));
-    };
-    if (q.staged_blob == q.old_blob && a.staged_blob == a.old_blob)
-        || q.staged_blob.is_none()
-        || (a.staged_blob != a.old_blob && a.old_blob.is_none())
-    {
-        return Ok((q, a));
-    }
-    let Some((_, seen)) = held_commit(
-        repo,
-        old,
-        [&q.name, &a.name],
-        [&q.staged_blob, &a.staged_blob],
-    )?
-    else {
-        return Ok((q, a));
-    };
-    let text = |b: Option<String>| -> Res<String> {
-        Ok(match b {
-            Some(b) => git::blob_raw(&repo.primary, &b)?.stdout,
-            None => String::new(),
-        })
-    };
-    let [bq, ba] = seen;
-    let (sq, sa) = (text(bq)?, text(ba)?);
-    // Per file, so a row moving between them counts.
-    let mut ids = rows_changed([&sq, ""], [&q.committed, ""]);
-    ids.extend(rows_changed(["", &sa], ["", &a.committed]));
-    ids.sort_unstable();
-    ids.dedup();
-    if ids.is_empty() {
-        return Ok((q, a));
-    }
-
-    let healed = (|| -> Res<()> {
-        // Working files first: were the index then to fail, the next write
-        // finds it behind again, and these rows already caught up.
-        if let Some(wq) = &q.working {
-            let wa = a.working.as_deref().unwrap_or(&sa);
-            let mut docs = [Doc::new(wq), Doc::new(wa)];
-            for &id in &ids {
-                let texts = [docs[0].text(), docs[1].text()];
-                let here = row([&texts[0], &texts[1]], id);
-                if here != row([&sq, &sa], id) {
-                    continue;
-                }
-                let there = row([&q.committed, &a.committed], id);
-                match (here, there) {
-                    (Some((f, s, _)), Some((tf, ts, lines))) if f == tf && s == ts => {
-                        if let Some((at, len)) = docs[f].block(id) {
-                            docs[f].lines.splice(at..at + len, lines);
-                        }
-                    }
-                    (here, there) => {
-                        if let Some((f, ..)) = here {
-                            docs[f].take(|t| t.id == id);
-                        }
-                        if let Some((tf, ts, lines)) = there {
-                            let section = ts.unwrap_or_else(|| repo.cfg.open_section.clone());
-                            docs[tf].insert(lines, &section, Some(&repo.cfg.done_section));
-                        }
-                    }
-                }
-            }
-            let (nq, na) = (docs[0].text(), docs[1].text());
-            let changes: Vec<Change> = vec![
-                (&q, &q.committed, Some(&nq), None),
-                (&a, &a.committed, Some(&na), None),
-            ];
-            Pending::prepare(&repo.common, w, &changes)?
-                .finish()
-                .map_err(|(e, _)| e)?;
+/// The index only where its entries are exactly an earlier trunk commit's files,
+/// so nothing is staged of its own. A working file that is an earlier version
+/// becomes the trunk's; one edited by hand takes the missed rows it has not
+/// touched. Under the lock, before planning. Where a working file cannot be
+/// written its copy still has the missed rows, so an edit of one of them works.
+fn catch_up(repo: &Repo, w: &Path, old: &str, q: &mut Copies, a: &mut Copies) -> Res<()> {
+    if q.staged_blob == q.old_blob && a.staged_blob == a.old_blob {
+        clear(repo, Side::Index);
+    } else if let Some(st) = stand(repo, w, Side::Index, RECENT)?.filter(|st| !st.edited()) {
+        st.mark_from_here(repo, Side::Index, old);
+        // Marked before the index moves, which is what tells of the files too
+        // where no marker does.
+        if !marked(repo, Side::Files) {
+            st.mark_from_here(repo, Side::Files, old);
         }
-        let entries: Vec<(&str, &str)> = [&q, &a]
+        let entries: Vec<(&str, &str)> = [&*q, &*a]
             .into_iter()
             .filter(|c| c.staged_blob != c.old_blob)
             .filter_map(|c| Some((c.name.as_str(), c.old_blob.as_deref()?)))
             .collect();
-        update_index(w, &entries)
-    })();
-    if healed.is_ok() {
-        clear_missed(repo);
-        let rows: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
-        println!("  checkout caught up: {}", rows.join(", "));
+        // An archive the trunk no longer has is left staged.
+        let whole = a.old_blob.is_some() || a.staged_blob.is_none();
+        if whole && update_index(w, &entries).is_ok() {
+            clear(repo, Side::Index);
+            for c in [&mut *q, &mut *a] {
+                c.staged_blob = c.old_blob.clone();
+                c.staged = None;
+            }
+        }
     }
-    Ok((
-        copies(repo, Some(w), old, &q.name)?,
-        copies(repo, Some(w), old, &a.name)?,
-    ))
+    if !marked(repo, Side::Files) {
+        return Ok(());
+    }
+    let Some(st) = stand(repo, w, Side::Files, 0)? else {
+        clear(repo, Side::Files);
+        return Ok(());
+    };
+    st.mark_from_here(repo, Side::Files, old);
+    let healed = match st.edited() {
+        true => take_rows(
+            repo,
+            [
+                q.working.as_deref().unwrap_or_default(),
+                a.working.as_deref().unwrap_or(&st.before[1]),
+            ],
+            [&st.before[0], &st.before[1]],
+            [&q.committed, &a.committed],
+            &st.lacks,
+        ),
+        false => [q.committed.clone(), a.committed.clone()],
+    };
+    for ((c, at), new) in [&mut *q, &mut *a].into_iter().zip(&st.at).zip(healed) {
+        // Whole where nothing was edited there and no row differs: rows alone
+        // leave out what is no row, such as a first archive's heading.
+        let whole = !matches!(at, Place::Edited)
+            && c.old_blob.is_some()
+            && rows_changed([&new, ""], [&c.committed, ""]).is_empty();
+        if whole {
+            c.working = Some(c.committed.clone());
+        } else if c.working.is_some() || !new.is_empty() {
+            c.working = Some(new);
+        }
+    }
+    let changes: Vec<Change> = [&*q, &*a]
+        .into_iter()
+        .map(|c| (c, &c.committed, c.working.as_ref(), None))
+        .collect();
+    let put =
+        Pending::prepare(&repo.common, w, &changes).and_then(|p| p.finish().map_err(|(e, _)| e));
+    if put.is_err() {
+        return Ok(());
+    }
+    let of = |t: &Option<String>| t.clone().unwrap_or_default();
+    let ids = changed_per_file(
+        &[of(&q.disk), of(&a.disk)],
+        &[of(&q.working), of(&a.working)],
+    );
+    if !ids.is_empty() {
+        println!("  checkout caught up: {}", rows(&ids));
+    }
+    for c in [q, a] {
+        c.disk = c.working.clone();
+    }
+    if st.conflicts.is_empty() {
+        clear(repo, Side::Files);
+    }
+    Ok(())
 }
 
-/// The nearest earlier trunk commit, within `CATCH_UP_DEPTH` of `old` along its
-/// first parents, whose blobs at `names` are exactly `staged` (`None`: the
-/// commit lacks the file): the commit and its blobs.
-fn held_commit(
+/// `rows_changed`, each file on its own, so that a row moving between them counts.
+fn changed_per_file(old: &[String; 2], new: &[String; 2]) -> Vec<u64> {
+    let mut ids = rows_changed([&old[0], ""], [&new[0], ""]);
+    ids.extend(rows_changed(["", &old[1]], ["", &new[1]]));
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// `#1, #2`.
+fn rows(ids: &[u64]) -> String {
+    let rows: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+    rows.join(", ")
+}
+
+/// `texts` with each of `ids` that reads there as `before` has it taken as
+/// `after` has it. A row that reads otherwise was edited there, and is left.
+fn take_rows(
     repo: &Repo,
-    old: &str,
-    names: [&str; 2],
-    staged: [&Option<String>; 2],
-) -> Res<Option<(String, [Option<String>; 2])>> {
-    let revs = git::first_parents_max(&repo.primary, &format!("{old}^"), CATCH_UP_DEPTH)
+    texts: [&str; 2],
+    before: [&str; 2],
+    after: [&str; 2],
+    ids: &[u64],
+) -> [String; 2] {
+    let mut docs = texts.map(Doc::new);
+    for &id in ids {
+        let texts = [docs[0].text(), docs[1].text()];
+        let here = row([&texts[0], &texts[1]], id);
+        if here != row(before, id) {
+            continue;
+        }
+        match (here, row(after, id)) {
+            (Some((f, s, _)), Some((tf, ts, lines))) if f == tf && s == ts => {
+                if let Some((at, len)) = docs[f].block(id) {
+                    docs[f].lines.splice(at..at + len, lines);
+                }
+            }
+            (here, there) => {
+                // From both: files renamed into place one by one can leave a
+                // moved row in each.
+                if here.is_some() {
+                    for d in &mut docs {
+                        d.take(|t| t.id == id);
+                    }
+                }
+                if let Some((tf, ts, lines)) = there {
+                    let section = ts.unwrap_or_else(|| repo.cfg.open_section.clone());
+                    docs[tf].insert(lines, &section, Some(&repo.cfg.done_section));
+                }
+            }
+        }
+    }
+    [docs[0].text(), docs[1].text()]
+}
+
+/// Something of the queue's and of the archive's.
+type Pair = [Option<String>; 2];
+
+/// The copies a trunk checkout holds, each with a marker for the commits it
+/// missed: `5w-behind-<trunk>` and `5w-missed-<trunk>` in the git common dir (a
+/// `/` in the trunk's name as `%`), holding the trunk's tip before the first
+/// commit missed and after the last. Where there is none, a read pays one
+/// `lstat` to know that the checkout is not behind. Only while the index's
+/// stands does `lint --staged` read an archived row back in the queue as that
+/// missed commit rather than a deliberate unarchive.
+#[derive(Clone, Copy)]
+enum Side {
+    /// The working files.
+    Files,
+    Index,
+}
+
+fn marker_path(repo: &Repo, side: Side) -> PathBuf {
+    let marker = match side {
+        Side::Files => "5w-behind-",
+        Side::Index => "5w-missed-",
+    };
+    repo.common
+        .join(format!("{marker}{}", repo.trunk.replace('/', "%")))
+}
+
+/// Whether there is a marker, usable or not.
+fn marked(repo: &Repo, side: Side) -> bool {
+    marker_path(repo, side).symlink_metadata().is_ok()
+}
+
+/// The marker's two commits. The first must be on the history of `tip`, the
+/// trunk's: after a reset or a rewrite below it the marker tells nothing, and
+/// what the checkout holds may be on no commit at all. The second reads as `tip`
+/// where it is not.
+fn read_marker(repo: &Repo, side: Side, tip: &str) -> Option<(String, String)> {
+    let text = crate::util::read_nofollow(&marker_path(repo, side)).ok()?;
+    let mut shas = text.split_whitespace().map(String::from);
+    let on_trunk = |c: &String| {
+        c.bytes().all(|b| b.is_ascii_hexdigit()) && git::is_ancestor(&repo.primary, c, tip)
+    };
+    let from = shas.next().filter(on_trunk)?;
+    let last = shas.next().filter(on_trunk);
+    Some((from, last.unwrap_or_else(|| tip.to_string())))
+}
+
+/// Record a commit from `old` to `new` the checkout missed, keeping the earliest
+/// `old` of a marker already there.
+fn record(repo: &Repo, side: Side, old: &str, new: &str) {
+    let from = read_marker(repo, side, new).map_or(old.to_string(), |(from, _)| from);
+    let _ = crate::util::write_file(&marker_path(repo, side), format!("{from} {new}\n"));
+}
+
+/// The checkout caught up: the marker goes.
+fn clear(repo: &Repo, side: Side) {
+    let _ = fs::remove_file(marker_path(repo, side));
+}
+
+/// Whether a marker is left over: the checkout has caught up with it.
+fn left_over(repo: &Repo, w: &Path, side: Side) -> bool {
+    marked(repo, side) && matches!(stand(repo, w, side, 0), Ok(None))
+}
+
+/// Whether `doctor` has a left-over marker to note.
+pub fn marker_left_over(repo: &Repo) -> bool {
+    let Ok(Some(w)) = repo.trunk_checkout() else {
+        return false;
+    };
+    left_over(repo, &w, Side::Files) || left_over(repo, &w, Side::Index)
+}
+
+/// What catches the checkout up while its index misses commits a marker tells
+/// of; a marker left over is removed here. For `lint --staged` only: reads that
+/// report (doctor, audit) write nothing.
+///
+/// Its limit: while the marker stands, a deliberate unarchive of a row the missed
+/// commits themselves archived reads as the miss; any write or `lint --staged`
+/// with the checkout caught up clears it first.
+pub fn missed_marker_fix(repo: &Repo) -> Option<String> {
+    if !marked(repo, Side::Files) && !marked(repo, Side::Index) {
+        return None;
+    }
+    let w = repo.trunk_checkout().ok()??;
+    for side in [Side::Files, Side::Index] {
+        if left_over(repo, &w, side) {
+            clear(repo, side);
+        }
+    }
+    behind(repo, false).filter(|b| b.index).map(|b| b.remedy)
+}
+
+/// How many of the trunk's commits `doctor` reads for a copy no marker tells of (left
+/// behind by an older 5w, or by a run killed before it wrote one), and
+/// every command for one whose marker cannot be used.
+const DEEP: usize = 1000;
+
+/// The same for a write, which undoes what it takes for an old copy: the tip and
+/// ten before it. An index further back was put there on purpose.
+const RECENT: usize = 11;
+
+/// Which of the trunk's versions a copy in the checkout is.
+enum Place {
+    Tip,
+    /// The version `Stand::revs` has there, and not the tip's: it holds no edit.
+    Old(usize),
+    /// None of them: edited by hand.
+    Edited,
+}
+
+/// A copy in the checkout, behind the trunk.
+struct Stand {
+    side: Side,
+    checkout: PathBuf,
+    /// Commits with their queue and archive blobs, the tip first and, with a
+    /// marker, the one the copy fell behind at last.
+    revs: Vec<(String, Pair)>,
+    at: [Place; 2],
+    /// Where a file is edited, both as the last of `revs` has them.
+    before: [String; 2],
+    /// Where a file is edited, the queue as the copy has it.
+    queue: String,
+    /// Where a file is edited, the rows missed that it has as they were before.
+    lacks: Vec<u64>,
+    /// And those it has otherwise than either: edited there, changed on the trunk.
+    conflicts: Vec<u64>,
+}
+
+/// How the checkout's copy on `side` is behind the trunk; `None` where it is
+/// not, or nothing tells. Without a marker, `unmarked` of the trunk's commits are
+/// looked through.
+///
+/// A copy is behind where a file is, byte for byte, one of the trunk's earlier
+/// versions, or, edited by hand, reads a row the missed commits changed
+/// otherwise than the tip does. Nothing off the trunk's own history counts.
+fn stand(repo: &Repo, w: &Path, side: Side, unmarked: usize) -> Res<Option<Stand>> {
+    let depth = match marked(repo, side) {
+        true => DEEP,
+        false if unmarked == 0 => return Ok(None),
+        false => unmarked,
+    };
+    let Some(tip) = git::rev(&repo.primary, &format!("refs/heads/{}", repo.trunk)) else {
+        return Ok(None);
+    };
+    let names = [repo.cfg.file.as_str(), repo.cfg.archive.as_str()];
+    let mut texts: Pair = [None, None];
+    let mut blobs: Pair = [None, None];
+    for (i, name) in names.into_iter().enumerate() {
+        blobs[i] = match side {
+            Side::Files => {
+                texts[i] =
+                    crate::util::read_in(w, name, crate::util::QUEUE_CAP, Some(&repo.trunk))?;
+                match &texts[i] {
+                    Some(t) => Some(git::hash_object_stdin(&repo.primary, t)?.stdout),
+                    None => None,
+                }
+            }
+            Side::Index => git::index_entries(w, name)
+                .and_then(|l| l.split_whitespace().nth(1).map(String::from)),
+        }
+        .map(|b| b.trim().to_string());
+    }
+    // The usual checkout holds the tip's files: no need to read history for it.
+    if blobs[0].is_none() || versions(repo, &tip, 1, names)?[0].1 == blobs {
+        return Ok(None);
+    }
+    let mark = read_marker(repo, side, &tip);
+    let revs = match &mark {
+        // The trunk is back where the checkout fell behind.
+        Some((from, _)) if *from == tip => return Ok(None),
+        Some((from, _)) => {
+            let mut revs = versions(repo, &format!("{from}..{tip}"), usize::MAX, names)?;
+            revs.extend(versions(repo, from, 1, names)?);
+            revs
+        }
+        None => versions(repo, &tip, depth, names)?,
+    };
+    // The index's entries move together, so they are one commit's or edited; the
+    // files are renamed into place one by one.
+    let whole = revs.iter().position(|(_, b)| *b == blobs);
+    let at = [0, 1].map(|i| match revs.iter().position(|(_, b)| b[i] == blobs[i]) {
+        Some(0) => Place::Tip,
+        Some(n) => match side {
+            Side::Files => Place::Old(n),
+            Side::Index => whole.map_or(Place::Edited, Place::Old),
+        },
+        // Missing though every version has it: taken away by hand.
+        None if blobs[i].is_none() => Place::Tip,
+        None => Place::Edited,
+    });
+    let mut st = Stand {
+        side,
+        checkout: w.to_path_buf(),
+        revs,
+        at,
+        before: Default::default(),
+        queue: String::new(),
+        lacks: Vec::new(),
+        conflicts: Vec::new(),
+    };
+    if !st.edited() {
+        let old = st.at.iter().any(|p| matches!(p, Place::Old(_)));
+        return Ok(old.then_some(st));
+    }
+    let Some((from, last)) = mark else {
+        return Ok(None);
+    };
+    let of = |c: &str| -> Res<[String; 2]> {
+        let [q, a] = &versions(repo, c, 1, names)?[0].1;
+        Ok([blob_text(repo, q)?, blob_text(repo, a)?])
+    };
+    let (before, missed, after) = (of(&from)?, of(&last)?, of(&tip)?);
+    if let Side::Index = side {
+        for (t, b) in texts.iter_mut().zip(&blobs) {
+            *t = Some(blob_text(repo, b)?);
+        }
+    }
+    let here = [0, 1].map(|i| texts[i].as_deref().unwrap_or(&before[i]));
+    for id in changed_per_file(&before, &missed) {
+        let r = row(here, id);
+        if r == row([&after[0], &after[1]], id) {
+            continue;
+        }
+        match r == row([&before[0], &before[1]], id) {
+            true => st.lacks.push(id),
+            false => st.conflicts.push(id),
+        }
+    }
+    st.before = before;
+    st.queue = texts[0].take().unwrap_or_default();
+    let behind = !st.lacks.is_empty() || !st.conflicts.is_empty();
+    Ok(behind.then_some(st))
+}
+
+/// The text of a blob; none reads as empty.
+fn blob_text(repo: &Repo, blob: &Option<String>) -> Res<String> {
+    Ok(match blob {
+        Some(b) => git::blob_raw(&repo.primary, b)?.stdout,
+        None => String::new(),
+    })
+}
+
+/// The first parents of `range`, newest first and at most `max`, each with its
+/// blobs at `names`; never none.
+fn versions(repo: &Repo, range: &str, max: usize, names: [&str; 2]) -> Res<Vec<(String, Pair)>> {
+    let revs = git::first_parents_max(&repo.primary, range, max.min(i32::MAX as usize))
         .unwrap_or_default();
     let query: String = revs
         .lines()
         .flat_map(|c| names.map(|n| format!("{c}:{n}\n")))
         .collect();
-    if query.is_empty() {
-        return Ok(None);
-    }
     let o = git::objects_present(&repo.primary, &query)?;
     let blob = |l: &str| (!l.ends_with(" missing")).then(|| l.to_string());
     let lines: Vec<&str> = o.stdout.lines().collect();
-    Ok(lines
-        .chunks(2)
-        .zip(revs.lines())
-        .find(|(p, _)| p.len() == 2 && &blob(p[0]) == staged[0] && &blob(p[1]) == staged[1])
-        .map(|(p, c)| (c.to_string(), [blob(p[0]), blob(p[1])])))
-}
-
-/// Where the trunk checkout missed a trunk commit — its index entries are an
-/// earlier trunk commit's queue files exactly — the fix that applies the trunk's
-/// diff since to its working files and index. A read can refuse there before any
-/// write gets to catch it up: after a repo's first archive, the checkout's queue
-/// still holds the rows the trunk's new archive has.
-pub fn missed_commit_fix(repo: &Repo) -> Option<String> {
-    let w = repo.trunk_checkout().ok()??;
-    let old = git::rev(&repo.primary, &format!("refs/heads/{}", repo.trunk))?;
-    let names = [repo.cfg.file.as_str(), repo.cfg.archive.as_str()];
-    let at = |rev: &str, n: &str| git::verify(&repo.primary, &format!("{rev}:{n}"));
-    let staged = names.map(|n| {
-        git::index_entries(&w, n).and_then(|l| l.split_whitespace().nth(1).map(String::from))
-    });
-    if staged[0].is_none() || staged == names.map(|n| at(&old, n)) {
-        return None;
+    if lines.is_empty() || lines.len() != 2 * revs.lines().count() {
+        bail!(
+            "cannot read the versions of {} in {range}",
+            names.join(", ")
+        );
     }
-    let (seen, _) = held_commit(repo, &old, names, [&staged[0], &staged[1]]).ok()??;
-    let g = format!("git -C {}", shell_word(&w.to_string_lossy()));
-    let diff = format!(
-        "{g} diff {}..{} -- {}",
-        &seen[..seen.len().min(12)],
-        &old[..old.len().min(12)],
-        names.map(shell_word).join(" ")
-    );
-    Some(format!("{diff} | {g} apply && {diff} | {g} apply --cached"))
+    Ok(revs
+        .lines()
+        .zip(lines.chunks(2))
+        .map(|(c, p)| (c.to_string(), [blob(p[0]), blob(p[1])]))
+        .collect())
 }
 
-/// The marker a queue commit leaves when the trunk checkout's index could not
-/// take it: `5w-missed-<trunk>` in the git common dir (a `/` in the trunk's name
-/// as `%`), holding the trunk's tip before the first commit missed and after the
-/// last. Only while it stands does `lint --staged` read an archived row back in
-/// the queue as that missed commit rather than a deliberate unarchive (see
-/// `missed_marker`).
-const MISSED: &str = "5w-missed-";
+static SAID_BEHIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn missed_path(repo: &Repo) -> PathBuf {
-    repo.common
-        .join(format!("{MISSED}{}", repo.trunk.replace('/', "%")))
-}
-
-/// Record a commit from `old` to `new` the checkout's index missed, keeping the
-/// earliest `old` of a marker already there.
-fn record_missed(repo: &Repo, old: &str, new: &str) {
-    let path = missed_path(repo);
-    let first = crate::util::read_nofollow(&path)
-        .ok()
-        .and_then(|t| t.split_whitespace().next().map(String::from))
-        .filter(|f| f.bytes().all(|b| b.is_ascii_hexdigit()) && !f.is_empty());
-    let _ = crate::util::write_file(
-        &path,
-        format!("{} {new}\n", first.as_deref().unwrap_or(old)),
-    );
-}
-
-/// The checkout caught up: the marker goes.
-fn clear_missed(repo: &Repo) {
-    let _ = fs::remove_file(missed_path(repo));
-}
-
-/// What the marker says of the trunk checkout now.
-pub enum Missed {
-    /// The index still lacks the missed commits: the fix that catches it up.
-    Live(String),
-    /// The index has taken them, or they cannot be read: the marker is left over.
-    Stale,
-}
-
-/// The marker, read without touching it. It stands for the checkout while any
-/// row the missed commits changed or moved (from the marker's first sha to its
-/// last) reads, in the checkout's staged queue and archive, otherwise than the
-/// last one has it — so a hand fix (the named diff, or the files restored) makes
-/// it stale, whatever else is staged, and a hand edit that leaves one of those
-/// rows behind (a new row staged over the missed archive) keeps it standing.
-/// Its limit: while it stands, a deliberate unarchive of a row the missed
-/// commits themselves archived reads as the miss; any write or `lint --staged`
-/// with the checkout caught up clears it first.
-pub fn missed_marker(repo: &Repo) -> Option<Missed> {
-    let text = crate::util::read_nofollow(&missed_path(repo)).ok()?;
-    let mut shas = text.split_whitespace();
-    let (Some(from), Some(last)) = (shas.next(), shas.next()) else {
-        return Some(Missed::Stale);
-    };
-    let w = repo.trunk_checkout().ok()??;
-    let commit = |c: &str| git::has_commit(&repo.primary, c);
-    let Some(tip) = git::rev(&repo.primary, &format!("refs/heads/{}", repo.trunk)) else {
-        return Some(Missed::Stale);
-    };
-    if !commit(from) || !commit(last) {
-        return Some(Missed::Stale);
+impl Stand {
+    fn edited(&self) -> bool {
+        self.at.iter().any(|p| matches!(p, Place::Edited))
     }
-    let names = [repo.cfg.file.as_str(), repo.cfg.archive.as_str()];
-    // A file a side lacks reads as empty.
-    let blob = |dir: &Path, spec: String| {
-        git::blob_raw(dir, &spec)
-            .ok()
-            .filter(|o| o.ok)
-            .map(|o| o.stdout)
-            .unwrap_or_default()
-    };
-    let at = |rev: &str| names.map(|n| blob(&repo.primary, format!("{rev}:{n}")));
-    let (before, after) = (at(from), at(last));
-    let staged = names.map(|n| blob(&w, format!(":{n}")));
-    let (before, after, staged) = (
-        [before[0].as_str(), before[1].as_str()],
-        [after[0].as_str(), after[1].as_str()],
-        [staged[0].as_str(), staged[1].as_str()],
-    );
-    // Per file, so a row moving between them counts.
-    let mut ids = rows_changed([before[0], ""], [after[0], ""]);
-    ids.extend(rows_changed(["", before[1]], ["", after[1]]));
-    let behind = ids.into_iter().any(|id| row(staged, id) != row(after, id));
-    if !behind {
-        return Some(Missed::Stale);
-    }
-    let g = format!("git -C {}", shell_word(&w.to_string_lossy()));
-    let diff = format!(
-        "{g} diff {}..{} -- {}",
-        &from[..from.len().min(12)],
-        &tip[..tip.len().min(12)],
-        names.map(shell_word).join(" ")
-    );
-    Some(Missed::Live(format!(
-        "{diff} | {g} apply && {diff} | {g} apply --cached"
-    )))
-}
 
-/// The marker's fix while it stands; a stale marker is removed here, and `None`.
-/// For `lint --staged` only: reads that report (doctor, audit) use
-/// `missed_marker`, and write nothing.
-pub fn missed_marker_fix(repo: &Repo) -> Option<String> {
-    match missed_marker(repo)? {
-        Missed::Live(fix) => Some(fix),
-        Missed::Stale => {
-            clear_missed(repo);
-            None
+    /// The archive as reads take it beside a queue edited by hand: without the
+    /// rows the trunk has moved there and that queue still holds, which would
+    /// read as in both.
+    fn archive_beside(&self, text: &str) -> String {
+        let mut d = Doc::new(text);
+        let queue = Doc::new(&self.queue);
+        let missed = |id| self.lacks.contains(&id) || self.conflicts.contains(&id);
+        d.take(|t| missed(t.id) && queue.block(t.id).is_some());
+        d.text()
+    }
+
+    /// Where `side` has no marker that can be used, one from the commit this
+    /// copy is of.
+    fn mark_from_here(&self, repo: &Repo, side: Side, old: &str) {
+        if read_marker(repo, side, old).is_some() {
+            return;
+        }
+        let n = self.at.iter().filter_map(|p| match p {
+            Place::Old(n) => Some(*n),
+            _ => None,
+        });
+        if let Some(n) = n.max() {
+            clear(repo, side);
+            record(repo, side, &self.revs[n].0, old);
         }
     }
+
+    /// `git diff <base>..<tip> -- <files> | git apply` for the files behind: one
+    /// diff where one base fits them all, else one each.
+    fn apply(&self, repo: &Repo) -> Option<String> {
+        let last = self.revs.len() - 1;
+        let blob = |r: usize, i: usize| &self.revs[r].1[i];
+        let files: Vec<(usize, usize)> = (0..2)
+            .filter_map(|i| match self.at[i] {
+                Place::Old(n) => Some((i, n)),
+                Place::Edited if blob(last, i) != blob(0, i) => Some((i, last)),
+                _ => None,
+            })
+            .collect();
+        let fits = |r: usize| files.iter().all(|&(i, n)| blob(r, i) == blob(n, i));
+        let names = [&repo.cfg.file, &repo.cfg.archive];
+        let g = format!("git -C {}", shell_word(&self.checkout.to_string_lossy()));
+        let flag = match self.side {
+            Side::Files => "",
+            Side::Index => " --cached",
+        };
+        let short = |r: usize| {
+            let c = &self.revs[r].0;
+            c[..c.len().min(12)].to_string()
+        };
+        let step = |base: usize, files: &[(usize, usize)]| {
+            let names: Vec<String> = files.iter().map(|(i, _)| shell_word(names[*i])).collect();
+            let (base, tip, names) = (short(base), short(0), names.join(" "));
+            format!("{g} diff {base}..{tip} -- {names} | {g} apply{flag}")
+        };
+        let steps: Vec<String> = match (1..=last).find(|&r| fits(r)) {
+            _ if files.is_empty() => return None,
+            Some(r) => vec![step(r, &files)],
+            None => files.iter().map(|f| step(f.1, &[*f])).collect(),
+        };
+        Some(steps.join(" && "))
+    }
+
+    /// `TASKS.md is behind main in <checkout> (lacks main's #2)`.
+    fn says(&self, repo: &Repo) -> String {
+        let names: Vec<&str> = [&repo.cfg.file, &repo.cfg.archive]
+            .into_iter()
+            .zip(&self.at)
+            .filter(|(_, at)| !matches!(at, Place::Tip))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let trunk = &repo.trunk;
+        let mut notes = Vec::new();
+        if !self.lacks.is_empty() {
+            notes.push(format!("lacks {trunk}'s {}", rows(&self.lacks)));
+        }
+        if !self.conflicts.is_empty() {
+            notes.push(format!("differs on {}", rows(&self.conflicts)));
+        }
+        format!(
+            "{}{} {} behind {trunk} in {}{}",
+            match self.side {
+                Side::Files => "",
+                Side::Index => "the index's ",
+            },
+            names.join(" and "),
+            if names.len() == 1 { "is" } else { "are" },
+            self.checkout.display(),
+            match notes.is_empty() {
+                true => String::new(),
+                false => format!(" ({})", notes.join("; ")),
+            }
+        )
+    }
+
+    /// What to do about working files edited by hand: a diff can meet the edit,
+    /// and `git apply --3way` wants the file as the index has it.
+    fn by_hand(&self, repo: &Repo) -> String {
+        let mut out = Vec::new();
+        if !self.lacks.is_empty() {
+            out.push(
+                "any 5w edit made where that checkout can be written takes them in and keeps the hand edits"
+                    .to_string(),
+            );
+        }
+        if !self.conflicts.is_empty() {
+            out.push(format!(
+                "settle {} by hand, `git -C {} diff {} -- {} {}` shows both",
+                rows(&self.conflicts),
+                shell_word(&self.checkout.to_string_lossy()),
+                shell_word(&repo.trunk),
+                shell_word(&repo.cfg.file),
+                shell_word(&repo.cfg.archive)
+            ));
+        }
+        out.join("; ")
+    }
+
+    /// Say, once a run, that reads take a hand-edited copy which is behind.
+    fn say_behind(&self, repo: &Repo) {
+        if !SAID_BEHIND.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "5w: {}, edited by hand and read as it is — {}",
+                self.says(repo),
+                self.by_hand(repo)
+            );
+        }
+    }
+}
+
+/// A trunk checkout left behind the trunk.
+pub struct Behind {
+    /// Which files, where, and the rows.
+    pub what: String,
+    /// The index misses commits its marker tells of: a commit there undoes them.
+    pub index: bool,
+    /// How to catch it up: one command that applies every commit missed to the
+    /// working files and the index, each where it is behind, or what to do
+    /// where the files are edited by hand.
+    pub remedy: String,
+}
+
+/// Where the trunk checkout's working files or index miss trunk commits; `deep`
+/// also looks where no marker tells (`DEEP`).
+pub fn behind(repo: &Repo, deep: bool) -> Option<Behind> {
+    if !deep && !marked(repo, Side::Files) && !marked(repo, Side::Index) {
+        return None;
+    }
+    let w = repo.trunk_checkout().ok()??;
+    let unmarked = if deep { DEEP } else { 0 };
+    let files = stand(repo, &w, Side::Files, unmarked).ok()?;
+    let index = stand(repo, &w, Side::Index, unmarked).ok()?;
+    let what = files.as_ref().or(index.as_ref())?.says(repo);
+    // A write catches up an index with nothing of its own staged.
+    let staged = index.as_ref().is_some_and(Stand::edited);
+    let remedy = match &files {
+        Some(st) if st.edited() && !staged => st.by_hand(repo),
+        _ => {
+            let steps: Vec<String> = [&files, &index]
+                .into_iter()
+                .flatten()
+                .filter_map(|st| st.apply(repo))
+                .collect();
+            format!("`{}` catches it up", steps.join(" && "))
+        }
+    };
+    Some(Behind {
+        what,
+        index: index.is_some() && marked(repo, Side::Index),
+        remedy,
+    })
 }
 
 /// Set the checkout's index entries for `(name, blob)` in one `update-index`, so
@@ -1962,56 +2296,50 @@ fn write(
         if let Some(w) = checkout {
             // The trunk has moved: a failure from here on says so, and the fix
             // applies the commit's own diff, keeping anything else in the checkout.
-            // Per file, so a row moving between them counts.
-            let mut ids = rows_changed([&q.committed, ""], [new_q, ""]);
-            ids.extend(rows_changed(["", &a.committed], ["", new_a]));
-            ids.sort_unstable();
-            ids.dedup();
-            let rows: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
-            let landed = |e: String, names: &[&str], index: bool| {
-                let g = format!("git -C {}", shell_word(&w.to_string_lossy()));
-                let diff = format!(
-                    "{g} diff {}..{} -- {}",
-                    &old[..old.len().min(12)],
-                    &commit[..commit.len().min(12)],
-                    names.join(" ")
-                );
-                let mut fix = format!("{diff} | {g} apply");
-                if index {
-                    fix.push_str(&format!(" && {diff} | {g} apply --cached"));
-                }
-                let what = match rows.is_empty() {
+            let ids = changed_per_file(
+                &[q.committed.clone(), a.committed.clone()],
+                &[new_q.clone(), new_a.clone()],
+            );
+            // The commit stands, so this is a success with a warning: a caller
+            // that reads a failure repeats the edit, and an `add` adds twice.
+            let landed = |e: String| {
+                let what = match ids.is_empty() {
                     true => changes
                         .iter()
                         .map(|(c, ..)| c.name.as_str())
                         .collect::<Vec<_>>()
                         .join(", "),
-                    false => rows.join(", "),
+                    false => rows(&ids),
                 };
-                format!(
-                    "committed {what} to {}, but the checkout was not updated ({e}); `{fix}` (add --3way to each apply where a hand edit is in the way)",
-                    repo.trunk
-                )
+                let fix = match behind(repo, false) {
+                    Some(b) => b.remedy,
+                    None => format!("`{} doctor` names the fix", repo.cfg.cmd_tasks),
+                };
+                eprintln!(
+                    "5w: committed {what} to {}, but the checkout was not updated ({}); do not repeat the edit — {fix}",
+                    repo.trunk,
+                    crate::util::one_line(&e)
+                );
             };
-            let names: Vec<&str> = changes
-                .iter()
-                .zip(&blobs)
-                .filter(|((c, ..), b)| **b != c.old_blob)
-                .map(|((c, ..), _)| c.name.as_str())
-                .collect();
-            mirror_index(repo, w, &changes, &blobs).map_err(|e| {
-                record_missed(repo, old, &commit);
-                landed(e, &names, true)
-            })?;
-            clear_missed(repo);
-            return pending.finish().map_err(|(e, left)| {
-                let left: Vec<&str> = left
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|n| names.contains(n))
-                    .collect();
-                landed(e, &left, false)
-            });
+            if let Err(e) = mirror_index(repo, w, &changes, &blobs) {
+                record(repo, Side::Index, old, &commit);
+                record(repo, Side::Files, old, &commit);
+                landed(e);
+                return Ok(());
+            }
+            // What was staged by hand can still lack the rows missed.
+            if left_over(repo, w, Side::Index) {
+                clear(repo, Side::Index);
+            }
+            match pending.finish() {
+                Ok(()) if left_over(repo, w, Side::Files) => clear(repo, Side::Files),
+                Ok(()) => {}
+                Err((e, _)) => {
+                    record(repo, Side::Files, old, &commit);
+                    landed(e);
+                }
+            }
+            return Ok(());
         }
     } else if let Some(w) = checkout {
         // Nothing to commit, but the checkout's staged copy still takes the
@@ -2113,7 +2441,7 @@ impl Pending {
         let mut p = Pending::default();
         for (c, _, new_working, _) in changes {
             let Some(nw) = new_working else { continue };
-            if Some(*nw) == c.working.as_ref() || (c.working.is_none() && nw.is_empty()) {
+            if Some(*nw) == c.disk.as_ref() || (c.disk.is_none() && nw.is_empty()) {
                 continue;
             }
             let fail = |e: &dyn std::fmt::Display| {

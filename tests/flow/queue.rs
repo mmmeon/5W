@@ -924,6 +924,31 @@ fn an_event_written_in_the_submitted_work_is_no_review() {
     assert!(!show.contains(&forged[..12]), "{show}");
 }
 
+/// A rewrite of the history keeps the `At:` text and changes the commits, so the
+/// submit that opened the review no longer names its parent. It still ends the
+/// chain, and an event written in the work below counts nowhere.
+#[test]
+fn a_rewritten_review_still_ends_at_its_first_submit() {
+    let (r, wt) = work_to_submit("review-rewritten");
+    let other = r.git(&r.main, &["rev-parse", "main"]);
+    for forged in [
+        "work\n\nReview: reject\nTask: 1\nBranch: a/x\nRework: forged".to_string(),
+        format!("work\n\nReview: submit\nTask: 1\nBranch: a/old\nAt: {other}"),
+    ] {
+        r.git(&wt, &["commit", "-q", "--allow-empty", "-m", &forged]);
+    }
+    r.commit_in(&wt, "y", "y\n");
+    let gone = "1234567890".repeat(4);
+    hand_written_event(
+        &r,
+        &format!("submit\n\nReview: submit\nTask: 1\nBranch: a/x\nAt: {gone}"),
+    );
+    note_on_review(&r, "a note");
+    let audit = r.ok(&r.main, &["audit"]);
+    assert!(audit.contains("0 rejections on 0 tasks"), "{audit}");
+    assert!(!audit.contains("forged"), "{audit}");
+}
+
 /// A ref with nothing but a note leaves its row open, and doctor says why.
 #[test]
 fn doctor_notes_a_review_ref_that_holds_no_event_of_an_open_row() {
@@ -1867,6 +1892,38 @@ fn status_groups_rows_by_who_they_wait_on() {
 
     // Nothing left, and a filter.
     assert_eq!(r.ok(&r.main, &["status", "@none"]), "(nothing open)\n");
+}
+
+/// A `submitted:` that names no one commit (a shared prefix, one too short) says nothing about whether the branch
+/// moved: neither `true` nor the `since: null` of a rewritten branch.
+#[test]
+fn status_does_not_call_a_branch_moved_over_an_unclear_submitted() {
+    let r = Repo::new("statusunclear");
+    r.ok(&r.main, &["add", "one"]);
+    r.ok(&r.main, &["wt", "new", "a/x"]);
+    let wt = r.wt("a/x");
+    r.commit_in(&wt, "x.txt", "x\n");
+    let w = r.git(&wt, &["rev-parse", "HEAD"]);
+    let (a, _) = commits_sharing_a_prefix(&r, &w);
+    r.git(&wt, &["reset", "-q", "--hard", &a]);
+    let row = "- [ ] #1 one";
+    let queue = r.tasks();
+    assert!(queue.contains(row), "{queue}");
+    for sub in [&a[..7], &a[..6]] {
+        let by_hand = format!("- [~] #1 one branch:a/x submitted:{sub}");
+        std::fs::write(r.main.join("TASKS.md"), queue.replace(row, &by_hand)).unwrap();
+        r.git(&r.main, &["commit", "-qam", "chore(tasks): submit #1"]);
+        let json = r.ok(&r.main, &["status", "--json"]);
+        assert!(
+            json.contains("\"review\":\"submitted\",\"moved\":null,\"since\":null}"),
+            "{sub}: {json}"
+        );
+        let out = r.ok(&r.main, &["status"]);
+        assert!(
+            out.contains(" · submitted, cannot tell if moved\n"),
+            "{sub}: {out}"
+        );
+    }
 }
 
 #[test]

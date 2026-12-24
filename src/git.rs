@@ -246,7 +246,7 @@ struct Listed {
     ambiguous: Vec<(PathBuf, PathBuf)>,
 }
 
-/// An entry inside another's territory.
+/// An entry inside another's territory, or that passes through it.
 struct Inner {
     /// The git directory it would admit.
     g: PathBuf,
@@ -256,6 +256,9 @@ struct Inner {
     outer: PathBuf,
     /// The outer entry's real root, or its written one where nothing is there.
     outer_root: PathBuf,
+    /// Neither its written path nor its real one is inside, only a step its
+    /// symlinks take.
+    through: bool,
 }
 
 /// One line of the allowlist, read.
@@ -266,6 +269,8 @@ struct Entry {
     written: PathBuf,
     /// The root's real path, when it exists.
     root: Option<PathBuf>,
+    /// Every path passed through from `written` to `root` (`walk`).
+    steps: Vec<PathBuf>,
     /// The git directory it admits, unless another entry's territory holds it.
     g: Option<PathBuf>,
     ambiguous: bool,
@@ -282,10 +287,12 @@ struct Entry {
 /// and holds a `.git` too is ambiguous and admits nothing. Symlinks in the
 /// entry's own path are followed.
 ///
-/// An entry whose path, as written or real, lies inside another entry's
-/// territory admits nothing: whoever writes that territory can swap the
-/// directory for a symlink to a repository of theirs, or write the nested
-/// `.git/config`. An entry's territory is its root, as written and real; the
+/// An entry whose path lies inside another entry's territory — as written,
+/// real, or at any step its symlinks take between the two (`walk`) — admits
+/// nothing: whoever writes that territory can swap the directory for a
+/// symlink to a repository of theirs, or write the nested `.git/config`. The
+/// real path alone would not do: after the swap it is wherever the caller
+/// chose. An entry's territory is its root, as written and real; the
 /// worktrees its git directory records; `FIVEW_WT_ROOT`; and the default
 /// worktree root `../<repo>-wt`. A `5w.worktreeRoot` is not: reading it is a
 /// git process per entry, in config the owner of another entry may have
@@ -334,6 +341,7 @@ fn listed(file: &Path) -> Res<Listed> {
             entry.clone()
         };
         let root = std::fs::canonicalize(&written).ok();
+        let (steps, end) = walk(&written);
         let (mut g, mut ambiguous) = (None, false);
         if let Some(root) = &root {
             let dotgit = root.join(".git");
@@ -345,10 +353,15 @@ fn listed(file: &Path) -> Res<Listed> {
                 Err(_) => {}
             }
         }
+        // Steps that do not lead where the real path does were not all seen.
+        if end != root {
+            g = None;
+        }
         found.push(Entry {
             entry,
             written,
             root,
+            steps,
             g,
             ambiguous,
         });
@@ -370,13 +383,14 @@ fn listed(file: &Path) -> Res<Listed> {
         match found
             .iter()
             .zip(&terr)
-            .find(|(o, t)| !same(o, e) && t.iter().any(|t| under(e, t)))
+            .find(|(o, t)| !same(o, e) && t.iter().any(|t| under(e, t) || through(e, t)))
         {
-            Some((o, _)) => out.inner.push(Inner {
+            Some((o, t)) => out.inner.push(Inner {
                 g: g.clone(),
                 entry: e.entry.clone(),
                 outer: o.written.clone(),
                 outer_root: o.root.clone().unwrap_or(o.written.clone()),
+                through: !t.iter().any(|t| under(e, t)),
             }),
             None => out.admitted.push(g.clone()),
         }
@@ -393,6 +407,63 @@ fn same(a: &Entry, b: &Entry) -> bool {
 /// Whether entry `e`, as written or by its real path, lies under `t`.
 fn under(e: &Entry, t: &Path) -> bool {
     e.written.starts_with(t) || e.root.as_ref().is_some_and(|r| r.starts_with(t))
+}
+
+/// Whether a step entry `e` takes to its real path lies under `t`.
+fn through(e: &Entry, t: &Path) -> bool {
+    e.steps.iter().any(|s| s.starts_with(t))
+}
+
+/// Every path passed through in following the absolute `p`, a component at a
+/// time as the kernel does, and where it ends: `None` when something on the way
+/// is missing or unreadable, or past 40 symlinks, the kernel's limit. Whoever
+/// can write one of these paths can choose the end. A step is a component by
+/// its real parent (a symlink's own path, and a directory a later `..` leaves
+/// again), and at each symlink the path still to follow, as its target spells
+/// it.
+fn walk(p: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
+    use std::path::Component;
+    let mut steps = vec![p.to_path_buf()];
+    let mut at = PathBuf::from("/");
+    let mut rest = p.to_path_buf();
+    let mut links = 0;
+    loop {
+        let mut it = rest.components();
+        let next = match it.next() {
+            None => return (steps, Some(at)),
+            Some(Component::Normal(n)) => at.join(n),
+            Some(Component::ParentDir) => {
+                at.pop();
+                rest = it.as_path().to_path_buf();
+                continue;
+            }
+            Some(Component::CurDir) => {
+                rest = it.as_path().to_path_buf();
+                continue;
+            }
+            Some(_) => {
+                at = PathBuf::from("/");
+                rest = it.as_path().to_path_buf();
+                continue;
+            }
+        };
+        steps.push(next.clone());
+        if is_link(&next) {
+            links += 1;
+            let Some(target) = std::fs::read_link(&next).ok().filter(|_| links <= 40) else {
+                return (steps, None);
+            };
+            rest = target.join(it.as_path());
+            steps.push(at.join(&rest));
+        } else {
+            // Real already, but for the case of its name where that is ignored.
+            let Ok(real) = std::fs::canonicalize(&next) else {
+                return (steps, None);
+            };
+            at = real;
+            rest = it.as_path().to_path_buf();
+        }
+    }
 }
 
 /// The default worktree root of a checkout at `root`: `../<repo>-wt`.
@@ -472,7 +543,7 @@ fn config_out(mut c: Command, at: &Path) -> Res<Option<std::ffi::OsString>> {
 }
 
 /// Doctor's notes, run in a listed repository: each entry of the allowlist
-/// that lies inside it, and so admits nothing (`listed`); and each that lies
+/// that lies inside it or passes through it, and so admits nothing (`listed`); and each that lies
 /// under `wt_root`, the root this repository's worktrees go in, which 5w
 /// cannot see when admitting without reading every listed repository's
 /// config.
@@ -491,9 +562,15 @@ pub fn inner_entry_notes(wt_root: &Path) -> Vec<String> {
         .filter(|i| here(&i.outer_root))
         .map(|i| {
             format!(
-                "{} in {} lies inside this checkout, its worktrees or its worktree root, which the caller writes, so it admits nothing; move that repository out of here",
+                "{} in {} {} this checkout, its worktrees or its worktree root, which the caller writes, so it admits nothing; {}",
                 shown(&i.entry),
-                shown(&file)
+                shown(&file),
+                if i.through { "passes through" } else { "lies inside" },
+                if i.through {
+                    "list a path that does not"
+                } else {
+                    "move that repository out of here"
+                }
             )
         })
         .collect();
@@ -593,12 +670,22 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
         if let Some(why) = both(g) {
             return why;
         }
-        if let Some(Inner { entry, outer, .. }) = inner.iter().find(|i| i.g == *g) {
+        if let Some(i) = inner.iter().find(|i| i.g == *g) {
             return format!(
-                "{} is in {} but lies inside {}, a listed repository's checkout or worktrees, which the caller writes; it admits nothing: the owner moves it out",
-                shown(entry),
+                "{} is in {} but {} {}, a listed repository's checkout or worktrees, which the caller writes; it admits nothing: the owner {}",
+                shown(&i.entry),
                 shown(file),
-                shown(outer)
+                if i.through {
+                    "passes through"
+                } else {
+                    "lies inside"
+                },
+                shown(&i.outer),
+                if i.through {
+                    "lists a path that does not, if that repository is theirs"
+                } else {
+                    "moves it out"
+                }
             );
         }
         let g = g
@@ -1490,6 +1577,7 @@ pub struct Worktree {
     pub branch: Option<String>,
     /// Locked, or its directory gone (`prunable`): not ours to remove.
     pub held: bool,
+    pub locked: bool,
 }
 
 pub fn worktrees(dir: &Path) -> Res<Vec<Worktree>> {
@@ -1501,18 +1589,31 @@ pub fn worktrees(dir: &Path) -> Res<Vec<Worktree>> {
                 path: PathBuf::from(p),
                 branch: None,
                 held: false,
+                locked: false,
             });
         } else if let Some(b) = line.strip_prefix("branch refs/heads/")
             && let Some(w) = v.last_mut()
         {
             w.branch = Some(b.to_string());
-        } else if (line == "locked" || line.starts_with("locked ") || line.starts_with("prunable"))
+        } else if (line == "locked" || line.starts_with("locked "))
+            && let Some(w) = v.last_mut()
+        {
+            w.held = true;
+            w.locked = true;
+        } else if line.starts_with("prunable")
             && let Some(w) = v.last_mut()
         {
             w.held = true;
         }
     }
     Ok(v)
+}
+
+/// Whether there is a worktree beside the main one: git lists that first, the
+/// bare directory itself where the repository is bare. The record of one whose
+/// directory is gone is none.
+pub fn has_linked_worktree(dir: &Path) -> Res<bool> {
+    Ok(worktrees(dir)?.iter().skip(1).any(|w| w.path.exists()))
 }
 
 pub fn worktree_of(dir: &Path, branch: &str) -> Res<Option<PathBuf>> {
@@ -3549,6 +3650,20 @@ pub fn object_kinds(dir: &Path, input: &str) -> Res<Out> {
     )
 }
 
+/// What `path` names in the tree of `rev`, a full sha, links followed within
+/// it: its type, id and size. None when there is nothing there, or a link
+/// leads out of the tree.
+pub fn object_in(dir: &Path, rev: &str, path: &str) -> Option<(String, String, u64)> {
+    let query = format!("{rev}:{path}\n");
+    let args = ["cat-file", "--follow-symlinks", "--batch-check"];
+    let out = raw(dir, &args, &[], Some(&query)).ok()?.stdout;
+    // `<oid> <type> <size>`; anything else (`<name> missing`, `symlink <n>`) is none.
+    let mut words = out.lines().next()?.split(' ');
+    let (oid, kind, size) = (words.next()?, words.next()?, words.next()?);
+    (oid.bytes().all(|b| b.is_ascii_hexdigit()) && matches!(kind, "blob" | "tree"))
+        .then(|| Some((kind.to_string(), oid.to_string(), size.parse().ok()?)))?
+}
+
 /// A blob's bytes, by object id.
 pub fn blob(dir: &Path, oid: &str) -> Res<String> {
     git(dir, &["cat-file", "blob", "--end-of-options", oid])
@@ -3625,19 +3740,6 @@ pub fn verify(dir: &Path, spec: &str) -> Option<String> {
     opt(
         dir,
         &["rev-parse", "--verify", "--quiet", "--end-of-options", spec],
-    )
-}
-
-/// Whether `rev` names a commit this repository has.
-pub fn has_commit(dir: &Path, rev: &str) -> bool {
-    ok(
-        dir,
-        &[
-            "cat-file",
-            "-e",
-            "--end-of-options",
-            &format!("{rev}^{{commit}}"),
-        ],
     )
 }
 

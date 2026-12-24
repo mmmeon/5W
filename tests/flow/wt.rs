@@ -356,11 +356,9 @@ fn wt_new_whose_hook_fails_says_so_under_a_symlinked_root_too() {
     assert!(err.contains("are there all the same"), "{err}");
 }
 
-/// Git still has the record of a worktree whose directory and branch were
-/// deleted by hand: nothing is there to keep, so the branch goes again.
-#[test]
-fn wt_new_over_the_record_of_a_deleted_worktree_leaves_no_branch() {
-    let r = Repo::new("newstale");
+/// Make `s/a`, then delete its worktree directory, ref and lineage by hand: git
+/// keeps the record. The path it names.
+fn deleted_by_hand(r: &Repo) -> std::path::PathBuf {
     r.ok(&r.main, &["wt", "new", "s/a"]);
     let wt = r.wt("s/a");
     std::fs::remove_dir_all(&wt).unwrap();
@@ -369,6 +367,15 @@ fn wt_new_over_the_record_of_a_deleted_worktree_leaves_no_branch() {
         &r.main,
         &["config", "--remove-section", "git-town-branch.s/a"],
     );
+    wt
+}
+
+/// Git still has the record of a worktree whose directory and branch were
+/// deleted by hand: nothing is there to keep, so the branch goes again.
+#[test]
+fn wt_new_over_the_record_of_a_deleted_worktree_leaves_no_branch() {
+    let r = Repo::new("newstale");
+    let wt = deleted_by_hand(&r);
     let err = r.fails(&r.main, &["wt", "new", "s/a"]);
     assert!(!err.contains("all the same"), "{err}");
     assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
@@ -376,6 +383,71 @@ fn wt_new_over_the_record_of_a_deleted_worktree_leaves_no_branch() {
     assert!(!config.contains("s/a"), "{config}");
     r.git(&r.main, &["worktree", "remove", wt.to_str().unwrap()]);
     r.ok(&r.main, &["wt", "new", "s/a"]);
+}
+
+/// The record names a path under an earlier worktree root, gone alone or with that
+/// root: it keeps the new branch no more than one at the new path would, and the
+/// refusal names what clears it.
+#[test]
+fn wt_new_over_a_deleted_worktree_under_another_root_leaves_no_branch() {
+    for (name, root_too) in [("newstaleroot", false), ("newstalerootgone", true)] {
+        let r = Repo::new(name);
+        let old = deleted_by_hand(&r);
+        if root_too {
+            std::fs::remove_dir(r.root.join("wt")).unwrap();
+        }
+        let args = ["wt", "new", "s/a"];
+        let run = || {
+            let mut c = Command::new(bin5w());
+            c.args(args).current_dir(&r.main);
+            env(&mut c, &r.root);
+            c.env("FIVEW_WT_ROOT", r.root.join("wt2")).output().unwrap()
+        };
+        let err = refusal(&run(), &args);
+        assert!(!err.contains("is checked out in"), "{err}");
+        assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
+        let config = std::fs::read_to_string(r.main.join(".git/config")).unwrap();
+        assert!(!config.contains("s/a"), "{config}");
+        assert!(err.contains("`git worktree remove "), "{err}");
+        r.git(&r.main, &["worktree", "remove", old.to_str().unwrap()]);
+        assert!(run().status.success());
+    }
+}
+
+/// A symlink to nothing where the deleted worktree was is not the worktree.
+#[test]
+fn wt_new_over_a_record_with_a_dangling_symlink_at_its_path_leaves_no_branch() {
+    let r = Repo::new("newstalelink");
+    let wt = deleted_by_hand(&r);
+    std::os::unix::fs::symlink(r.root.join("nowhere"), &wt).unwrap();
+    let err = r.fails(&r.main, &["wt", "new", "s/a"]);
+    assert!(!err.contains("all the same"), "{err}");
+    assert_eq!(r.git(&r.main, &["branch", "--list", "s/a"]), "");
+    let config = std::fs::read_to_string(r.main.join(".git/config")).unwrap();
+    assert!(!config.contains("s/a"), "{config}");
+}
+
+/// A locked worktree may be on a disk that is away: its record is not dead,
+/// and the branch it names is kept, at the new path and at another.
+#[test]
+fn wt_new_over_a_locked_record_whose_directory_is_missing_keeps_the_branch() {
+    let r = Repo::new("newlocked");
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let wt = r.wt("s/a");
+    r.git(&r.main, &["worktree", "lock", wt.to_str().unwrap()]);
+    std::fs::remove_dir_all(&wt).unwrap();
+    for root in ["wt", "wt2"] {
+        r.git(&r.main, &["update-ref", "-d", "refs/heads/s/a"]);
+        let args = ["wt", "new", "s/a"];
+        let mut c = Command::new(bin5w());
+        c.args(args).current_dir(&r.main);
+        env(&mut c, &r.root);
+        let o = c.env("FIVEW_WT_ROOT", r.root.join(root)).output().unwrap();
+        let err = refusal(&o, &args);
+        assert!(!err.contains("all the same"), "{root}: {err}");
+        let kept = r.git(&r.main, &["branch", "--list", "s/a"]);
+        assert!(kept.contains("s/a"), "{root}: {err}");
+    }
 }
 
 /// Keys an earlier branch of the name left come back as they were.
@@ -2105,7 +2177,7 @@ fn a_submodule_whose_path_is_not_utf8_is_still_found_and_its_history_kept() {
     let sha = r.git(&dir, &["rev-parse", "HEAD"]);
     let mut spec = std::ffi::OsString::from(format!("160000,{sha},"));
     spec.push(name.as_os_str());
-    let mut c = std::process::Command::new("git");
+    let mut c = Command::new("git");
     c.arg("update-index")
         .arg("--add")
         .arg("--cacheinfo")
@@ -2240,9 +2312,7 @@ fn a_gitmodules_entry_git_would_ignore_is_skipped_and_harmless() {
 fn a_gitmodules_that_is_not_a_regular_file_is_read_as_absent_and_hangs_nothing() {
     let (r, wt, _) = worktree_with_submodule("fifomodules");
     std::fs::remove_file(wt.join(".gitmodules")).unwrap();
-    let st = std::process::Command::new("mkfifo")
-        .arg(wt.join(".gitmodules"))
-        .status();
+    let st = Command::new("mkfifo").arg(wt.join(".gitmodules")).status();
     if !st.is_ok_and(|s| s.success()) {
         eprintln!("skipped: no mkfifo");
         return;
@@ -2252,7 +2322,7 @@ fn a_gitmodules_that_is_not_a_regular_file_is_read_as_absent_and_hangs_nothing()
         &["wt", "rm", "core/thing", "--force"],
     ] {
         r.ok(&r.main, &["add", "thing"]);
-        let mut c = std::process::Command::new(bin5w());
+        let mut c = Command::new(bin5w());
         c.args(args)
             .current_dir(&r.main)
             .stdout(std::process::Stdio::null())
@@ -2276,7 +2346,7 @@ fn a_conflicted_submodule_is_one_submodule_and_wt_rm_force_removes_it_first_time
     // The trunk and the branch move the submodule to different commits.
     gitlink(&r.main, &"2".repeat(40));
     gitlink(&wt, &"3".repeat(40));
-    let mut c = std::process::Command::new("git");
+    let mut c = Command::new("git");
     c.args(["merge", "main"]).current_dir(&wt);
     env(&mut c, &r.root);
     assert!(!c.output().unwrap().status.success(), "no conflict");
@@ -2316,7 +2386,7 @@ fn ship_sync_takes_an_honest_submodule_at_a_path_that_is_not_utf8() {
     r.commit_in(&up, "f", "1\n");
     let name = raw_path(b"bad\xff");
     let gitos = |dir: &std::path::Path, args: &[OsString]| {
-        let mut c = std::process::Command::new("git");
+        let mut c = Command::new("git");
         c.args(["-c", "protocol.file.allow=always"])
             .args(args)
             .current_dir(dir);
@@ -2865,4 +2935,35 @@ fn a_link_reached_through_a_symlinked_parent_is_not_removed() {
     std::os::unix::fs::symlink(&victim, wt.join("d")).unwrap();
     r.ok(&r.main, &["wt", "rm", "s/a", "--force"]);
     assert!(victim.join("one").is_symlink(), "removed outside");
+}
+
+/// #220: a branch a `rebase --update-refs` is to rewrite is checked out nowhere
+/// and may be empty, but the rebase cannot finish without its ref.
+#[test]
+fn prune_keeps_a_branch_a_stacked_rebase_is_to_update() {
+    let r = Repo::new("pruneupdaterefs");
+    r.ok(&r.main, &["wt", "new", "b/p"]);
+    let b = r.wt("b/p");
+    r.commit_in(&b, "a.txt", "a\n");
+    r.git(&b, &["branch", "a/p"]);
+    r.git(&r.main, &["merge", "-q", "--ff-only", "a/p"]);
+    r.commit_in(&b, "b.txt", "b\n");
+    r.git(
+        &b,
+        &[
+            "-c",
+            "sequence.editor=sed -i 1s/pick/edit/",
+            "rebase",
+            "-qi",
+            "--update-refs",
+            "HEAD~2",
+        ],
+    );
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(
+        out.contains("kept a/p — a rebase or bisect is in progress on it"),
+        "{out}"
+    );
+    r.git(&r.main, &["rev-parse", "--verify", "-q", "refs/heads/a/p"]);
+    r.git(&b, &["rebase", "--continue"]);
 }
