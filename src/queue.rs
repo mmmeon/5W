@@ -57,6 +57,8 @@ pub struct Task {
     pub bad_branch: Option<String>,
     pub rework: Option<String>,
     pub via: Option<String>,
+    /// `by:rule`: landed by the owner's grant (`rule`), not by an accept.
+    pub by: Option<String>,
     /// The owner's answer, recorded when a decision closes.
     pub answer: Option<String>,
     pub submitted: Option<String>,
@@ -81,6 +83,7 @@ pub enum Kind {
     Branch,
     Rework,
     Via,
+    By,
     Answer,
     Submitted,
     Reviewed,
@@ -169,6 +172,9 @@ pub fn classify(w: &str) -> Kind {
         && all(v, |b| b.is_ascii_lowercase())
     {
         return Kind::Via;
+    }
+    if w == "by:rule" {
+        return Kind::By;
     }
     if let Some(v) = w.strip_prefix("submitted:")
         && all(v, |b| b.is_ascii_hexdigit())
@@ -325,6 +331,7 @@ pub fn parse(text: &str) -> Vec<Task> {
                 Kind::Branch => t.branch = Some(w[7..].into()),
                 Kind::Rework => t.rework = Some(unescape(&w[8..w.len() - 1])),
                 Kind::Via => t.via = Some(w[4..].into()),
+                Kind::By => t.by = Some(w[3..].into()),
                 Kind::Answer => t.answer = Some(unescape(&w[8..w.len() - 1])),
                 Kind::Submitted => t.submitted = Some(w[10..].into()),
                 Kind::Reviewed => t.reviewed = Some(w[9..].into()),
@@ -422,6 +429,7 @@ fn repr(kind: Kind, v: &str) -> String {
         Kind::Branch => format!("branch:{v}"),
         Kind::Rework => format!("rework:\"{}\"", escape(v)),
         Kind::Via => format!("via:{v}"),
+        Kind::By => format!("by:{v}"),
         Kind::Answer => format!("answer:\"{}\"", escape(v)),
         Kind::Submitted => format!("submitted:{v}"),
         Kind::Reviewed => format!("reviewed:{v}"),
@@ -727,8 +735,21 @@ pub fn identical(o: &Task, n: &Task) -> bool {
         && o.body == n.body
         && (&o.area, o.level, &o.lane, &o.needs, &o.from, &o.branch)
             == (&n.area, n.level, &n.lane, &n.needs, &n.from, &n.branch)
-        && (&o.rework, &o.via, &o.answer, &o.submitted, &o.reviewed)
-            == (&n.rework, &n.via, &n.answer, &n.submitted, &n.reviewed)
+        && (
+            &o.rework,
+            &o.via,
+            &o.by,
+            &o.answer,
+            &o.submitted,
+            &o.reviewed,
+        ) == (
+            &n.rework,
+            &n.via,
+            &n.by,
+            &n.answer,
+            &n.submitted,
+            &n.reviewed,
+        )
 }
 
 /// Every row of a queue and its archive, the queue's first.

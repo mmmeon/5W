@@ -18,7 +18,7 @@ If `5w` is installed, use it instead of editing.
   legal mark for a queue edited by hand, and means the same thing.
 - Fields follow the title, space-separated, any order: `@area`, `!1`–`!4` complexity, `>lane`,
   `needs:#a,#b`, `from:#n` (the task that raised this one; traced, never blocking), `branch:<name>`,
-  `rework:"<reason>"`, `via:<how>`, `answer:"<text>"`, `submitted:<sha>`, `reviewed:<sha>`. A field
+  `rework:"<reason>"`, `via:<how>`, `by:rule`, `answer:"<text>"`, `submitted:<sha>`, `reviewed:<sha>`. A field
   value holds no spaces; `rework` and `answer` are double-quoted with `\"` for a quote. A `branch:`
   value must be a branch name, never one starting with `-`: any other is an error, and no branch.
 - Lanes are named in `.5w.toml`, each with a kind: `agent` (anything can do it), `restricted`
@@ -38,10 +38,11 @@ If `5w` is installed, use it instead of editing.
 | Add | new `[ ]` | take an id greater than every id in `TASKS.md` and `DONE.md`, fenced ones included; carry no `via:`, `answer:`, `submitted:`, `reviewed:` or `rework:` |
 | Submit (whoever did the work) | `[ ]`→`[~]` | gain `branch:` and `submitted:` = that branch's tip. The branch has no uncommitted work. `5w` writes the review ref instead, and the row does not change |
 | Accept (the reviewer) | `[ ]` or `[~]`→`[x]` | gain `via:review`, `branch:`, `submitted:` = what was reviewed, and `reviewed:` = the commit you reviewed; lose `rework:`; move to `## Done` |
+| Accept by rule (`5w accept --by-rule`, never by hand) | `[ ]`→`[x]` | gain what an accept gains, and `by:rule`: the owner's standing grant landed it, on evidence 5w checked |
 | Reject (the reviewer) | `[~]`→`[ ]` | gain `rework:"why"`; lose `submitted:`. `5w` writes the review ref instead, and the row does not change |
 | Close without review | `[ ]`→`[x]` | gain `via:` = its lane's close word, and on a `decision` lane `answer:"…"` = the owner's answer; move to `## Done`. Never for work someone else did |
 | Re-accept (the reviewer, after reading the branch again) | `[x]`→`[x]` | be closed `via:review`, still in `TASKS.md`, its change not landed (`branch:` still there, neither its tip nor `reviewed:` on the trunk); change only `reviewed:` = the commit you read and `submitted:` = that commit, in a commit `chore(tasks): accept #<id>` |
-| Reopen | `[x]`→`[ ]` | lose `via:`, `answer:`, `reviewed:`, `submitted:`; move back to its open heading |
+| Reopen | `[x]`→`[ ]` | lose `via:`, `by:`, `answer:`, `reviewed:`, `submitted:`; move back to its open heading |
 | Retitle, re-field | `[ ]`→`[ ]` | change anything but the id and the closure fields, the body included; gain no `rework:` — only a reject adds one |
 | Archive | `[x]` row | move, byte for byte, from `TASKS.md` to `DONE.md` |
 | Unarchive (to reopen it) | `[x]` row | move, byte for byte, from `DONE.md` back under `TASKS.md`'s `## Done`, in a commit `chore(tasks): unarchive #<id>` that changes no row |
@@ -109,7 +110,7 @@ submit, a rejection and a re-submit move no branch and cost no queue commit.
 - A queue edit is **its own commit**, on the **trunk**, touching only `TASKS.md` and `DONE.md`.
   **One exception, and only one:** a squashed landing may close the row it lands, in the same commit
   as the code. That commit changes exactly one row, from open or submitted to `[x] via:review`, and
-  no other; the row gains only what an accept writes (`via:`, `submitted:`, `branch:`,
+  no other; the row gains only what an accept writes (`via:`, `by:`, `submitted:`, `branch:`,
   `reviewed:`, losing `rework:`), its `submitted:` is a commit its own review ref or log
   (`refs/5w/log/<id>`) records as submitted for it, `reviewed:` is that commit or the same change
   rebased (a stacked child's measured from its landed parent's `reviewed:`, as `--sync` cuts it),

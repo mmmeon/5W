@@ -665,6 +665,7 @@ fn three_way(
         && pick(b.map(|t| &t.branch), &a.branch, &s.branch, &n.branch)
         && pick(b.map(|t| &t.rework), &a.rework, &s.rework, &n.rework)
         && pick(b.map(|t| &t.via), &a.via, &s.via, &n.via)
+        && pick(b.map(|t| &t.by), &a.by, &s.by, &n.by)
         && pick(b.map(|t| &t.answer), &a.answer, &s.answer, &n.answer)
         && pick(
             b.map(|t| &t.submitted),
@@ -1327,6 +1328,7 @@ fn fields(t: &Task) -> String {
             &t.branch,
             &t.rework,
             &t.via,
+            &t.by,
             &t.answer,
             &t.submitted,
             &t.reviewed
@@ -1617,6 +1619,13 @@ fn judge_row(
         say(
             id,
             queue::bad_branch_problem(b, id, &repo.cfg.cmd_tasks, &repo.cfg.file),
+        );
+    }
+
+    if n.by.is_some() && (n.state != State::Done || n.via.as_deref() != Some("review")) {
+        say(
+            id,
+            "by:rule is only on a row closed via:review — drop it".into(),
         );
     }
 

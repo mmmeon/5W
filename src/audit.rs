@@ -294,7 +294,7 @@ fn changed(file: &mut File, hunks: &[Hunk], before: &mut Vec<Task>, after: &mut 
                 (
                     t.state,
                     &t.text,
-                    &t.via,
+                    (&t.via, &t.by),
                     &t.answer,
                     &t.rework,
                     &t.needs,

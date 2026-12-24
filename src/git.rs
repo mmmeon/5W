@@ -218,6 +218,24 @@ pub fn hardened() -> Option<PathBuf> {
     allowlist().filter(|f| f.symlink_metadata().is_ok())
 }
 
+/// The checkouts (or bare repositories) the allowlist admits, in its order;
+/// `None` without one.
+pub fn allowed_roots() -> Res<Option<Vec<PathBuf>>> {
+    let Some(f) = hardened() else {
+        return Ok(None);
+    };
+    Ok(Some(
+        listed(&f)?
+            .admitted
+            .into_iter()
+            .map(|g| match (g.ends_with(".git"), g.parent()) {
+                (true, Some(root)) => root.to_path_buf(),
+                _ => g,
+            })
+            .collect(),
+    ))
+}
+
 /// What the allowlist admits: git directories, by real path, and the entries
 /// it names that admit nothing, with why.
 struct Listed {
@@ -2337,6 +2355,38 @@ pub fn worktree_add(dir: &Path, path: &Path, branch: &str) -> Res<()> {
     .map(|_| ());
     forget_trees();
     r
+}
+
+/// Check `commit` out in a worktree at `path`, on no branch.
+pub fn worktree_add_detached(dir: &Path, path: &Path, commit: &str) -> Res<()> {
+    let r = git(
+        dir,
+        &[
+            // Every file, whatever the repository's own checkouts leave out.
+            "-c",
+            "core.sparseCheckout=false",
+            "worktree",
+            "add",
+            "--quiet",
+            // Over the record of one whose directory is gone.
+            "--force",
+            "--detach",
+            "--end-of-options",
+            &path.to_string_lossy(),
+            commit,
+        ],
+    )
+    .map(|_| ());
+    forget_trees();
+    r
+}
+
+/// Whether every file of `dir`'s index is checked out and compared by status:
+/// none marked skip-worktree or assume-unchanged.
+pub fn whole_checkout(dir: &Path) -> Res<bool> {
+    Ok(git(dir, &["ls-files", "-v", "-z"])?
+        .split('\0')
+        .all(|l| !l.starts_with(|c: char| c == 'S' || c.is_ascii_lowercase())))
 }
 
 /// Remove the worktree at `path`, changes and all: the caller checks first

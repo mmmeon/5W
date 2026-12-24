@@ -7,6 +7,7 @@ mod lint;
 mod queue;
 mod report;
 mod review;
+mod rule;
 mod sections;
 mod ship;
 mod store;
@@ -179,6 +180,13 @@ fn dispatch(args: Vec<String>) -> Res<()> {
     }
     if cmd == "self-update" {
         return upkeep::self_update(rest);
+    }
+    // The grant is no repository's; pending starts a 5w in each.
+    if cmd == "grant" {
+        return rule::grant(rest);
+    }
+    if cmd == "pending" && rest != ["--here"] {
+        return rule::pending(rest);
     }
     // Help, or refused unless hardened, before any git runs where the caller stands.
     if cmd == "commit"
