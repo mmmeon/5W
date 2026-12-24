@@ -103,22 +103,26 @@ same reason **a repository inside a listed checkout, its worktrees or its worktr
 listed safely**: the caller writes the directories around it, and can swap it for a symlink to a
 repository of theirs, or write its `.git/config` directly. Such an entry admits nothing; 5w run in
 it says it "lies inside" the other, and `doctor` in the outer repository notes it. Keep such a
-repository outside, and list it there. An entry's territory is its root (as written and as real
-path), each worktree its `.git` records, `$FIVEW_WT_ROOT` and the default `../<repo>-wt`. Every
-entry claims its territory, whether or not it admits anything itself. One written inside another's
-checkout is reached through directories the caller writes, so a caller who swaps it for a symlink
-can have your other entries refused wherever it leads: list that repository's real path instead, if
-that is outside every listed checkout. Removing the line, or the caller removing what it names,
-drops its claim too, and an entry inside where it led is then admitted: take such an entry off the
-list with it. **Listing `~`** (a dotfiles repository) makes everything under your home directory its
-territory, so every other entry there is refused: leave `~` out, or keep that repository's checkout
-in a directory of its own. A root set with `git config 5w.worktreeRoot` is not part of an entry's
-territory: 5w cannot see it without reading every listed repository's config on every run. So a
-repository kept inside another repository's configured worktree root must not be listed: `doctor` in
-the outer repository flags it ("lies inside this repository's worktree root"), but unless that root
-is the default, 5w admits it (only a repository inside one of the worktrees there is refused). A
-worktree you add by hand elsewhere (`git worktree add ~/src/x`) is territory itself, but the
-directory it is in is not: do not keep a listed repository inside a directory the caller writes.
+repository outside, and list it there. An entry is judged by every path its symlinks pass through,
+not only as written and where it ends: `~/a`, your symlink to `<root>/vendor/n`, admits nothing
+wherever `vendor/n` leads now ("passes through"), as does one that enters `<root>` and leaves it by
+`..`. A symlink that passes through no other entry's territory admits what it leads to. An entry's
+territory is its root (as written and as real path), each worktree its `.git` records,
+`$FIVEW_WT_ROOT` and the default `../<repo>-wt`. Every entry claims its territory, whether or not it
+admits anything itself. One written inside another's checkout is reached through directories the
+caller writes, so a caller who swaps it for a symlink can have your other entries refused wherever
+it leads: list that repository's real path instead, if that is outside every listed checkout.
+Removing the line, or the caller removing what it names, drops its claim too, and an entry inside
+where it led is then admitted: take such an entry off the list with it. **Listing `~`** (a dotfiles
+repository) makes everything under your home directory its territory, so every other entry there is
+refused: leave `~` out, or keep that repository's checkout in a directory of its own. A root set
+with `git config 5w.worktreeRoot` is not part of an entry's territory: 5w cannot see it without
+reading every listed repository's config on every run. So a repository kept inside another
+repository's configured worktree root must not be listed: `doctor` in the outer repository flags it
+("lies inside this repository's worktree root"), but unless that root is the default, 5w admits it
+(only a repository inside one of the worktrees there is refused). A worktree you add by hand
+elsewhere (`git worktree add ~/src/x`) is territory itself, but the directory it is in is not: do
+not keep a listed repository inside a directory the caller writes.
 
 **Each worktree's own git directory, `.git/worktrees/<n>`, is trusted like `.git/config` and
 `.git/hooks`, so the sandbox must keep it read-only for the caller, the worktrees a session made
@@ -681,10 +685,11 @@ commits; merge instead, or ship again.
   net change, as ship's check is, and one accepted change may land more than once.
 
 **Ship refuses before it acts**, naming the fix: trunk or perennial branch; a row nobody submitted,
-or more than one row still `[~]` on the branch; stacked on
-an unshipped parent (ship the bottom first; children are reparented after); behind the trunk by
-anything but queue commits (use `--sync`); a dirty branch worktree; tracked changes in the trunk's
-checkout (uncommitted queue rows excepted). Untracked strays do not block it.
+or more than one row still `[~]` on the branch; stacked on an unshipped parent (ship the bottom
+first; children are reparented after); behind the trunk by anything but queue commits (use
+`--sync`); a branch a rebase (`--update-refs` included) or bisect in any worktree is working on
+(finish or abort it first; `--force` does not skip it); a dirty branch worktree; tracked changes in
+the trunk's checkout (uncommitted queue rows excepted). Untracked strays do not block it.
 
 **Behind by queue commits alone, ship syncs itself.** A branch carries no queue changes, so
 replaying it over an accept, an archive or another task's row can conflict with nothing (its own
@@ -818,6 +823,12 @@ Hand edits are checked, not trusted:
   or one that does not parse, is read under the checkout's.
   Where `5w` is not installed the hook lets the commit through with a warning to follow
   PROTOCOL.md; `5w lint <range>` catches what that let through, later.
+  `hook install` writes only where there is no hook or 5w's own: a hook it cannot read, a FIFO or a
+  directory is refused, and any other hook, text or not, is left as it is. The new hook is written
+  beside the old one and renamed over it, so an install cut short leaves what was there. `doctor`
+  notes a 5w hook that is not executable, which git skips, and one it cannot read; `update-files` and
+  `hook install` mend the former. A hook holding 5w's mark (`# installed by 5w`) is 5w's and is
+  replaced whole, so a check of your own belongs in another file.
 - **A hook's environment.** git runs a hook with `GIT_DIR` set in a linked worktree and
   `GIT_INDEX_FILE` set for every commit — for `git commit -a` or `git commit <path>` a temporary
   index holding what is being committed. `lint --staged` reads that index. Every other git call 5w
@@ -1510,8 +1521,8 @@ directory there read-only too, and that is still the run's refusal, not each bra
 --yes` of branches with no worktree needs only refs, and is not refused. `ship --accepted` asks of each branch in turn,
 before it rebases or lands it: the branches before it have landed whole, worktree and branch gone,
 and the run stops there with that branch untouched. `update-files` needs the hook files in the
-repository it would rewrite (one shared read-only from outside it is left with a note), `hook
-install` the hook, `hook uninstall` the hooks directory; `wt setup` needs `.git/config` — a
+repository it would rewrite, and their folder (one shared read-only from outside it is left with a
+note), `hook install` the same, `hook uninstall` the hooks directory; `wt setup` needs `.git/config` — a
 directory that takes the lock, no lock already there, and no mount point at the file, which git's
 rename cannot replace — and is refused before it installs the hook. A read-only `.git/config`
 alone refuses nothing else, as above. The probes write nothing: they ask the kernel whether the
@@ -1733,7 +1744,8 @@ A project using 5W drifts in three places, and each is covered:
   CI, is one reviewed line.
 - **Files 5W installed.** PROTOCOL.md and the hooks carry the version that wrote them.
   `5w doctor` notes a stale or hand-edited copy and a pin older than the running binary;
-  `5w update-files` rewrites them in the worktree you stand in (hooks in place), and `--pin` raises
+  `5w update-files` rewrites them in the worktree you stand in (a hook where it is, by a new file
+  renamed over it), and `--pin` raises
   `requires` — left uncommitted, to review like any change. It also sets `+refs/5w/*:refs/5w/*` on
   any remote missing it, as `init` does: local like the hooks, needing no commit, and without it
   this clone reads every submitted task as open. Where `.git/config` does not take it (read-only,
