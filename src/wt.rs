@@ -429,7 +429,7 @@ fn drop_record(w: &git::Worktree) -> String {
 /// Whether `w` is only a record: git would prune it, and nothing is at its path but
 /// perhaps a symlink to nothing. Locked, it may be on a disk that is away.
 fn dead(w: &git::Worktree) -> bool {
-    // Git's word too, as a path that is not UTF-8 is not the one read here.
+    // Git's word too: it reads the path from its own record.
     w.held && !w.locked && nothing_at(&w.path)
 }
 
@@ -679,9 +679,15 @@ pub fn stack_notes(repo: &Repo) -> Vec<String> {
             .max_by_key(|&o| (reach(tips[o]).len(), std::cmp::Reverse(o)));
         if let Some(o) = nearest {
             notes.push(format!(
-                "{b} holds {o}'s unshipped commits but records {trunk} as its parent — `git config {} {}`",
-                shell_word(&format!("git-town-branch.{b}.parent")),
-                shell_word(o)
+                "{b} holds {o}'s unshipped commits but records {trunk} as its parent — {}",
+                crate::writable::config_fix(
+                    repo,
+                    &format!(
+                        "git config {} {}",
+                        shell_word(&format!("git-town-branch.{b}.parent")),
+                        shell_word(o)
+                    )
+                )
             ));
         }
     }
