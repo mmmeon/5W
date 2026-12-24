@@ -110,6 +110,25 @@ fn take_no_color(args: Vec<String>) -> (Vec<String>, bool) {
     (out, found)
 }
 
+/// The help of a command that keeps its own, when `rest` asks for it: `help`
+/// first, or a help flag anywhere (for `report`, whose arguments may be text,
+/// first or after a subcommand).
+fn own_help(cmd: &str, rest: &[String]) -> Option<&'static str> {
+    let usage = match cmd {
+        "wt" => wt::USAGE,
+        "lint" => lint::USAGE,
+        "ci" => ci::USAGE,
+        "audit" => audit::USAGE,
+        "report" => report::USAGE,
+        _ => return None,
+    };
+    let flag = |a: &String| a == "-h" || a == "--help";
+    let first = rest.first()?;
+    let anywhere =
+        cmd != "report" || matches!(first.as_str(), "list" | "ls" | "show" | "rm" | "send");
+    (first == "help" || flag(first) || anywhere && rest.iter().any(flag)).then_some(usage)
+}
+
 fn dispatch(args: Vec<String>) -> Res<()> {
     let cmd = args.first().cloned().unwrap_or_else(|| "ready".into());
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
@@ -139,6 +158,11 @@ fn dispatch(args: Vec<String>) -> Res<()> {
                 tasks::command_usage(&cmd).unwrap_or_else(|| tasks::USAGE.to_string())
             }
         );
+        return Ok(());
+    }
+    // The commands with help of their own, here so that no repository is needed.
+    if let Some(usage) = own_help(&cmd, rest) {
+        println!("{usage}");
         return Ok(());
     }
     if cmd == "report" {

@@ -351,6 +351,45 @@ fn symlinked_as_tasks_wt_ship() {
     assert!(r.git(&r.main, &["branch", "--list", "x/y"]).contains("x/y"));
 }
 
+#[test]
+fn every_command_prints_its_help_outside_a_repository() {
+    let r = Repo::new("helpoutside");
+    let out = r.root.join("nowhere");
+    std::fs::create_dir(&out).unwrap();
+    for cmd in [
+        "add", "set", "submit", "ship", "commit", "doctor", "audit", "lint", "ci", "wt", "report",
+    ] {
+        for flag in ["--help", "-h"] {
+            let o = r.cli(&out, &[cmd, flag]);
+            assert!(o.status.success(), "{cmd} {flag}: {o:?}");
+            assert!(o.stderr.is_empty(), "{cmd} {flag}: {o:?}");
+            assert_eq!(o.stdout, r.cli(&r.main, &[cmd, flag]).stdout, "{cmd}");
+        }
+    }
+    // The ones with subcommands or flags of their own, after those too.
+    for args in [
+        &["wt", "rm", "--help"][..],
+        &["report", "show", "--help"],
+        &["audit", "--json", "--help"],
+        &["wt", "help"],
+        &["lint", "help"],
+    ] {
+        assert!(r.ok(&out, args).contains(args[0]), "{args:?}");
+    }
+}
+
+#[test]
+fn a_malformed_set_names_its_help_and_what_a_dash_does() {
+    let r = Repo::new("setusage");
+    for args in [&["set"][..], &["set", "1"], &["set", "1", "--help"]] {
+        let err = refusal(&r.cli(&r.main, args), args);
+        assert!(
+            err.contains("(5w set --help)") && err.contains("- reads stdin for body"),
+            "{err}"
+        );
+    }
+}
+
 /// The usage block is read by agents, so it has to say what the commands do.
 /// `accept` takes several ids in one commit (#126) and `submit`/`reject` write
 /// `refs/5w/review/<id>` and commit nothing (#133) — help that says otherwise

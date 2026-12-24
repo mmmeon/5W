@@ -43,11 +43,6 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         return Ok(());
     };
     let rest = &args[1..];
-    // `wt <command> --help` is the help its refusals point to.
-    if rest.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{USAGE}");
-        return Ok(());
-    }
     // The commands that take no flag at all; the others check their own.
     if matches!(
         cmd.as_str(),
@@ -131,10 +126,6 @@ fn dispatch(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
                 [b] => discard_copy(repo, b),
                 _ => bail!("{usage}"),
             }
-        }
-        "help" | "-h" | "--help" => {
-            println!("{USAGE}");
-            Ok(())
         }
         _ => bail!("unknown wt command: {cmd} (try: 5w wt help)"),
     }

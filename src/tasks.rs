@@ -1989,7 +1989,7 @@ fn ask(repo: &Repo, args: &[String]) -> Res<()> {
 }
 
 fn set(repo: &Repo, args: &[String]) -> Res<()> {
-    let usage = "usage: 5w set <id> <area|level|lane|needs|from|branch|body> <value|->, or body --append <text|-> | --clear";
+    let usage = "usage: 5w set <id> <area|level|lane|needs|from|branch|body> <value|->, or body --append <text|-> | --clear; - reads stdin for body, clears the others (5w set --help)";
     let id = parse_id(args.first().ok_or(usage)?)?;
     let field = args.get(1).ok_or(usage)?.as_str();
     let value = args.get(2).ok_or(usage)?.as_str();

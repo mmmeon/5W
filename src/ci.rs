@@ -47,10 +47,6 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if matches!(a, "-h" | "--help" | "help") {
-            println!("{USAGE}");
-            return Ok(());
-        }
         let v = args.get(i + 1).cloned().filter(|v| !v.is_empty());
         match a {
             "--base" => base = v,

@@ -970,10 +970,6 @@ fn run_under(repo: &Repo, args: &[String]) -> Res<()> {
                 );
                 i += 1;
             }
-            "-h" | "--help" | "help" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
             a => bail!("unexpected {a:?} (5w audit [--since <rev|YYYY-MM-DD>] [--json] [--full])"),
         }
         i += 1;
