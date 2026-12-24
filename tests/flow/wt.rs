@@ -2469,7 +2469,9 @@ fn a_worktree_path_with_a_newline_plants_no_record() {
     r.git(&r.main, &["branch", "s/b"]);
     add("raw", &r.root.join(raw_path(b"raw\xff")));
     // Names a worktree for s/b, which has none, at a path of the namer's choosing.
-    let planted = r.root.join("w\n\nworktree /planted\nbranch refs/heads/s/b");
+    let planted = r
+        .root
+        .join("w\n\nworktree /planted\nbranch refs/heads/s/b\n\nworktree /x");
     std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
     add("nl", &planted);
     let none = |out: &str| assert!(out.contains("no worktree for s/b"), "{out}");
@@ -2490,7 +2492,7 @@ fn a_worktree_path_with_a_newline_plants_no_record() {
     std::fs::write(
         bin.join("git"),
         format!(
-            "#!/bin/sh\ncase \"$*\" in *'worktree list --porcelain -z') echo 'error: unknown switch' >&2; exit 129;; esac\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\ncase \"$*\" in *'worktree list --porcelain -z') echo 'error: unknown switch `z' >&2; exit 129;; esac\nexec '{}' \"$@\"\n",
             git.display()
         ),
     )
@@ -2509,6 +2511,40 @@ fn a_worktree_path_with_a_newline_plants_no_record() {
     std::fs::remove_dir_all(r.root.join("w\n\nworktree ")).unwrap();
     r.git(&r.main, &["worktree", "prune"]);
     none(&old());
+}
+
+/// #250: what `wt rm` checks and what it has git remove are one directory, though another
+/// worktree's path looks the same once its bytes are read as text.
+#[test]
+fn wt_rm_removes_the_worktree_it_checked_whatever_its_bytes() {
+    let r = Repo::new("wtbytes");
+    let add = |branch: &str, at: &Path| {
+        let mut c = Command::new("git");
+        c.args(["worktree", "add", "-q", "-b", branch])
+            .arg(at)
+            .current_dir(&r.main);
+        env(&mut c, &r.root);
+        assert!(c.output().unwrap().status.success());
+    };
+    let (raw, twin) = (
+        r.root.join(raw_path(b"raw\xff")),
+        r.root.join("raw\u{fffd}"),
+    );
+    add("raw", &raw);
+    add("twin", &twin);
+    std::fs::write(twin.join("unsaved"), "1\n").unwrap();
+
+    // Read and checked as its own worktree while it is there.
+    std::fs::write(raw.join("mine"), "1\n").unwrap();
+    let err = r.refuses(&r.main, &["wt", "rm", "raw"]);
+    assert!(err.contains("has uncommitted or untracked files"), "{err}");
+
+    // Its directory gone, only its own record goes.
+    std::fs::remove_dir_all(&raw).unwrap();
+    r.ok(&r.main, &["wt", "rm", "raw"]);
+    assert!(twin.join("unsaved").exists());
+    let err = r.refuses(&r.main, &["wt", "path", "raw"]);
+    assert!(err.contains("no worktree for raw"), "{err}");
 }
 
 #[test]
