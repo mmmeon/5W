@@ -952,6 +952,122 @@ fn commit_refuses_a_symlink_on_the_way_to_the_branch_ref_or_its_reflog() {
     assert_eq!(staged(&r, &wt), "");
 }
 
+/// Every file under `dir` with its text: what a write through a link would change.
+fn contents(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.push(p);
+            } else {
+                all.insert(p.clone(), std::fs::read(p).unwrap());
+            }
+        }
+    }
+    all
+}
+
+/// Every command that writes a ref, not `5w commit` alone: queue commits,
+/// review refs, a landing, a branch made or dropped.
+#[test]
+fn hardened_no_command_writes_a_ref_reflog_or_object_through_a_symlink() {
+    for (n, rel) in [
+        "refs/heads",
+        "refs/5w",
+        "logs",
+        "logs/refs/heads",
+        "objects/pack",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Repo::new(&format!("hard-reflink-{n}"));
+        r.ok(&r.main, &["add", "one"]);
+        r.ok(&r.main, &["add", "two"]);
+        r.ok(&r.main, &["wt", "new", "s/a"]);
+        r.ok(&r.main, &["wt", "new", "s/b"]);
+        r.ok(&r.main, &["wt", "new", "s/empty"]);
+        r.commit_in(&r.wt("s/a"), "a", "a\n");
+        r.commit_in(&r.wt("s/b"), "b", "b\n");
+        r.ok(&r.main, &["submit", "1", "s/a"]);
+        harden(&r);
+        let outside = r.root.join("outside");
+        link_dir(&r, rel, &outside);
+        let before = contents(&outside);
+        for args in [
+            &["add", "three"][..],
+            &["set", "2", "level", "1"],
+            &["submit", "2", "s/b"],
+            &["reject", "1", "no"],
+            &["accept", "1"],
+            &["ship", "s/a"],
+            &["wt", "new", "s/c"],
+            &["wt", "prune", "--yes"],
+        ] {
+            let err = r.fails(&r.main, args);
+            assert!(
+                err.contains(&format!(".git/{rel} is a symlink")),
+                "{rel} {args:?}: {err}"
+            );
+            assert_eq!(contents(&outside), before, "{rel} {args:?}");
+        }
+        assert!(r.wt("s/a").exists() && r.wt("s/empty").exists());
+        // Reads go on, and unlinked everything works again.
+        r.ok(&r.main, &["ready"]);
+        std::fs::remove_file(r.main.join(".git").join(rel)).unwrap();
+        copy_dir(&outside, &r.main.join(".git").join(rel));
+        r.ok(&r.main, &["add", "three"]);
+        r.ok(&r.main, &["ship", "s/a"]);
+        // Hardened, a queue edit's reflog line holds none of the caller's text.
+        let log = std::fs::read_to_string(r.main.join(".git/logs/refs/heads/main")).unwrap();
+        assert!(!log.contains("three"), "{log}");
+    }
+}
+
+/// Git waits on a FIFO among the refs forever: hardened, no command starts it.
+#[test]
+fn hardened_a_fifo_among_the_refs_is_refused_not_waited_on() {
+    let (r, _) = with_worktree("hard-reffifo", "s/ff");
+    let fifo = r.main.join(".git/refs/heads/s/zz");
+    mkfifo(&fifo);
+    for args in [&["ready"][..], &["wt", "ls"], &["add", "x"]] {
+        let o = r.cli_within(10, &r.main, args);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(
+            !o.status.success() && err.contains("refs/heads/s/zz is not a regular file"),
+            "{args:?}: {err}"
+        );
+    }
+}
+
+/// The pre-commit check `5w commit` runs judges the index it commits, not one
+/// its caller's environment names.
+#[test]
+fn commit_checks_its_own_index_not_one_the_environment_names() {
+    let (r, wt) = with_worktree("commit-env-index", "s/ei");
+    r.ok(&r.main, &["hook", "install"]);
+    let clean = r.root.join("clean-index");
+    std::fs::copy(r.main.join(".git/worktrees/s-ei/index"), &clean).unwrap();
+    write(
+        &wt,
+        "TASKS.md",
+        "# Tasks\n\n## Open\n\n- [ ] no id at all\n\n## Done\n",
+    );
+    let plain = r.fails(&wt, &["commit", "-m", "m", "--all"]);
+    assert!(plain.contains("queue edits go on main"), "{plain}");
+    let start = tip(&r, "s/ei");
+    let mut c = Command::new(bin5w());
+    c.args(["commit", "-m", "m", "--all"]).current_dir(&wt);
+    env(&mut c, &r.root);
+    c.env("GIT_INDEX_FILE", &clean);
+    let o = c.output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{err}\n{plain}");
+    assert_eq!(tip(&r, "s/ei"), start);
+}
+
 #[test]
 fn commit_refuses_a_reflog_that_is_not_a_regular_file() {
     // update-ref would wait on the FIFO forever, the caller's entries staged.
