@@ -1614,17 +1614,17 @@ A project using 5W drifts in three places, and each is covered:
   replacement would move (`-12 +3 lines`) and leaves the whole run undone, the pin included.
   `--force` replaces it anyway. `doctor` names `--force` wherever that is the command that would
   work, since its own advice must not cause the drift it reports.
-- **Names a config may give.** Releases after 0.1.3 refuse a `.5w.toml` whose `file`, `archive`
-  or `worktrees.links_file` is absolute, holds `..` or `.git`, or starts with `-`, whose `file` and
+- **Names a config may give.** Releases after 0.1.3 refuse a `.5w.toml` whose `file`, `archive` or
+  `worktrees.links_file` is absolute, holds `..` or `.git`, or starts with `-`, whose `file` and
   `archive` name one file, or whose `trunk` is a name `git check-ref-format --branch` refuses or one
   starting with `-`, so a repository with one stops loading on upgrade: move the file inside the
-  checkout and commit its relative path under that key, or rename the trunk. A `delegate.context`
-  or `area_docs` entry that is empty, absolute, or holds `..`, `.git` or a control character is not refused: no brief cites it,
-  and `doctor` notes each by key and value (a sibling repository's doc is read there, not through
-  5w). On a server gating the trunk (`5w hook install pre-receive`), push the fix before upgrading
-  the server's 5w: the upgraded hook reads such a config as broken and judges pushes by the last
-  one it takes. In a checkout, a broken config's message says whether upgrading 5w or editing
-  the named value is the fix.
+  checkout and commit its relative path under that key, or rename the trunk. A `delegate.context` or
+  `area_docs` entry that is empty, absolute, or holds `..`, `.git` or a control character is not
+  refused: no brief cites it, and `doctor` notes each by key and value (a sibling repository's doc
+  is read there, not through 5w). On a server gating the trunk (`5w hook install pre-receive`), push
+  the fix before upgrading the server's 5w: the upgraded hook reads such a config as broken and
+  judges pushes by the last one it takes. In a checkout, a broken config's message says whether
+  upgrading 5w or editing the named value is the fix.
 
 Nothing checks for new releases in the background: agents often run offline, and a private
 repository should not call out on its own. Asking is explicit:
