@@ -76,6 +76,12 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   Works: pud run-jailed --offline -- cargo test. That jail has no network and no srt, and both tests pass in it; 5w has no dependencies to download. Only these two tests were run that way, not the whole suite.
   Left to do: (1) both key generations print what gpg said when they fail, as the assertion hides it; (2) run the whole suite under pud run-jailed --offline, and if it passes, say in CLAUDE.md or the README that this is how to run it under pud. Do not make the tests skip silently: they cover signed queue commits and release verification. Whether pud should allow Unix sockets in its default jail is for ~/r/pud and the owner to decide, not this task.
   Acceptance: a failed key generation in either test shows gpg's stderr; the full suite passes under pud run-jailed --offline, or what fails there is recorded; the command is documented.
+- [ ] #217 An allowlist entry that is the owner's symlink into another listed checkout can be swapped to admit an unlisted @vcs !2
+  repository
+  Found while working on #205, 2026-12-24; on main before it. The worker reports reproducing it with both the #205 build and the installed 5w; not independently re-run.
+  Setup: ~/.config/5w/repos lists main, and also ~/a, the owner's own symlink to main/vendor/n. The caller, who writes main's checkout, replaces main/vendor/n with a symlink to a repository of theirs. 5w then runs in that unlisted repository, hardened. Cause: only the entry's real path marks it as lying inside another entry (src/git.rs listed()), and the caller can change where it leads.
+  Fix: judge an entry inside another by every path its symlinks pass through, not only by where they end now; an entry any step of which lies in another entry's territory admits nothing. Keep the allowlist no more permissive than it is.
+  Acceptance: a test, failing without the fix, that makes the swap and finds 5w refused in the unlisted repository; an owner's symlink that passes through no listed checkout still admits. The README's allowlist section says what is judged.
 
 ## Done
 
