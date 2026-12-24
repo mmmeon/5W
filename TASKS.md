@@ -157,6 +157,7 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   To reverse on recommendation if unwanted: #230 makes an edit that landed exit 0 with a warning when only the checkout could not be updated.
   After landing: run 5w doctor once in any checkout an older 5w left behind (~/r/sub-android was one) with a binary built from this main.
   Hold #220 (2026-12-24, later): the review of its last commit f5660a4 found that it names git worktree prune where git worktree repair would save the rebase. Fixed in 05dccbf, which waits for its suite and a new submit; f5660a4 is not to land. The last commits of #224 (1663a74) and #231 (d12987f) are now reviewed: approve with nits, unchanged.
+  #220 is back in the order at its place, second, at 2db1399.
 - [ ] #243 In a bare repository with worktrees, a relative core.hooksPath is looked up in the bare directory @upkeep !3 needs:229 from:#229
   From the work on #229, 2026-12-24, by reading only. HookAt::new (src/upkeep.rs) joins a relative core.hooksPath to repo.primary, the bare directory; git resolves it from the worktree for pre-commit (and from the bare directory for pre-receive). So doctor, and probably hook install pre-commit, look in the wrong place there.
   Fix: confirm what git does with plain git first, then resolve per kind.
