@@ -448,8 +448,15 @@ impl HookAt {
                 })
                 .map_err(cannot)?;
             match self.read()? {
-                // A link, unlike a rename, fails where something is.
-                None => fs::hard_link(&new, &target).map_err(cannot),
+                // A link, unlike a rename, fails where something is; some
+                // filesystems have none.
+                None => match fs::hard_link(&new, &target) {
+                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                        fs::rename(&new, &target)
+                    }
+                    r => r,
+                }
+                .map_err(cannot),
                 Some(t) if Self::ours(&t) => fs::rename(&new, &target).map_err(cannot),
                 Some(_) => bail!(
                     "{} exists and is not ours; call 5w from it instead (see `5w hook` in the README)",
