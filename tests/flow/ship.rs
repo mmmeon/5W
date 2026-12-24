@@ -2421,6 +2421,55 @@ fn ship_refuses_a_branch_mid_rebase_in_a_linked_worktree() {
     assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
 }
 
+/// #236: with the trunk itself mid-rebase no worktree shows it checked out: a landing
+/// or a queue commit moved its ref, and the rebase could not finish.
+#[test]
+fn nothing_moves_a_trunk_that_is_mid_rebase() {
+    let (r, _) = branch_in_a_worktree("busytrunk");
+    r.ok(&r.main, &["add", "other"]);
+    stop_a_rebase(&r, &r.main);
+    let state = || {
+        [
+            r.git(&r.main, &["rev-parse", "main"]),
+            r.git(&r.main, &["rev-parse", "s/p"]),
+            r.git(&r.main, &["for-each-ref", "refs/5w"]),
+            r.git(&r.main, &["status"]),
+        ]
+    };
+    let before = state();
+    let at = std::fs::canonicalize(&r.main).unwrap();
+    for (args, then) in [
+        (&["ship", "s/p", "--sync"][..], "ship again"),
+        (&["ship", "s/p", "--force"], "ship again"),
+        (&["add", "third"], "run this again"),
+        (&["set", "2", "level", "1"], "run this again"),
+        (&["accept", "1"], "run this again"),
+        (&["done", "2", "--self"], "run this again"),
+    ] {
+        let err = r.refuses(&r.main, args);
+        assert!(
+            err.contains(&format!(
+                "main is mid-rebase in {}; finish or",
+                at.display()
+            )) && err.trim_end().ends_with(&format!("then {then}")),
+            "{args:?}: {err}"
+        );
+        assert_eq!(state(), before, "{args:?}");
+    }
+    // What moves no trunk goes on, and the rebase finishes.
+    r.ok(&r.main, &["ready"]);
+    r.git(&r.main, &["rebase", "--continue"]);
+    r.ok(&r.main, &["accept", "1"]);
+    r.ok(&r.main, &["ship", "s/p", "--sync"]);
+    assert_eq!(r.git(&r.main, &["show", "main:thing.txt"]), "done");
+
+    // A bisect of the trunk writes no ref.
+    r.git(&r.main, &["bisect", "start", "HEAD", "HEAD~2"]);
+    r.ok(&r.main, &["add", "during a bisect"]);
+    r.git(&r.main, &["bisect", "reset"]);
+    assert!(r.tasks().contains("during a bisect"));
+}
+
 /// #220: a bisect detaches the worktree the same way, and --force is no way past.
 #[test]
 fn ship_force_refuses_a_branch_being_bisected() {
