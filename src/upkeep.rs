@@ -11,6 +11,8 @@ use crate::bail;
 use crate::git;
 use crate::store::Repo;
 use crate::util::Res;
+use crate::within::{Above, Dir};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -134,6 +136,10 @@ pub struct HookAt {
     /// whoever runs 5w may write. None: the owner's (`<common>/hooks`, or a
     /// path outside every checkout), where a hook may be a link on purpose.
     root: Option<(PathBuf, PathBuf)>,
+    /// Every checkout, worktree and git directory, resolved, and `<common>/hooks`,
+    /// the one place among them that is the owner's.
+    roots: Vec<PathBuf>,
+    owner: PathBuf,
 }
 
 impl HookAt {
@@ -201,7 +207,12 @@ impl HookAt {
             .unwrap_or_else(|_| repo.common.clone())
             .join("hooks");
         let root = found.filter(|(r, rel)| !r.join(rel).starts_with(&owner));
-        Ok(HookAt { path, root })
+        Ok(HookAt {
+            path,
+            root,
+            roots,
+            owner,
+        })
     }
 
     /// In the owner's place (`<common>/hooks`, or outside every checkout and
@@ -219,11 +230,59 @@ impl HookAt {
         }
     }
 
+    /// Where the owner's hook, a symlink, first comes into a caller's hands: a
+    /// symlink on the way, or the file at the end, that lies in a checkout or the
+    /// git directory, and so can be made to lead anywhere.
+    fn led_inside(&self) -> Option<PathBuf> {
+        use std::path::Component;
+        let caller =
+            |p: &Path| self.roots.iter().any(|r| p.starts_with(r)) && !p.starts_with(&self.owner);
+        let to = fs::read_link(&self.path).ok()?;
+        // Walked a part at a time, as the kernel does: a path resolved whole would
+        // not show the links it went through.
+        let mut at = self.path.parent()?.canonicalize().ok()?;
+        let parts = |p: &Path| -> Vec<PathBuf> {
+            p.components()
+                .rev()
+                .map(|c| PathBuf::from(c.as_os_str()))
+                .collect()
+        };
+        let mut left = parts(&to);
+        let mut links = 0;
+        while let Some(part) = left.pop() {
+            match part.components().next()? {
+                Component::ParentDir => {
+                    at.pop();
+                }
+                Component::CurDir => {}
+                _ => at.push(&part),
+            }
+            if let Ok(to) = fs::read_link(&at) {
+                links += 1;
+                if caller(&at) || links > 40 {
+                    return Some(at);
+                }
+                at.pop();
+                left.extend(parts(&to));
+            }
+        }
+        caller(&at).then_some(at)
+    }
+
     /// In a checkout or the git directory, refuse a symlink at the hook's path
     /// or on the way to it below the root, and anything there but a regular
-    /// file. Every message names the path as configured.
+    /// file; in the owner's place, a symlink that leads into one. Every message
+    /// names the path as configured.
     pub fn judge(&self) -> Res<()> {
         let Some((root, rel)) = &self.root else {
+            if let Some(at) = self.led_inside() {
+                bail!(
+                    "{} is a symlink that leads through {}, in a checkout or the git directory, which 5w neither reads nor writes through — call 5w from the script it points at, or remove the link (`rm {}`)",
+                    self.path.display(),
+                    at.display(),
+                    crate::util::shell_path(&self.path)
+                );
+            }
             return Ok(());
         };
         crate::util::refuse_linked_dirs(root, &rel.to_string_lossy())?;
@@ -273,13 +332,16 @@ impl HookAt {
     /// link is only ever looked at, never read, so whether the script it points
     /// at calls 5w cannot be said.
     pub fn skipped(&self, kind: &str) -> Option<String> {
-        let (root, rel) = self.root.as_ref()?;
+        let left = |e: String| format!("the {kind} hook is left as it is: {e}");
+        let Some((root, rel)) = &self.root else {
+            return self.judge().err().map(left);
+        };
         let p = self.path.display();
         if let Err(e) = crate::util::refuse_linked_dirs(root, &rel.to_string_lossy()) {
-            return Some(format!("the {kind} hook is left as it is: {e}"));
+            return Some(left(e));
         }
         if let Err(e) = self.not_a_dir() {
-            return Some(format!("the {kind} hook is left as it is: {e}"));
+            return Some(left(e));
         }
         let m = fs::symlink_metadata(self.real()).ok()?;
         if m.file_type().is_symlink() {
@@ -287,22 +349,16 @@ impl HookAt {
                 "the {kind} hook {p} is a symlink in a checkout or the git directory: 5w does not read or write through it, so leaves it as it is and cannot tell whether it calls 5w (if it does, nothing to do; for 5w to keep it current, replace the link with a file and `5w hook install`)"
             ));
         }
-        self.judge()
-            .err()
-            .map(|e| format!("the {kind} hook is left as it is: {e}"))
+        self.judge().err().map(left)
     }
 
     /// The hook's bytes, None only when there is none: one that is there and
     /// cannot be read (or is not a regular file) is refused, as it may be
     /// somebody else's. The owner's link is followed; a FIFO is not waited on.
     pub fn read(&self) -> Res<Option<Vec<u8>>> {
-        use std::io::Read;
         self.judge()?;
         let p = self.path.display();
         let rm = || crate::util::shell_path(&self.path);
-        let cannot = |e: std::io::Error| {
-            format!("cannot read {p}: {e} — 5w leaves it as it is; make it readable, or remove it")
-        };
         match fs::metadata(self.real()) {
             Ok(m) if m.is_dir() => {
                 bail!(
@@ -318,11 +374,29 @@ impl HookAt {
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(cannot(e)),
+            Err(e) => return Err(self.unread(e)),
         }
-        let f = crate::util::open_nofollow(&self.target()?).map_err(cannot)?;
+        let f = crate::util::open_nofollow(&self.target()?).map_err(|e| self.unread(e))?;
+        self.bytes(f).map(Some)
+    }
+
+    fn unread(&self, e: std::io::Error) -> String {
+        format!(
+            "cannot read {}: {e} — 5w leaves it as it is; make it readable, or remove it",
+            self.path.display()
+        )
+    }
+
+    /// What the open hook `f` holds.
+    fn bytes(&self, f: fs::File) -> Res<Vec<u8>> {
+        use std::io::Read;
+        let p = self.path.display();
+        let cannot = |e| self.unread(e);
         if !f.metadata().map_err(cannot)?.is_file() {
-            bail!("{p} is not a regular file — remove it (`rm {}`)", rm());
+            bail!(
+                "{p} is not a regular file — remove it (`rm {}`)",
+                crate::util::shell_path(&self.path)
+            );
         }
         let cap = crate::util::FILE_CAP;
         let mut b = Vec::new();
@@ -333,7 +407,50 @@ impl HookAt {
                 cap >> 20
             );
         }
-        Ok(Some(b))
+        Ok(b)
+    }
+
+    /// The folder the hook's file is in, open, and its name there: what is done
+    /// by that handle stays in it, whatever is put in its place since. In a
+    /// checkout no symlink is followed on the way. None: not there, nor made.
+    fn folder(&self, make: bool) -> Res<Option<(Dir, OsString)>> {
+        let cannot = |e: std::io::Error| format!("cannot open {}: {e}", self.path.display());
+        let Some((root, rel)) = &self.root else {
+            if make && let Some(d) = self.path.parent() {
+                fs::create_dir_all(d).map_err(cannot)?;
+            }
+            let t = self.target()?;
+            let (Some(d), Some(name)) = (t.parent(), t.file_name()) else {
+                bail!("{} names no file", self.path.display());
+            };
+            return Ok(Some((Dir::at(d).map_err(cannot)?, name.to_owned())));
+        };
+        let name = rel.file_name().unwrap_or_default().to_owned();
+        match Dir::open(root)
+            .and_then(|d| d.above(rel, make))
+            .map_err(cannot)?
+        {
+            Above::Open(d) => Ok(Some((d, name))),
+            Above::Missing => Ok(None),
+            Above::Blocked(at) => bail!(
+                "{} cannot be used: {} is a symlink or no directory",
+                self.path.display(),
+                root.join(at).display()
+            ),
+        }
+    }
+
+    /// Remove the hook: in the owner's place a link there, not what it leads to.
+    pub fn remove(&self) -> Res<()> {
+        self.judge()?;
+        let done = match &self.root {
+            None => fs::remove_file(&self.path),
+            Some(_) => match self.folder(false)? {
+                Some((dir, name)) => dir.unlink(&name),
+                None => Ok(()),
+            },
+        };
+        done.map_err(|e| format!("cannot remove {}: {e}", self.path.display()))
     }
 
     /// Whether these bytes are a hook 5w wrote: whatever else is in them.
@@ -394,9 +511,9 @@ impl HookAt {
     pub fn make_executable(&self) -> Res<()> {
         use std::os::unix::fs::PermissionsExt;
         self.judge()?;
-        let f = match &self.root {
-            Some(_) => crate::util::open_nofollow(&self.real()),
-            None => fs::File::open(&self.path),
+        let f = match self.folder(false)? {
+            Some((dir, name)) => dir.file(&name),
+            None => Err(std::io::ErrorKind::NotFound.into()),
         };
         f.and_then(|f| {
             let m = f.metadata()?;
@@ -426,39 +543,48 @@ impl HookAt {
     /// is not replaced.
     pub fn write(&self, script: &str) -> Res<()> {
         use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         self.judge()?;
-        if let Some(d) = self.real().parent() {
-            fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        }
         let target = self.target()?;
-        let name = target.file_name().unwrap_or_default().to_string_lossy();
-        let new = target.with_file_name(format!(".{name}.5w-{}", std::process::id()));
-        // One left by a killed run of the same pid; `create_new` follows no link.
-        let _ = fs::remove_file(&new);
+        let Some((dir, name)) = self.folder(true)? else {
+            bail!("cannot write {}: its folder is gone", self.path.display());
+        };
+        let new = format!(".{}.5w-{}", name.to_string_lossy(), std::process::id());
+        let new = OsString::from(new);
+        // One left by a killed run of the same pid; `create` follows no link.
+        let _ = dir.unlink(&new);
         let cannot = |e: std::io::Error| format!("cannot write {}: {e}", self.path.display());
         let done = (|| {
-            crate::util::write_options()
-                .create_new(true)
-                .mode(0o755)
-                .open(&new)
+            dir.create(&new, 0o755)
                 .and_then(|mut f| {
                     f.write_all(script.as_bytes())?;
                     f.set_permissions(fs::Permissions::from_mode(0o755))?;
                     f.sync_all()
                 })
                 .map_err(cannot)?;
-            match self.read()? {
+            // Looked at again by the same handle; the owner's link where it led.
+            self.judge()?;
+            if self.target()? != target {
+                bail!(
+                    "{} changed while 5w wrote it — run this again",
+                    self.path.display()
+                );
+            }
+            let there = match dir.file(&name) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                f => Some(self.bytes(f.map_err(|e| self.unread(e))?)?),
+            };
+            match there {
                 // A link, unlike a rename, fails where something is; some
                 // filesystems have none.
-                None => match fs::hard_link(&new, &target) {
+                None => match dir.hard_link(&new, &name) {
                     Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-                        fs::rename(&new, &target)
+                        dir.rename(&new, &name)
                     }
                     r => r,
                 }
                 .map_err(cannot),
-                Some(t) if Self::ours(&t) => fs::rename(&new, &target).map_err(cannot),
+                Some(t) if Self::ours(&t) => dir.rename(&new, &name).map_err(cannot),
                 Some(_) => bail!(
                     "{} exists and is not ours; call 5w from it instead (see `5w hook` in the README)",
                     self.path.display()
@@ -466,7 +592,7 @@ impl HookAt {
             }
         })();
         // Gone already where it was renamed.
-        let _ = fs::remove_file(&new);
+        let _ = dir.unlink(&new);
         done
     }
 }
@@ -502,12 +628,21 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
         });
     }
     let hooks = hooks_of(repo)?;
+    // Only the hooks that run here: pre-commit where commits are made (a
+    // checkout, or a bare repository's worktrees), pre-receive in a bare one.
+    let commits = !repo.bare || git::has_linked_worktree(&repo.primary)?;
+    let here = |kind: &str| match kind {
+        "pre-receive" => repo.bare,
+        _ => commits,
+    };
     for (kind, hook) in &hooks {
         let t = match hook.read() {
             Ok(Some(t)) if HookAt::ours(&t) => t,
             // What `judge` refuses, a link in a checkout, is `skipped`'s to say.
             Err(e) if hook.judge().is_ok() => {
-                out.push(e);
+                if here(kind) {
+                    out.push(e);
+                }
                 continue;
             }
             _ => continue,
@@ -524,15 +659,10 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
             ));
         }
     }
-    // Only the hooks that run here: pre-commit where commits are made (a
-    // checkout, or a bare repository's worktrees), pre-receive in a bare one.
-    let commits = !repo.bare || git::has_linked_worktree(&repo.primary)?;
     for (kind, hook) in &hooks {
-        let here = match *kind {
-            "pre-receive" => repo.bare,
-            _ => commits,
-        };
-        if here && let Some(n) = hook.skipped(kind) {
+        if here(kind)
+            && let Some(n) = hook.skipped(kind)
+        {
             out.push(n);
         }
     }
@@ -721,12 +851,16 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
     }
     // One in a checkout behind a symlink is not read, so not known as ours
     // (`stale_hooks`): left as it is.
+    // One refused this late still leaves the rest done, and said below.
+    let mut refused = Ok(());
     for (kind, hook, _) in rewrite {
-        hook.write(&hook_script(repo, kind))?;
-        changed.push(format!("{kind} hook"));
+        match hook.write(&hook_script(repo, kind)) {
+            Ok(()) => changed.push(format!("{kind} hook")),
+            Err(e) => refused = refused.and(Err(e)),
+        }
     }
 
-    if changed.is_empty() && notes.is_empty() {
+    if changed.is_empty() && notes.is_empty() && refused.is_ok() {
         println!("  up to date with 5w {VERSION}");
     } else if !changed.is_empty() {
         for c in &changed {
@@ -739,7 +873,7 @@ pub fn update_files(repo: &Repo, args: &[String]) -> Res<()> {
     for n in &notes {
         println!("  {n}");
     }
-    Ok(())
+    refused
 }
 
 // --- version --latest and self-update ----------------------------------------------------

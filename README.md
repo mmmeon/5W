@@ -912,10 +912,12 @@ Hand edits are checked, not trusted:
   Where `5w` is not installed the hook lets the commit through with a warning to follow
   PROTOCOL.md; `5w lint <range>` catches what that let through, later.
   `hook install` writes only where there is no hook or 5w's own: a hook it cannot read, a FIFO or a
-  directory is refused, and any other hook, text or not, is left as it is. The new hook is written
+  directory is refused, and any other hook, text or not, is left as it is. In `.git/hooks`, a hook
+  that is a symlink is written through, but not one that leads into a checkout or the git directory,
+  where whoever runs 5w could turn it anywhere: that one is left alone. The new hook is written
   beside the old one and renamed over it, so an install cut short leaves what was there. `doctor`
-  notes a 5w hook that is not executable, which git skips, and one it cannot read; `update-files` and
-  `hook install` mend the former. A hook holding 5w's mark (`# installed by 5w`) is 5w's and is
+  notes a 5w hook that is not executable, which git skips, and one it cannot read; `update-files`
+  and `hook install` mend the former. A hook holding 5w's mark (`# installed by 5w`) is 5w's and is
   replaced whole, so a check of your own belongs in another file.
 - **A hook's environment.** git runs a hook with `GIT_DIR` set in a linked worktree and
   `GIT_INDEX_FILE` set for every commit — for `git commit -a` or `git commit <path>` a temporary
