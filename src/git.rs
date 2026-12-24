@@ -495,10 +495,13 @@ fn through(e: &Entry, t: &Path) -> bool {
     e.steps.iter().any(|s| s.starts_with(t))
 }
 
-/// Why `p`, a path of the owner's, cannot be taken to name what it leads to: while it is
-/// followed (`walk`), a step lies in what a listed repository's sessions write, so one
-/// could have swapped it for a symlink; or that cannot be told. `None` when neither. A
-/// listed root itself is no such step: who writes in it cannot replace it.
+/// Why `p`, a path of the owner's, cannot be taken to name what it leads to, and what the
+/// owner does about it: while it is followed (`walk`), a step lies in what a listed
+/// repository's sessions write, so one could have swapped it for a symlink; or that cannot
+/// be told. `None` when neither. A listed root is no such step for its own sake, nor its
+/// `.git` (a repository with no checkout is named by it): who writes in the root cannot
+/// replace it, and a `.git` that is a link is none of an entry's (`Entry::g`). A recorded
+/// worktree or a worktree root is one: who writes beside it can.
 pub fn swappable(p: &Path) -> Res<Option<String>> {
     let Some(file) = hardened() else {
         return Ok(None);
@@ -507,20 +510,24 @@ pub fn swappable(p: &Path) -> Res<Option<String>> {
     let (steps, _) = walk(p);
     let mut unknown = None;
     for e in entries(&file)? {
-        let t = territory(&e);
-        let inside = |s: &PathBuf| t.paths.iter().any(|t| s != t && s.starts_with(t));
+        let terr = territory(&e);
+        let own = |t: &PathBuf| *t == e.written || Some(t) == e.root.as_ref();
+        let inside = |s: &PathBuf| {
+            terr.paths
+                .iter()
+                .any(|t| s.starts_with(t) && !(own(t) && (s == t || Some(s) == e.g.as_ref())))
+        };
+        let outer = shown(&e.written);
         if steps.iter().any(inside) {
             return Ok(Some(format!(
-                "{} runs through {}, a listed repository's checkout or worktrees, where a session can swap it",
-                shown(p),
-                shown(&e.written)
+                "{} runs through {outer}, a listed repository's checkout or worktrees, where a session can swap it for a link to another; the owner checks which repository was meant, and names it by a path outside those",
+                shown(p)
             )));
         }
-        if let Some(what) = t.unknown {
+        if let Some(what) = terr.unknown {
             unknown.get_or_insert(format!(
-                "5w cannot tell whether {} runs through the worktrees of {}: it cannot read {what}",
-                shown(p),
-                shown(&e.written)
+                "5w cannot tell whether {} runs through the worktrees of {outer}: it cannot read {what}; the owner makes that readable",
+                shown(p)
             ));
         }
     }
