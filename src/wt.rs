@@ -7,6 +7,7 @@ use crate::bail;
 use crate::git;
 use crate::store::Repo;
 use crate::util::Res;
+use crate::within::{Above, Dir};
 use crate::writable::{self, Part};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -191,7 +192,7 @@ fn linkable(repo: &Repo, dest: &Path, cmd: &str) -> Res<PathBuf> {
         let under = fs::canonicalize(&root).is_ok_and(|r| real.starts_with(&r) && real != r);
         if !under {
             bail!(
-                "{shown} is not under the worktree root {}; {fix}",
+                "{shown} is not under the worktree root {}; move it there with `git worktree move`, or name another (`{w} ls`)",
                 git::esc_path(&root)
             );
         }
@@ -920,7 +921,7 @@ fn expand(root: &Path, pattern: &str) -> Vec<PathBuf> {
                 && !fs::canonicalize(root.join(rel)).is_ok_and(|r| r.starts_with(real_root))
             {
                 eprintln!(
-                    "wt: not linking through {}: it leads out of the checkout",
+                    "wt: not looking into {}: it leads out of the checkout",
                     git::esc_path(rel)
                 );
                 continue;
@@ -1009,45 +1010,16 @@ fn checked_patterns(repo: &Repo) -> Res<Vec<String>> {
     Ok(pats)
 }
 
-/// Make the directories above `rel` inside `dest`, a component at a time and
-/// never through a symlink: `Some(component)` when one is a symlink or not a
-/// directory, and nothing below it is written. Each is judged by `lstat` and
-/// made by `mkdir`, which follow no symlink in that component; one swapped in
-/// between the two, or between this and the link, is still followed (#184).
-fn parents_in(dest: &Path, rel: &Path) -> Res<Option<PathBuf>> {
-    use std::io::ErrorKind;
-    let mut at = PathBuf::new();
-    for c in rel.parent().into_iter().flat_map(Path::components) {
-        at.push(c);
-        let p = dest.join(&at);
-        let dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
-        match p.symlink_metadata() {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => return Ok(Some(at)),
-            Err(e) if e.kind() == ErrorKind::NotFound => match fs::create_dir(&p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists && dir(&p) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(Some(at)),
-                Err(e) => bail!("{}: {}", git::esc_path(&p), git::esc_text(&e.to_string())),
-            },
-            Err(e) => bail!("{}: {}", git::esc_path(&p), git::esc_text(&e.to_string())),
-        }
-    }
-    Ok(None)
-}
-
-/// Whether a directory above `rel` inside `dest` is a symlink: what is under it
-/// is somewhere else.
-fn through_link(dest: &Path, rel: &Path) -> bool {
-    rel.parent()
-        .into_iter()
-        .flat_map(Path::ancestors)
-        .filter(|a| !a.as_os_str().is_empty())
-        .any(|a| {
-            dest.join(a)
-                .symlink_metadata()
-                .is_ok_and(|m| m.file_type().is_symlink())
-        })
+/// The worktree directory `dest`, a real path, held open: what is made or
+/// removed in it stays in it, though its path be swapped for a symlink after.
+fn open_worktree(dest: &Path) -> Res<Dir> {
+    Dir::open(dest).map_err(|e| {
+        format!(
+            "{}: {}; 5w goes there through no symlink — run again once it is a real directory",
+            git::esc_path(dest),
+            git::esc_text(&e.to_string())
+        )
+    })
 }
 
 /// The patterns a link list holds: its lines, trimmed, but blank ones and `#` comments.
@@ -1064,6 +1036,7 @@ fn pattern_lines(s: &str) -> Vec<String> {
 /// in the worktree, and anything already at a link's path is left alone.
 pub fn link(repo: &Repo, dest: &Path) -> Res<usize> {
     let dest = linkable(repo, dest, "link")?;
+    let top = open_worktree(&dest)?;
     let pats = checked_patterns(repo)?;
     crate::lint::say_note();
     let (mut n, mut present) = (0, 0);
@@ -1075,15 +1048,24 @@ pub fn link(repo: &Repo, dest: &Path) -> Res<usize> {
         }
         for rel in found {
             let src = repo.primary.join(&rel);
-            let target = dest.join(&rel);
-            match parents_in(&dest, &rel)? {
-                None => {}
+            let failed = |e: std::io::Error| {
+                format!(
+                    "link {}: {}",
+                    git::esc_path(&dest.join(&rel)),
+                    git::esc_text(&e.to_string())
+                )
+            };
+            let Some(name) = rel.file_name() else {
+                continue;
+            };
+            let dir = match top.above(&rel, true).map_err(failed)? {
+                Above::Open(dir) => dir,
                 // An earlier pattern linked the directory itself: already present.
-                Some(at) if fs::read_link(dest.join(&at)).ok() == Some(repo.primary.join(&at)) => {
+                Above::Blocked(at) if link_at(&top, &at) == Some(repo.primary.join(&at)) => {
                     present += 1;
                     continue;
                 }
-                Some(at) => {
+                Above::Blocked(at) => {
                     eprintln!(
                         "wt: not linking {}: {} in the worktree is a symlink or a file, which 5w does not write through",
                         git::esc_path(&rel),
@@ -1091,25 +1073,20 @@ pub fn link(repo: &Repo, dest: &Path) -> Res<usize> {
                     );
                     continue;
                 }
-            }
+                Above::Missing => {
+                    return Err(failed(std::io::ErrorKind::NotFound.into()));
+                }
+            };
             // A symlink already there (never followed: `symlink` makes the
             // name itself), or a real file the glob happened to match
             // (tracked content): leave either alone.
-            if target.symlink_metadata().is_ok() {
-                present += 1;
-                continue;
-            }
-            match std::os::unix::fs::symlink(&src, &target) {
+            match dir.symlink(&src, name) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     present += 1;
                     continue;
                 }
-                Err(e) => bail!(
-                    "link {}: {}",
-                    git::esc_path(&target),
-                    git::esc_text(&e.to_string())
-                ),
+                Err(e) => return Err(failed(e)),
             }
             n += 1;
             if let Some(r) = rel.to_str()
@@ -1147,17 +1124,43 @@ pub fn link(repo: &Repo, dest: &Path) -> Res<usize> {
     Ok(n)
 }
 
+/// Where the symlink at `rel` in `top` points, no symlink followed on the way.
+fn link_at(top: &Dir, rel: &Path) -> Option<PathBuf> {
+    match top.above(rel, false).ok()? {
+        Above::Open(dir) => dir.read_link(rel.file_name()?).ok(),
+        _ => None,
+    }
+}
+
 /// Remove only the links that point into the primary — never anything real.
 fn unlink(repo: &Repo, dest: &Path) -> Res<usize> {
+    // Held by its real path, and only if git records a worktree there.
+    let real = fs::canonicalize(dest)
+        .map_err(|e| format!("{}: {}", git::esc_path(dest), git::esc_text(&e.to_string())))?;
+    if real != dest
+        && !git::worktrees(&repo.primary)?
+            .iter()
+            .any(|t| t.path == real)
+    {
+        bail!(
+            "{} leads to {}, which is no worktree of this repository; nothing removed — take that symlink away, then run again",
+            git::esc_path(dest),
+            git::esc_path(&real)
+        );
+    }
+    let top = open_worktree(&real)?;
     crate::lint::say_note();
     let mut n = 0;
     for pat in patterns(repo) {
         for rel in expand(&repo.primary, &pat) {
-            let target = dest.join(&rel);
-            if !through_link(dest, &rel)
-                && fs::read_link(&target).ok().as_deref() == Some(repo.primary.join(&rel).as_path())
-            {
-                fs::remove_file(&target).map_err(|e| e.to_string())?;
+            let Some(name) = rel.file_name() else {
+                continue;
+            };
+            let Ok(Above::Open(dir)) = top.above(&rel, false) else {
+                continue;
+            };
+            if dir.read_link(name).ok() == Some(repo.primary.join(&rel)) {
+                dir.unlink(name).map_err(|e| e.to_string())?;
                 n += 1;
             }
         }
@@ -1286,11 +1289,14 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<Option<String>> {
     if let Some(refused) = install_refused(repo, dest) {
         return Ok(Some(refused));
     }
+    // Checked here too, not by the caller alone: `wt new --install` has run git
+    // and made links since the worktree was made.
+    let dest = linkable(repo, dest, "install")?;
     let mut dirs = Vec::new();
     match &marker {
-        None => dirs.push(dest.to_path_buf()),
+        None => dirs.push(dest),
         Some(marker) => {
-            let mut stack = vec![(dest.to_path_buf(), 0)];
+            let mut stack = vec![(dest, 0)];
             while let Some((d, depth)) = stack.pop() {
                 if d.join(marker).is_file() {
                     dirs.push(d.clone());
@@ -1319,12 +1325,12 @@ pub fn install(repo: &Repo, dest: &Path) -> Res<Option<String>> {
     crate::lint::say_note();
     for d in dirs {
         println!("wt: {cmd}  (in {})", d.display());
-        let st = Command::new("sh")
-            .arg("-c")
-            .arg(&cmd)
-            .current_dir(&d)
-            .status()
-            .map_err(|e| e.to_string())?;
+        // By handle: the command runs where the path led when it was opened,
+        // which was through no symlink.
+        let mut sh = Command::new("sh");
+        sh.arg("-c").arg(&cmd);
+        open_worktree(&d)?.start_in(&mut sh);
+        let st = sh.status().map_err(|e| e.to_string())?;
         if !st.success() {
             bail!("install failed in {}", d.display());
         }
