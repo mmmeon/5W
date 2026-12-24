@@ -185,15 +185,11 @@ fn gate_trunk_lets_only_recorded_landings_of_reviewed_changes_onto_the_trunk() {
 
     // Rewinding the trunk to before the gate, to push code on top, is refused.
     // A bare clone leaves receive.denyNonFastForwards unset: git itself allows the force push.
-    assert!(
-        !Command::new("git")
-            .args(["config", "receive.denyNonFastForwards"])
-            .current_dir(&server)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    let mut c = Command::new("git");
+    c.args(["config", "receive.denyNonFastForwards"])
+        .current_dir(&server);
+    env(&mut c, &r.root);
+    assert!(!c.output().unwrap().status.success());
     let server_main = r.git(&server, &["rev-parse", "main"]);
     let (ok, err) = push(&["-f", &format!("{gate_on}~1:main")]);
     assert!(
@@ -3395,11 +3391,11 @@ fn ci_events_submit_and_accept_a_change_request() {
             .unwrap()
             .success()
     );
-    let o = Command::new("git")
-        .args(["push", "-q", "origin", "refs/5w/review/1"])
-        .current_dir(&b)
-        .output()
-        .unwrap();
+    let mut c = Command::new("git");
+    c.args(["push", "-q", "origin", "refs/5w/review/1"])
+        .current_dir(&b);
+    env(&mut c, &r.root);
+    let o = c.output().unwrap();
     assert!(!o.status.success(), "the racing push must not fast-forward");
     r.git(&b, &["fetch", "-q", "origin"]);
     assert!(r.ok(&b, &submit).contains("already submitted"));

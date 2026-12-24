@@ -828,12 +828,11 @@ fn a_quote_in_the_queue_name_stays_inside_the_hooks_shell_word() {
     r.git(&r.main, &["commit", "-qm", "queue renamed", "--no-verify"]);
     r.ok(&r.main, &["hook", "install"]);
     // Run as where 5w is not on PATH: the fallback that greps the names.
-    let o = Command::new("sh")
-        .arg(r.main.join(".git/hooks/pre-commit"))
-        .current_dir(&r.main)
-        .env("PATH", "/usr/bin:/bin")
-        .output()
-        .unwrap();
+    let mut c = Command::new("sh");
+    c.arg(r.main.join(".git/hooks/pre-commit"))
+        .current_dir(&r.main);
+    env(&mut c, &r.root);
+    let o = c.env("PATH", "/usr/bin:/bin").output().unwrap();
     assert!(o.status.success(), "{o:?}");
     assert!(!r.main.join("pwned").exists());
 }

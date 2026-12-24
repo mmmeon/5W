@@ -8,6 +8,8 @@
 
 #[path = "flow/common.rs"]
 mod common;
+#[path = "flow/spawn.rs"]
+mod spawn;
 
 #[path = "flow/audit.rs"]
 mod audit;
