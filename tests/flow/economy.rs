@@ -39,6 +39,100 @@ fn over_long_text_becomes_title_and_body() {
     r.ok(&r.main, &["doctor"]);
 }
 
+/// Over-long text for a hand-written row: the split cuts at the first `; `.
+const CUT_TAIL: &str = "then enough further words follow to push the whole line well past the title limit of one hundred and twenty characters";
+
+/// Write `rows` into the queue's open section as a hand edit would, and commit them.
+fn commit_rows(r: &Repo, rows: &str) {
+    let queue = r.tasks();
+    assert!(queue.contains("## Done"), "{queue}");
+    let with = queue.replacen("## Done", &format!("{rows}\n## Done"), 1);
+    std::fs::write(r.main.join("TASKS.md"), with).unwrap();
+    r.git(&r.main, &["commit", "--no-verify", "-qam", "rows by hand"]);
+}
+
+/// `split` drops the punctuation it cuts at, so it can make a field of prose as
+/// `add` could: a row that waits, or one moved to another lane without a word.
+#[test]
+fn split_refuses_a_title_that_would_make_a_field_of_prose() {
+    for (name, word) in [("splitneeds", "needs:#99"), ("splitlane", ">owner")] {
+        let r = Repo::new(name);
+        // The row that could be split comes first: it must not be, alone.
+        commit_rows(
+            &r,
+            &format!(
+                "- [ ] #2 a row with nothing in the way; {CUT_TAIL}\n- [ ] #1 this one waits on {word}; {CUT_TAIL}\n"
+            ),
+        );
+        let head = r.git(&r.main, &["rev-parse", "HEAD"]);
+        let tasks = r.tasks();
+        let err = r.refuses(&r.main, &["split"]);
+        assert!(
+            err.contains("#1 ") && err.contains(&format!("{word:?}")) && err.contains("and commit"),
+            "{err}"
+        );
+        assert_eq!(err.trim().lines().count(), 1, "{err}");
+        assert_eq!(r.git(&r.main, &["rev-parse", "HEAD"]), head);
+        assert_eq!(r.tasks(), tasks);
+        assert_eq!(r.git(&r.main, &["status", "--porcelain"]), "");
+        // Reworded as the refusal says, both split.
+        let reworded = tasks.replace(&format!("{word};"), &format!("`{word}`;"));
+        std::fs::write(r.main.join("TASKS.md"), reworded).unwrap();
+        r.git(&r.main, &["commit", "--no-verify", "-qam", "reword"]);
+        r.ok(&r.main, &["split"]);
+        r.ok(&r.main, &["doctor"]);
+    }
+}
+
+/// A closed row is not reworded, and opening it would drop how it was closed: the
+/// refusal names the split that passes it by.
+#[test]
+fn split_all_names_the_split_that_leaves_a_closed_row_it_refuses() {
+    let r = Repo::new("splitclosed");
+    commit_rows(
+        &r,
+        &format!(
+            "- [x] #1 this one waited on needs:#99; {CUT_TAIL}\n- [ ] #2 an open one; {CUT_TAIL}\n"
+        ),
+    );
+    let tasks = r.tasks();
+    let err = r.refuses(&r.main, &["split", "--all"]);
+    assert!(
+        err.contains("#1 ") && err.contains("split` without --all") && !err.contains("open 1"),
+        "{err}"
+    );
+    assert_eq!(r.tasks(), tasks);
+    r.ok(&r.main, &["split"]);
+    assert!(r.line(1).contains(CUT_TAIL), "{}", r.tasks());
+    assert!(!r.line(2).contains(CUT_TAIL), "{}", r.tasks());
+}
+
+/// A field of the row's own comes after the title, so the same word before it
+/// stays prose: such a row splits, and its fields read as they did.
+#[test]
+fn split_passes_a_word_the_rows_own_field_follows() {
+    let r = Repo::new("splitown");
+    commit_rows(
+        &r,
+        &format!(
+            "- [ ] #2 the blocker\n- [ ] #1 this one waits on needs:#99; {CUT_TAIL} @x !2 >agent needs:#2\n- [ ] #3 this one is handed to >owner; {CUT_TAIL} >agent\n"
+        ),
+    );
+    r.ok(&r.main, &["split"]);
+    let t = r.tasks();
+    assert!(
+        t.contains("- [ ] #1 this one waits on needs:#99 @x !2 >agent needs:#2\n  then enough"),
+        "{t}"
+    );
+    assert!(
+        t.contains("- [ ] #3 this one is handed to >owner >agent\n  then enough"),
+        "{t}"
+    );
+    r.ok(&r.main, &["doctor"]);
+    let ready = r.ok(&r.main, &["ready", "--ids"]);
+    assert_eq!(ready, "2\n3\n");
+}
+
 #[test]
 fn compact_json_ids_limit_and_next() {
     let r = Repo::new("compact");

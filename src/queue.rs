@@ -126,6 +126,20 @@ pub fn branch_lookalike(w: &str) -> bool {
     w.len() > "branch:".len() && w.starts_with("branch:")
 }
 
+/// The first word of `text`, as a title, that a task line would read as a field.
+/// `own` is the kinds of the fields that follow the title on its row: the last
+/// word of a kind is the field, so an earlier one of those kinds stays prose.
+pub fn field_word<'a>(text: &'a str, own: &[Kind]) -> Option<&'a str> {
+    tokenize(text)
+        .into_iter()
+        .map(|t| (t.kind, &text[t.start..t.end]))
+        .find(|&(kind, w)| match kind {
+            Kind::Text => branch_lookalike(w) && !own.contains(&Kind::Branch),
+            _ => !own.contains(&kind),
+        })
+        .map(|(_, w)| w)
+}
+
 /// The fix for a row whose `branch:` word is not a branch name.
 pub fn bad_branch_problem(b: &str, id: u64, cmd: &str, file: &str) -> String {
     format!(
@@ -644,8 +658,15 @@ impl Doc {
     }
 
     /// Shorten task `id`'s line to a title, moving the rest to the top of its
-    /// body. Returns whether anything changed.
-    pub fn split_title(&mut self, id: u64, max: usize) -> Res<bool> {
+    /// body. Returns whether anything changed. A title that would end in a word
+    /// the row then reads as a field is refused, in the words `refusal` gives
+    /// for the row's state and that word.
+    pub fn split_title(
+        &mut self,
+        id: u64,
+        max: usize,
+        refusal: impl Fn(State, &str) -> String,
+    ) -> Res<bool> {
         let Some((at, _)) = self.block(id) else {
             bail!("no task #{id}")
         };
@@ -657,6 +678,16 @@ impl Doc {
         let Some((title, rest)) = split_title(&t.text, max) else {
             return Ok(false);
         };
+        let rest_of_line = head(&self.lines[at]).map_or("", |(_, _, r)| r);
+        let own: Vec<Kind> = tokenize(rest_of_line)
+            .iter()
+            .map(|t| t.kind)
+            .filter(|k| *k != Kind::Text)
+            .collect();
+        // The cut drops punctuation, as in `add`: prose can become a field.
+        if let Some(w) = field_word(&title, &own) {
+            return Err(refusal(t.state, w));
+        }
         self.lines[at] = set_text(&self.lines[at], &title);
         let body = body_lines(&rest, 100);
         self.lines.splice(at + 1..at + 1, body);
