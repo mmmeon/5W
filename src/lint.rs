@@ -1328,22 +1328,23 @@ fn words(t: &Task) -> Vec<String> {
 
 /// Whether `n` says what `o` does, word for word, however it is broken into title
 /// and body. `5w split` drops the `;`, `:` or `,` it cuts a title at
-/// (`queue::split_title`), so the last word of `n`'s title may lack the one `o` has.
+/// (`queue::split_title`): the one after `n`'s title, where `o`'s went on.
 fn reflowed(o: &Task, n: &Task) -> bool {
     let (was, is) = (words(o), words(n));
-    let title = |t: &Task| {
-        words(&Task {
-            body: Vec::new(),
-            ..t.clone()
-        })
-        .len()
-    };
-    // Only where text was moved out of the title: nothing else is a cut.
-    let cut = (title(n) < title(o)).then(|| title(n).wrapping_sub(1));
-    was.len() == is.len()
-        && was.iter().zip(&is).enumerate().all(|(i, (a, b))| {
-            a == b || (Some(i) == cut && a.strip_suffix([';', ':', ',']) == Some(b.as_str()))
-        })
+    if was == is {
+        return true;
+    }
+    let cut = [";", ":", ","].into_iter().find(|p| {
+        o.text
+            .strip_prefix(&n.text)
+            .and_then(|r| r.strip_prefix(p))
+            .is_some_and(|r| r.starts_with(' '))
+    });
+    cut.is_some_and(|p| {
+        let mut cut_at = n.clone();
+        cut_at.text.push_str(p);
+        was == words(&cut_at)
+    })
 }
 
 /// Every field of a row, as one comparable value.
