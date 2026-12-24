@@ -222,12 +222,22 @@ pub fn hardened() -> Option<PathBuf> {
 /// it names that admit nothing, with why.
 struct Listed {
     admitted: Vec<PathBuf>,
-    /// An entry inside another's territory: the git directory it would
-    /// admit, the entry as written, and the outer entry's root.
-    inner: Vec<(PathBuf, PathBuf, PathBuf)>,
+    inner: Vec<Inner>,
     /// An entry both a checkout and a git directory: its real root, the
     /// entry as written.
     ambiguous: Vec<(PathBuf, PathBuf)>,
+}
+
+/// An entry inside another's territory.
+struct Inner {
+    /// The git directory it would admit.
+    g: PathBuf,
+    /// The entry as written.
+    entry: PathBuf,
+    /// The outer entry's root as written: what the owner listed.
+    outer: PathBuf,
+    /// The outer entry's real root, or its written one where nothing is there.
+    outer_root: PathBuf,
 }
 
 /// One line of the allowlist, read.
@@ -264,16 +274,21 @@ struct Entry {
 /// broken, on every run. `doctor` names an entry under the current
 /// repository's configured root instead (`inner_entry_notes`).
 ///
-/// The invariant: whether an entry is inner depends only on the allowlist's
-/// text, the real paths of the entries' roots (the owner's directories), the
-/// environment, and files under a listed `.git` — never on what the caller can
-/// write. Every entry claims its territory whether or not it admits anything
-/// (one the caller made ambiguous, or one that does not exist, still does,
-/// from its written path); an inner entry's real path, which the caller can
-/// change by swapping a directory for a symlink, only ever adds to what makes
-/// it inner, its written path deciding as well; and worktree records are read
-/// only from a `.git` that is a real directory (`<root>/worktrees` only in a
-/// root that holds no `.git`: a bare repository's, all of it the owner's).
+/// Whether an entry is inner depends on the allowlist's text, the real paths
+/// of the entries' roots, the environment, and files under a listed `.git`.
+/// Every entry claims its territory whether or not it admits anything (one
+/// the caller made ambiguous, or one that does not exist, still does, from
+/// its written path). An inner entry is reached through directories the caller
+/// writes, so where its real path leads, and the worktree records there, can
+/// be the caller's choice: swapped for a symlink it can have other entries
+/// refused. It keeps those claims all the same, since a symlink of the
+/// owner's looks alike, and dropping what that one leads to would admit
+/// entries inside it. The other way round, a claim the caller can take away
+/// (a real path moved off, an inner entry's records) can admit an entry that
+/// only it made inner; an entry's written path decides without them. Records
+/// are read only from a `.git` that is a real directory (`<root>/worktrees`
+/// only in a root that holds no `.git`: a bare repository's, all of it the
+/// owner's).
 /// No process runs: all of it is read from the filesystem.
 fn listed(file: &Path) -> Res<Listed> {
     let text = std::fs::read_to_string(file)
@@ -339,11 +354,12 @@ fn listed(file: &Path) -> Res<Listed> {
             .zip(&terr)
             .find(|(o, t)| !same(o, e) && t.iter().any(|t| under(e, t)))
         {
-            Some((o, _)) => out.inner.push((
-                g.clone(),
-                e.entry.clone(),
-                o.root.clone().unwrap_or(o.written.clone()),
-            )),
+            Some((o, _)) => out.inner.push(Inner {
+                g: g.clone(),
+                entry: e.entry.clone(),
+                outer: o.written.clone(),
+                outer_root: o.root.clone().unwrap_or(o.written.clone()),
+            }),
             None => out.admitted.push(g.clone()),
         }
     }
@@ -361,8 +377,15 @@ fn under(e: &Entry, t: &Path) -> bool {
     e.written.starts_with(t) || e.root.as_ref().is_some_and(|r| r.starts_with(t))
 }
 
+/// The default worktree root of a checkout at `root`: `../<repo>-wt`.
+fn default_wt_root(root: &Path) -> Option<PathBuf> {
+    let mut n = root.file_name()?.to_os_string();
+    n.push("-wt");
+    Some(root.parent()?.join(n))
+}
+
 /// An entry's territory (`listed`): where whoever writes the checkout and its
-/// worktrees writes. Read from the owner's paths, the environment and a listed
+/// worktrees writes. Read from the entry's paths, the environment and a listed
 /// `.git` only.
 fn territory(e: &Entry) -> Vec<PathBuf> {
     let base = e.root.clone().unwrap_or(e.written.clone());
@@ -374,11 +397,7 @@ fn territory(e: &Entry) -> Vec<PathBuf> {
         {
             roots.push(lexical(&r.join(v)));
         }
-        if let (Some(parent), Some(name)) = (r.parent(), r.file_name()) {
-            let mut n = name.to_os_string();
-            n.push("-wt");
-            roots.push(parent.join(n));
-        }
+        roots.extend(default_wt_root(r));
     }
     for r in roots {
         if let Ok(real) = std::fs::canonicalize(&r) {
@@ -389,7 +408,7 @@ fn territory(e: &Entry) -> Vec<PathBuf> {
     let dotgit = base.join(".git");
     let records = match dotgit.symlink_metadata() {
         Ok(m) if m.is_dir() => dotgit,
-        Err(_) if is_git_dir(&base) => base.clone(),
+        Err(_) if is_git_dir(&base) => base,
         _ => return t,
     };
     for w in std::fs::read_dir(records.join("worktrees"))
@@ -397,12 +416,10 @@ fn territory(e: &Entry) -> Vec<PathBuf> {
         .flatten()
         .flatten()
     {
-        let Ok(link) = std::fs::read_to_string(w.path().join("gitdir")) else {
-            continue;
-        };
-        let link = lexical(&w.path().join(link.trim_end_matches(['\n', '\r'])));
-        if let Some(top) = link.parent() {
-            t.push(top.to_path_buf());
+        if let Some(top) =
+            linked(&w.path(), "gitdir").and_then(|l| Some(lexical(&l).parent()?.into()))
+        {
+            t.push(top);
         }
     }
     t
@@ -453,11 +470,11 @@ pub fn inner_entry_notes(wt_root: &Path) -> Vec<String> {
     let mut notes: Vec<String> = l
         .inner
         .iter()
-        .filter(|(_, _, outer)| here(outer))
-        .map(|(_, entry, _)| {
+        .filter(|i| here(&i.outer_root))
+        .map(|i| {
             format!(
                 "{} in {} lies inside this checkout, its worktrees or its worktree root, which the caller writes, so it admits nothing; move that repository out of here",
-                shown(entry),
+                shown(&i.entry),
                 shown(&file)
             )
         })
@@ -501,6 +518,13 @@ fn gitfile(p: &Path) -> Res<Option<String>> {
         .map(|p| p.trim_end_matches(['\n', '\r']).to_string()))
 }
 
+/// The path a linked worktree's git directory `gd` keeps in its file `name`
+/// (`gitdir`, `commondir`): absolute, or relative to `gd`.
+fn linked(gd: &Path, name: &str) -> Option<PathBuf> {
+    let s = std::fs::read_to_string(gd.join(name)).ok()?;
+    Some(gd.join(s.trim_end_matches(['\n', '\r'])))
+}
+
 /// Whether `d` looks like a git directory to git: `HEAD`, `objects`, `refs`.
 fn is_git_dir(d: &Path) -> bool {
     d.join("HEAD").is_file() && d.join("objects").is_dir() && d.join("refs").is_dir()
@@ -514,8 +538,7 @@ fn listed_common(gd: &Path, listed: &[PathBuf]) -> Option<PathBuf> {
     if gd.parent()?.file_name()? != "worktrees" || !listed.iter().any(|l| l == common) {
         return None;
     }
-    let named = std::fs::read_to_string(gd.join("commondir")).ok()?;
-    let named = gd.join(named.trim_end_matches(['\n', '\r']));
+    let named = linked(gd, "commondir")?;
     (std::fs::canonicalize(named).ok()?.as_path() == common).then(|| common.to_path_buf())
 }
 
@@ -552,7 +575,7 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
         if let Some(why) = both(g) {
             return why;
         }
-        if let Some((_, entry, outer)) = inner.iter().find(|(ig, _, _)| ig == g) {
+        if let Some(Inner { entry, outer, .. }) = inner.iter().find(|i| i.g == *g) {
             return format!(
                 "{} is in {} but lies inside {}, a listed repository's checkout or worktrees, which the caller writes; it admits nothing: the owner moves it out",
                 shown(entry),
@@ -587,7 +610,13 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
             Ok(m) if m.is_file() => {
                 let named = gitfile(&dotgit)?
                     .map(|p| d.join(p))
-                    .ok_or_else(|| format!("{} is not a gitfile", shown(&dotgit)))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{} is not a gitfile (no `gitdir: ` at its start); 5w does not run here while {} exists: remove it, or in a worktree run `git worktree repair` from its repository's checkout",
+                            shown(&dotgit),
+                            shown(file)
+                        )
+                    })?;
                 let gd = std::fs::canonicalize(&named).ok();
                 let Some((gd, common)) =
                     gd.and_then(|gd| listed_common(&gd, &listed).map(|c| (gd, c)))
@@ -599,10 +628,7 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
                         shown(file)
                     ));
                 };
-                let back = std::fs::read_to_string(gd.join("gitdir"))
-                    .ok()
-                    .map(|s| gd.join(s.trim_end_matches(['\n', '\r'])))
-                    .and_then(|p| std::fs::canonicalize(p).ok());
+                let back = linked(&gd, "gitdir").and_then(|p| std::fs::canonicalize(p).ok());
                 if back.as_ref() != Some(&dotgit) {
                     return Err(format!(
                         "{} does not name {} back; `git worktree repair` if you moved it",
@@ -670,6 +696,9 @@ fn discover_listed(file: &Path) -> Result<Ctx, String> {
                 shown(file)
             ));
         }
+        // Any git call, one that only reads config too, waits on a FIFO at
+        // HEAD.
+        planted_in(&common, false)?;
         // Admitted: from here git may read its config.
         let get = |key: &str, bool: bool| {
             let mut c = git_cmd();
@@ -754,12 +783,11 @@ fn read_trees(c: &Ctx) -> Vec<Tree> {
     };
     for e in rd.flatten() {
         let gd = e.path();
-        let Ok(link) = std::fs::read_to_string(gd.join("gitdir")) else {
-            continue;
-        };
         // Absolute, or relative to the worktree's git directory
         // (`worktree.useRelativePaths`); it names the worktree's `.git`.
-        let link = lexical(&gd.join(link.trim_end_matches(['\n', '\r'])));
+        let Some(link) = linked(&gd, "gitdir").map(|l| lexical(&l)) else {
+            continue;
+        };
         let Some(top) = link.parent().map(Path::to_path_buf) else {
             continue;
         };
@@ -934,6 +962,17 @@ fn raw_bytes(
 fn git_cmd() -> Command {
     let mut c = Command::new("git");
     c.args(["-c", "submodule.recurse=false"]);
+    // A directory `rr-cache` turns rerere on by itself, and a rebase that
+    // conflicts then writes the conflict, the caller's text, to files in it
+    // whose names the caller can work out and plant links at.
+    if hardened().is_some() {
+        c.args(["-c", "rerere.enabled=false"]);
+        // A rebase or merge starts maintenance, in the background: it rewrites
+        // files among the packs, through a link there, after 5w has looked.
+        c.args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"]);
+        // `log` reads `.mailmap` at the top of the checkout, a FIFO included.
+        c.args(["-c", "log.mailmap=false"]);
+    }
     for dir in safe_directories() {
         let mut v = std::ffi::OsString::from("safe.directory=");
         v.push(dir);
@@ -989,6 +1028,7 @@ fn raw_at(
     env: &[(&str, &str)],
     input: Option<&[u8]>,
 ) -> Res<(bool, Vec<u8>, String)> {
+    planted(writes(args))?;
     let mut c = command_at(at, args, env);
     c.stdin(if input.is_some() {
         Stdio::piped()
@@ -1059,6 +1099,11 @@ fn command_at(at: &Loc, args: &[&str], env: &[(&str, &str)]) -> Command {
     // before anything runs; `lint --staged` hands GIT_INDEX_FILE back explicitly.
     for k in SCOPE {
         c.env_remove(k);
+    }
+    // `status` and `diff` otherwise rewrite the index to refresh it, through a
+    // link planted there: a write `writes` does not count.
+    if hardened().is_some() {
+        c.env("GIT_OPTIONAL_LOCKS", "0");
     }
     // A pre-receive hook reads the pushed objects from git's quarantine, which
     // git names in these two; outside one they are cleared like the rest.
@@ -1299,7 +1344,13 @@ pub fn check_env() -> Res<()> {
 /// The index `lint --staged` reads: the one the caller names, which during
 /// `git commit -a` or `git commit <path>` is git's temporary index of what is
 /// being committed.
+///
+/// None once `5w commit` runs that check itself (`Shut::every_call`): what it
+/// commits is the worktree's own index, whatever its caller's environment names.
 pub fn caller_index() -> Option<String> {
+    if EVERY_CALL.get().is_some() {
+        return None;
+    }
     std::env::var("GIT_INDEX_FILE")
         .ok()
         .filter(|s| !s.is_empty())
@@ -2041,6 +2092,20 @@ pub fn config_matching(dir: &Path, pattern: &str) -> Option<String> {
     )
 }
 
+/// The same, of this repository's own config alone.
+pub fn config_matching_local(dir: &Path, pattern: &str) -> Option<String> {
+    opt(
+        dir,
+        &[
+            "config",
+            "--local",
+            "--get-regexp",
+            "--end-of-options",
+            pattern,
+        ],
+    )
+}
+
 /// Set a config key in this repository.
 pub fn config_set(dir: &Path, key: &str, value: &str) -> Res<()> {
     git(dir, &["config", "--end-of-options", key, value]).map(|_| ())
@@ -2559,7 +2624,8 @@ fn kept_git_dir(git_dir: &Path, names: &[(Vec<u8>, Vec<u8>)], path: &[u8]) -> Op
 /// directory git keeps for it. A merge meeting the submodule looks inside it
 /// through that `.git`, which whoever writes the checkout can point at a
 /// repository of theirs (whose config git then reads); one that names the kept
-/// directory leads where only git writes.
+/// directory leads where only git writes, while the caller cannot write the
+/// worktree's own git directory (README, the allowlist).
 fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
     use std::os::unix::ffi::OsStrExt;
     let Some(top) = &at.work_tree else {
@@ -3154,8 +3220,11 @@ pub fn tree_of(dir: &Path, rev: &str) -> Res<String> {
 }
 
 /// Move `name` to `new`, but only while it still points at `old`; `reason` goes
-/// in the reflog. An empty `old` asks for a ref that does not exist yet.
+/// in the reflog; hardened, a fixed word does, as `reason` can hold a caller's
+/// text and a reflog swapped for a link after `planted` looked would carry it
+/// outside. An empty `old` asks for a ref that does not exist yet.
 pub fn update_ref(dir: &Path, name: &str, new: &str, old: &str, reason: &str) -> Res<()> {
+    let reason = if hardened().is_some() { "5w" } else { reason };
     git(
         dir,
         &[
@@ -3191,7 +3260,8 @@ pub fn review_refs(dir: &Path) -> Res<String> {
 }
 
 /// One review ref's commits, oldest first, in the shape `review_refs` returns
-/// without the name: `sha NUL unix-time NUL message \x01`. Each of `not` is
+/// without the name and with the parents: `sha NUL parents NUL unix-time NUL
+/// message \x01`. Each of `not` is
 /// excluded: the trunk, because a chain's first event is parented on the commit
 /// it submitted and a first-parent walk would otherwise run down the branch, and
 /// the task's log ref, because the rounds it holds are over.
@@ -3200,7 +3270,7 @@ pub fn review_log(dir: &Path, name: &str, not: &[&str]) -> Res<String> {
         "log",
         "--reverse",
         "--first-parent",
-        "--format=%H%x00%ct%x00%B%x01",
+        "--format=%H%x00%P%x00%ct%x00%B%x01",
         "--end-of-options",
         name,
     ];
@@ -3210,22 +3280,36 @@ pub fn review_log(dir: &Path, name: &str, not: &[&str]) -> Res<String> {
     git(dir, &args)
 }
 
-/// Every review event in the repository, oldest first, in `review_log`'s shape:
-/// one walk of both namespaces rather than one git call per task.
-pub fn review_events(dir: &Path, trunk: &str) -> Res<String> {
+/// The commit each review ref, live and finished, points at: a line each,
+/// `refname sha`, then for a tag the commit it names.
+pub fn review_tips(dir: &Path) -> Res<String> {
     git(
         dir,
         &[
-            "log",
-            "--reverse",
-            "--first-parent",
-            "--format=%H%x00%ct%x00%B%x01",
-            "--glob=refs/5w/review/",
-            "--glob=refs/5w/log/",
-            "--end-of-options",
-            &format!("^{trunk}"),
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(*objectname)",
+            "refs/5w/log/",
+            "refs/5w/review/",
         ],
     )
+}
+
+/// Every commit on a review ref in the repository, in `review_log`'s shape: one
+/// walk of both namespaces rather than one git call per task. `not`, the trunk
+/// where there is one, is excluded.
+pub fn review_events(dir: &Path, not: Option<&str>) -> Res<String> {
+    let not = not.map(|n| format!("^{n}"));
+    let mut args = vec![
+        "log",
+        "--reverse",
+        "--first-parent",
+        "--format=%H%x00%P%x00%ct%x00%B%x01",
+        "--glob=refs/5w/review/",
+        "--glob=refs/5w/log/",
+        "--end-of-options",
+    ];
+    args.extend(not.as_deref());
+    git(dir, &args)
 }
 
 /// Drop `name`, but only while it still points at `old`.
@@ -3438,9 +3522,10 @@ pub fn head_ref(dir: &Path) -> Option<String> {
     opt(dir, &["symbolic-ref", "-q", "HEAD"])
 }
 
-/// Whether this repository has no worktree of its own.
-pub fn is_bare(dir: &Path) -> Option<String> {
-    opt(dir, &["rev-parse", "--is-bare-repository"])
+/// Whether this repository has no main work tree: the repository, found once for
+/// the run (`discover`). Asked in a linked worktree of a bare one, git says no.
+pub fn is_bare() -> Res<bool> {
+    Ok(ctx()?.bare)
 }
 
 /// The first-parent line of `commit` that touched `path`, newest first.
@@ -3838,6 +3923,7 @@ pub fn staged_z(dir: &Path, shut: &Shut) -> Res<Vec<u8>> {
 pub fn hash_file(dir: &Path, shut: &Shut, file: std::fs::File) -> Res<String> {
     let at = locate(dir)?;
     let args = ["hash-object", "-w", "--stdin", "--no-filters"];
+    planted(true)?;
     let mut c = command_at(&at, &shut.with(&args), &[]);
     c.stdin(Stdio::from(file));
     let (ok, out, err) = run_at(&at, c, None)?;
@@ -3913,6 +3999,155 @@ pub fn move_branch(
     .map(|_| ())
 }
 
+/// Whether git run with `args` writes a ref, a reflog, an object or the index.
+/// The subcommand is what follows the leading options; one not known to only
+/// read counts as a write.
+fn writes(args: &[&str]) -> bool {
+    let mut it = args.iter();
+    let sub = loop {
+        match it.next() {
+            Some(&"-c") => {
+                it.next();
+            }
+            Some(a) if a.starts_with('-') => {}
+            Some(a) => break *a,
+            None => return false,
+        }
+    };
+    match sub {
+        "hash-object" => args.contains(&"-w"),
+        "worktree" => it.next() != Some(&"list"),
+        "config" | "rev-parse" | "log" | "rev-list" | "cat-file" | "ls-files" | "diff"
+        | "symbolic-ref" | "status" | "merge-base" | "show" | "for-each-ref" | "ls-tree"
+        | "check-ref-format" | "show-ref" | "remote" | "diff-tree" | "diff-index"
+        | "check-ignore" | "check-attr" | "patch-id" | "var" | "version" | "submodule" => false,
+        _ => true,
+    }
+}
+
+/// Hardened, before each call that writes: refuse a symlink a caller planted
+/// where git writes (`planted_in`). A FIFO is looked for once, before the first
+/// git call of all (`discover_listed`), and here again.
+fn planted(write: bool) -> Res<()> {
+    if !write || hardened().is_none() {
+        return Ok(());
+    }
+    planted_in(&ctx()?.common, true)
+}
+
+/// The same, asked by a command before it changes anything itself, so that it
+/// is not refused halfway at its first git write.
+pub fn refuse_planted() -> Res<()> {
+    planted(true)
+}
+
+/// Refuse what a caller planted in the common git directory: a sandbox leaves
+/// it writable but for `config`, `hooks` and `worktrees`. A FIFO directly in
+/// it, or anything but a file or directory under `refs`, `logs`, `reftable`,
+/// `info`, `objects/info` or a rebase's own state, or as the index over all
+/// packs: git waits on one forever.
+/// So is a link to such a thing, or to a directory in place of a walked one,
+/// where one could be. With `write`, a symlink
+/// at any of those too, or as the object store or directly in it: git follows
+/// it and writes outside the repository, a commit message of the caller's
+/// included (`MERGE_MSG`). Every entry directly in the directory is asked of,
+/// not a list of names, as git and 5w keep more files there than a list would
+/// hold; but for the protected ones, which a sandbox may mount a stub or
+/// `/dev/null` over, `lfs` and `rr-cache`, which git does not write (rerere is
+/// off, `git_cmd`) and some link elsewhere on purpose, and Emacs's lock links
+/// (`.#<name>`). A directory that cannot be listed is refused: git
+/// passes through one it can only search. Check-then-use, as
+/// `refuse_linked_ref`.
+fn planted_in(common: &Path, write: bool) -> Res<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let cannot = |p: &Path, e: std::io::Error| {
+        format!(
+            "{}: {e}; 5w looks through it for symlinks before git runs — make it readable, then run again",
+            esc_path(p)
+        )
+    };
+    let list = |p: &Path| -> Res<Vec<PathBuf>> {
+        let mut all = Vec::new();
+        match std::fs::read_dir(p) {
+            Err(e) if gone(&e) => {}
+            Err(e) => return Err(cannot(p, e)),
+            Ok(dir) => {
+                for e in dir {
+                    all.push(e.map_err(|e| cannot(p, e))?.path());
+                }
+            }
+        }
+        Ok(all)
+    };
+    let mut todo: Vec<(PathBuf, bool)> = list(common)?
+        .into_iter()
+        .filter(|p| {
+            let n = p.file_name().unwrap_or_default();
+            !n.as_encoded_bytes().starts_with(b".#")
+                && ![
+                    "config",
+                    "config.lock",
+                    "config.worktree",
+                    "hooks",
+                    "worktrees",
+                    "lfs",
+                    "rr-cache",
+                ]
+                .iter()
+                .any(|k| n == *k)
+        })
+        .map(|p| (p, true))
+        .collect();
+    for p in ["info", "pack/multi-pack-index", "pack/multi-pack-index.d"] {
+        todo.push((common.join("objects").join(p), false));
+    }
+    while let Some((p, top)) = todo.pop() {
+        // Gone since it was listed: another git run took its lock back.
+        let t = match p.symlink_metadata() {
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(cannot(&p, e)),
+            Ok(m) => m.file_type(),
+        };
+        let walked = !top
+            || [
+                "refs",
+                "logs",
+                "reftable",
+                "info",
+                "rebase-merge",
+                "rebase-apply",
+                "sequencer",
+            ]
+            .iter()
+            .any(|k| p == common.join(k));
+        if t.is_symlink() {
+            // A read passes a link to a file, or to nothing.
+            let to = p.metadata().map(|m| m.file_type());
+            if write || to.is_ok_and(|t| !t.is_file() && (walked || !t.is_dir())) {
+                return Err(format!(
+                    "{} is a symlink; 5w lets git write in the git directory only through real files and directories — remove the link (if you put it there, put what it points at in its place), then run again",
+                    esc_path(&p)
+                ));
+            }
+        } else if t.is_dir() {
+            if walked {
+                todo.extend(list(&p)?.into_iter().map(|p| (p, false)));
+            }
+        // Directly in it a socket is git's own (`fsmonitor--daemon.ipc`).
+        } else if t.is_fifo() || (!top && !t.is_file()) {
+            return Err(format!(
+                "{} is not a regular file (a FIFO, socket or device); remove it, then run again",
+                esc_path(&p)
+            ));
+        }
+    }
+    if write {
+        refuse_linked_objects(common)?;
+    }
+    Ok(())
+}
+
 /// Refuse a symlink anywhere on the way to the ref `name` (`refs/heads/x`)
 /// under the common git directory `common`, or to its reflog
 /// (`logs/refs/heads/x`), the leaf included: git writes both through any
@@ -3922,7 +4157,8 @@ pub fn move_branch(
 /// too: git would wait on a FIFO forever, with the caller's entries staged. A
 /// missing component ends the walk (git creates it as a directory). Checked
 /// before git writes, so a link put there between the check and the write is
-/// not seen: the README's *Committing from a sandbox* says so. For every ref 5w writes for a caller (#207).
+/// not seen: the README's *Committing from a sandbox* says so. `planted` asks
+/// the same of every ref, before any git call that writes one.
 pub fn refuse_linked_ref(common: &Path, name: &str) -> Res<()> {
     for rel in [name.to_string(), format!("logs/{name}")] {
         let leaf = Path::new(&rel).components().count().saturating_sub(1);
@@ -3935,7 +4171,7 @@ pub fn refuse_linked_ref(common: &Path, name: &str) -> Res<()> {
             match at.symlink_metadata() {
                 Ok(m) if m.file_type().is_symlink() => {
                     return Err(format!(
-                        "{} is a symlink; 5w writes a ref and its reflog only through real directories — replace the link with what it points at, then run again",
+                        "{} is a symlink; 5w writes a ref and its reflog only through real directories — remove the link (if you put it there, put what it points at in its place), then run again",
                         esc_path(&at)
                     ));
                 }
@@ -3962,7 +4198,7 @@ pub fn refuse_linked_objects(common: &Path) -> Res<()> {
     let objects = common.join("objects");
     let link = |p: &Path| {
         format!(
-            "{} is a symlink; 5w writes objects only through real directories — replace the link with what it points at, then run again",
+            "{} is a symlink; 5w writes objects only through real directories — remove the link (if you put it there, put what it points at in its place), then run again",
             esc_path(p)
         )
     };
@@ -4010,7 +4246,21 @@ mod tests {
     use super::busy;
     use super::esc_text;
     use super::unrecordable;
+    use super::writes;
     use std::path::Path;
+    #[test]
+    fn a_git_call_that_writes_is_told_past_its_options() {
+        assert!(writes(&["update-ref", "-d", "x"]));
+        assert!(writes(&[
+            "-c",
+            "status=log",
+            "--literal-pathspecs",
+            "commit"
+        ]));
+        assert!(writes(&["hash-object", "-w"]) && !writes(&["hash-object", "--stdin"]));
+        assert!(writes(&["worktree", "add"]) && !writes(&["worktree", "list"]));
+        assert!(!writes(&["-c", "update-ref=x", "status"]) && writes(&["unheard-of"]));
+    }
     #[test]
     fn a_busy_worktree_is_named_in_one_line() {
         let raw =
