@@ -142,6 +142,7 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   From the review of #231, 2026-12-24, by reading; on main before it. all_logs() in src/review.rs gives an empty map (or, for the second read of #231, the short one) when a git call fails, and rejected_and_moved() in src/ship.rs then sees no rejection. With require_task off, ship goes on as "no task references"; with it on, ship refuses anyway. The other readers fail closed: submit, reject, accept --by-rule and lint.
   Fix: all_logs returns Res; ship refuses on an error, naming the ref it could not read; audit keeps going and says so.
   Acceptance: a test with a review ref whose commit object is missing; the ship is refused, the trunk unchanged; fails without the fix.
+  More from the last review of #231 (d12987f), by reading, both needing a rewritten history: a submit with one parent whose parent is an event on the trunk hides the rounds below it, as nothing marks the chain cut (walk drops next when lone is set); and the second read replaces both chains of a task, so its log chain is read without the trunk left out too, where a forged message below a rewritten opener could count in all_logs only.
 - [ ] #241 Leftovers of a checkout that is behind: archive can put a row in DONE.md twice @queue !2 needs:230 from:#230
   and the fix for a staged hand row does not apply
   From the last review of #230 (3e69982), 2026-12-24. No row is lost in any of these.
