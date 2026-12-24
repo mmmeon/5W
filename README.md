@@ -1509,7 +1509,7 @@ which runs git inside each submodule wherever that `.git` points; a submodule wh
 `.git` directory inside the worktree is not read at all. Otherwise it refuses in one line naming the submodule, with the links
 still in place; `wt prune` instead lists such a worktree as kept, naming the submodule, and removes
 the rest. `--force` discards both the files and those commits (they stay in the object store
-until git prunes them, but nothing names them), but never a history kept in a `.git` directory
+until git prunes them, but nothing names them), but never a checked-out submodule's history kept in a `.git` directory
 inside the worktree, which may exist nowhere else: that refusal, at any depth, says what to do. It
 prints no command, because a path in a checkout is chosen by whoever wrote it and shell text built
 from one is how a message becomes an attack; the owner acts by hand, after checking with `ls -ld`
@@ -1530,7 +1530,15 @@ digits and `._+,@=:/-` becomes `\xNN` (control characters, shell-special charact
 bidirectional and zero-width characters), which stays inert if pasted into a shell. A directory
 with files in it where a submodule is not checked out (git's status does not look there) refuses a
 plain `wt rm`, `wt prune` and `ship` too, since removing the worktree would delete them; `--force`
-discards them like any uncommitted file.
+discards them like any uncommitted file. A repository nested in a worktree that git ignores — an
+embedded clone, a former submodule dropped from the index whose `.git` stayed — is found without git
+run inside it, and plain `wt rm`, `wt prune` and `ship` refuse, naming it and its way out: move it out
+of the worktree; or, for a former submodule whose commits git keeps in the worktree's own git
+directory, or elsewhere in the worktree, push them first, as they go with it; or, for a linked
+worktree, `git worktree move`. `wt rm --force` and `ship --discard-ignored` discard it with its commits, as they do any
+ignored file, and one in a `worktrees.disposable` directory is not asked about. Not found: a `.git`
+beside files the worktree tracks, a repository inside a submodule, one git cannot read, and, by
+`wt rm`, a bare one (`ship` and `wt prune` refuse its files as ignored). A gitfile over 1 MB, which git does not read, is refused unread before a rebase.
 Git's own status in a worktree is never asked to look inside a submodule either (it would run git wherever that `.git` points):
 `submit` and `ship` read each one as above, and refuse while one has uncommitted or untracked
 files, before anything lands — except one the repository asks git to ignore (`submodule.<name>.ignore`

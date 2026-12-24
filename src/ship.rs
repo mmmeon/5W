@@ -494,6 +494,14 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         // Removing the worktree deletes its gitignored files too: an extraction's
         // output, a local database. Name them while refusing is still free.
         let doomed = ignored_files(repo, w)?;
+        let nested = embedded_repos(repo, w)?;
+        if !nested.is_empty() && !discard_ignored {
+            let (list, them) = say_embedded(&nested);
+            bail!(
+                "removing {} would delete the {list}; or --discard-ignored to discard {them}",
+                git::esc_path(w)
+            );
+        }
         if !doomed.is_empty() && !discard_ignored {
             let more = if doomed.len() > 5 {
                 format!(" (+{} more)", doomed.len() - 5)
@@ -860,7 +868,7 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
 
     // --- landed. Now tidy: the worktree, then the branch. ---------------------------------
     if branch_wt.is_some()
-        && let Err(e) = wt::remove(repo, &branch, false)
+        && let Err(e) = wt::remove(repo, &branch, false, discard_ignored)
     {
         bail!(
             "{branch} landed on {trunk}, but its worktree could not be removed ({e}); `{} rm {}` then `{}`",
@@ -997,6 +1005,37 @@ fn in_disposable(entry: &str, path: &str) -> bool {
     } else {
         dirs.any(|d| d == entry)
     }
+}
+
+/// `embedded_repos` in a refusal, five of them at most: `embedded repository a/
+/// (...)`, and `it` or `them`.
+pub fn say_embedded(repos: &[String]) -> (String, &'static str) {
+    let (noun, them) = match repos.len() {
+        1 => ("repository", "it"),
+        _ => ("repositories", "them"),
+    };
+    let more = match repos.len().saturating_sub(5) {
+        0 => String::new(),
+        n => format!(" (+{n} more)"),
+    };
+    let shown = repos[..repos.len().min(5)].join(", ");
+    (format!("embedded {noun} {shown}{more}"), them)
+}
+
+/// Repositories nested in a worktree, untracked or gitignored (an embedded
+/// repository, a former submodule git no longer tracks), each as its printable
+/// name and what keeps it (`git::embedded_way_out`): removing the worktree deletes
+/// their history too. Not those under a `worktrees.disposable` name, as
+/// `ignored_files`.
+pub fn embedded_repos(repo: &Repo, w: &std::path::Path) -> Res<Vec<String>> {
+    Ok(git::embedded_repos(w)?
+        .into_iter()
+        .filter(|f| {
+            let f = String::from_utf8_lossy(f);
+            !repo.cfg.disposable.iter().any(|d| in_disposable(d, &f))
+        })
+        .map(|f| format!("{} ({})", git::esc_bytes(&f), git::embedded_way_out(w, &f)))
+        .collect())
 }
 
 /// How `verify_reviewed` runs: `force` notes what it would otherwise refuse,

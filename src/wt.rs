@@ -98,7 +98,7 @@ fn dispatch(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
                     _ => bail!("{usage}"),
                 }
             }
-            remove(repo, branch.ok_or(usage)?, force)
+            remove(repo, branch.ok_or(usage)?, force, force)
         }
         "reparent" => match rest {
             [b, p] if !b.starts_with("--") && !p.starts_with("--") => reparent(repo, b, p),
@@ -882,6 +882,13 @@ fn worktree_blocker(repo: &Repo, dir: &Path) -> Option<String> {
         Ok(Some((path, why))) => return Some(format!("submodule {path} has {why}")),
         Ok(None) => {}
     }
+    match crate::ship::embedded_repos(repo, dir) {
+        Err(e) => return Some(e),
+        Ok(n) if !n.is_empty() => {
+            return Some(crate::ship::say_embedded(&n).0);
+        }
+        Ok(_) => {}
+    }
     match crate::ship::ignored_files(repo, dir) {
         Err(e) => Some(e),
         Ok(f) if f.is_empty() => None,
@@ -1530,7 +1537,9 @@ pub fn refuse_locked(dir: &Path) -> Res<()> {
     Ok(())
 }
 
-pub fn remove(repo: &Repo, branch: &str, force: bool) -> Res<()> {
+/// Remove `branch`'s worktree. `force` discards what is uncommitted there, and
+/// `discard_ignored` a gitignored repository nested in it, commits and all.
+pub fn remove(repo: &Repo, branch: &str, force: bool, discard_ignored: bool) -> Res<()> {
     if repo.is_perennial(branch) {
         bail!("{branch} is perennial — its worktree is not ours to remove");
     }
@@ -1555,10 +1564,21 @@ pub fn remove(repo: &Repo, branch: &str, force: bool) -> Res<()> {
     refuse_locked(&dir)?;
     if !force && git::dirty(&dir)? {
         bail!(
-            "{} has uncommitted or untracked files; commit or clean them, or `5w wt rm {} --force` to discard them",
-            dir.display(),
-            shell_word(branch)
+            "{} has uncommitted or untracked files; commit or clean them, or {} to discard them",
+            git::esc_path(&dir),
+            force_hint(branch)
         );
+    }
+    if !discard_ignored {
+        let nested = crate::ship::embedded_repos(repo, &dir)?;
+        if !nested.is_empty() {
+            let (list, them) = crate::ship::say_embedded(&nested);
+            bail!(
+                "{} holds the {list}; or {} to discard {them}",
+                git::esc_path(&dir),
+                force_hint(branch)
+            );
+        }
     }
     // Git refuses a worktree holding submodules, so they go first — after a check
     // that nothing is lost with them, and before the links are stripped.

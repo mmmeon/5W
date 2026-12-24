@@ -1972,6 +1972,38 @@ fn submit_honours_a_submodules_ignore_setting() {
     }
 }
 
+/// A submodule's name is bytes: one that is not UTF-8 has its setting read too.
+#[cfg(target_os = "linux")]
+#[test]
+fn submit_honours_the_ignore_setting_of_a_submodule_whose_name_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    for (value, submits) in [("untracked", true), ("none", false)] {
+        let got = submit_with(&format!("subignorebytes{submits}"), &|r, wt| {
+            let gd = r.git(wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+            let kept = Path::new(&gd).join("modules");
+            let named = kept.join(std::ffi::OsStr::from_bytes(b"s\xff"));
+            std::fs::rename(kept.join("sub"), &named).unwrap();
+            let gitfile = [b"gitdir: ", named.as_os_str().as_bytes(), b"\n"].concat();
+            std::fs::write(wt.join("sub/.git"), gitfile).unwrap();
+            let text = std::fs::read_to_string(wt.join(".gitmodules")).unwrap();
+            let (head, rest) = text.split_once("\"sub\"").unwrap();
+            let ignore = format!("{}\n\tignore = {value}\n", rest.trim_end());
+            let text = [head.as_bytes(), b"\"s\xff\"", ignore.as_bytes()].concat();
+            std::fs::write(wt.join(".gitmodules"), text).unwrap();
+            r.git(wt, &["commit", "-qam", "rename"]);
+            std::fs::write(wt.join("sub/build.o"), "x\n").unwrap();
+        });
+        match submits {
+            true => assert!(got.is_ok(), "{got:?}"),
+            false => assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.contains("has uncommitted files in")),
+                "{got:?}"
+            ),
+        }
+    }
+}
+
 #[test]
 fn an_untracked_fifo_in_a_submodule_blocks_nothing() {
     let (r, wt, _) = worktree_with_submodule("subfifo");
@@ -2094,7 +2126,8 @@ fn following_the_advice_never_runs_a_command_the_in_tree_repository_names() {
 }
 
 #[test]
-fn an_embedded_repository_with_no_gitmodules_entry_is_refused_and_the_advice_works() {
+fn an_embedded_repository_with_no_gitmodules_entry_is_refused_and_clearing_it_by_hand_unblocks_wt_rm()
+ {
     let (r, wt, _) = worktree_with_submodule("subembedded");
     let emb = wt.join("emb");
     std::fs::create_dir_all(&emb).unwrap();
@@ -2115,7 +2148,7 @@ fn an_embedded_repository_with_no_gitmodules_entry_is_refused_and_the_advice_wor
 }
 
 #[test]
-fn a_gitfile_with_no_kept_directory_is_named_and_the_advice_works() {
+fn a_gitfile_with_no_kept_directory_is_named_and_clearing_it_by_hand_unblocks_wt_rm() {
     let (r, wt, _) = worktree_with_submodule("gitfilebare");
     let gd = r.git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
     std::fs::remove_dir_all(std::path::Path::new(&gd).join("modules")).unwrap();
@@ -2134,7 +2167,7 @@ fn a_gitfile_with_no_kept_directory_is_named_and_the_advice_works() {
 }
 
 #[test]
-fn a_nested_gitfile_with_no_kept_directory_gets_advice_that_works() {
+fn a_nested_gitfile_with_no_kept_directory_is_named_and_clearing_it_by_hand_unblocks_wt_rm() {
     let (r, wt) = worktree_with_nested("gitfilenested");
     // The commit nobody has goes with the directory the advice empties; the
     // refusal under test is about the unreadable inner submodule.
@@ -3114,4 +3147,241 @@ fn prune_keeps_a_branch_a_stacked_rebase_is_to_update() {
     );
     r.git(&r.main, &["rev-parse", "--verify", "-q", "refs/heads/a/p"]);
     r.git(&b, &["rebase", "--continue"]);
+}
+
+/// A repository nested in `wt` at `rel`, with a commit of its own that exists nowhere else.
+fn embedded_repo(r: &Repo, wt: &std::path::Path, rel: &str) {
+    let d = wt.join(rel);
+    std::fs::create_dir_all(&d).unwrap();
+    r.git(&d, &["init", "-q", "-b", "main"]);
+    r.commit_in(&d, "mine", "local work\n");
+}
+
+/// A worktree `core/thing` that git-ignores `ignore` (committed), so an
+/// embedded repository there is something plain `git status` does not list.
+fn worktree_ignoring(name: &str, ignore: &str) -> (Repo, std::path::PathBuf) {
+    let r = Repo::new(name);
+    r.ok(&r.main, &["wt", "new", "core/thing"]);
+    let wt = r.wt("core/thing");
+    r.commit_in(&wt, ".gitignore", ignore);
+    (r, wt)
+}
+
+#[test]
+fn plain_wt_rm_refuses_an_ignored_embedded_repository_and_force_discards_it() {
+    let (r, wt) = worktree_ignoring("ignemb", "emb/\nvendor/\n");
+    embedded_repo(&r, &wt, "emb");
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(
+        err.contains("emb/") && err.contains("embedded repository") && err.contains("--force"),
+        "{err}"
+    );
+    assert!(!err.trim_end().contains('\n'), "{err}");
+    assert!(wt.join("emb/.git/HEAD").exists(), "deleted: {err}");
+    // Nested below an ignored directory, and a gitfile rather than a directory.
+    let kept = r.root.join("kept-git-dir");
+    std::fs::create_dir_all(wt.join("vendor")).unwrap();
+    r.git(
+        &wt,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            kept.to_str().unwrap(),
+            "vendor/x",
+        ],
+    );
+    assert!(wt.join("vendor/x/.git").is_file());
+    std::fs::remove_dir_all(wt.join("emb")).unwrap();
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(err.contains("vendor/x/"), "{err}");
+    assert!(wt.exists());
+    assert!(err.contains("move it out of the worktree"), "{err}");
+    // Ship and prune refuse it too, naming the repository.
+    r.ok(&r.main, &["add", "thing"]);
+    let ship = r.refuses(&r.main, &["ship", "--force", "core/thing"]);
+    assert!(ship.contains("embedded repository vendor/x/"), "{ship}");
+    r.git(&wt, &["rebase", "-q", "main"]);
+    r.git(&r.main, &["merge", "-q", "--ff-only", "core/thing"]);
+    let out = r.ok(&r.main, &["wt", "prune", "--yes"]);
+    assert!(
+        out.contains("kept") && out.contains("embedded repository vendor/x/"),
+        "{out}"
+    );
+    assert!(wt.exists());
+    // Moved out, it goes; --force stays an explicit discard.
+    std::fs::remove_dir_all(wt.join("vendor/x")).unwrap();
+    std::fs::remove_dir_all(&kept).unwrap();
+    embedded_repo(&r, &wt, "emb");
+    r.ok(&r.main, &["wt", "rm", "core/thing", "--force"]);
+    assert!(!wt.exists());
+}
+
+#[test]
+fn plain_wt_rm_refuses_an_ignored_former_submodule_with_its_history_in_tree() {
+    let (r, wt, _) = in_tree_history("ignsub", true);
+    std::fs::write(wt.join("sub/unpushed"), "x\n").unwrap();
+    r.git(&wt, &["rm", "-q", "--cached", "sub"]);
+    r.commit_in(&wt, ".gitignore", "cache/\nsub/\n");
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(
+        err.contains("embedded repository sub/") && !err.trim_end().contains('\n'),
+        "{err}"
+    );
+    assert!(wt.join("sub/.git/HEAD").exists() && wt.join("sub/unpushed").exists());
+}
+
+#[test]
+fn ship_with_discard_ignored_removes_the_worktree_and_the_repository_embedded_in_it() {
+    let (r, wt) = worktree_ignoring("ignship", "emb/\n");
+    embedded_repo(&r, &wt, "emb");
+    r.ok(&r.main, &["add", "thing"]);
+    let err = r.refuses(&r.main, &["ship", "--force", "core/thing"]);
+    assert!(err.contains("--discard-ignored"), "{err}");
+    r.ok(
+        &r.main,
+        &[
+            "ship",
+            "--force",
+            "--sync",
+            "core/thing",
+            "--discard-ignored",
+        ],
+    );
+    assert!(!wt.exists());
+    assert_eq!(r.git(&r.main, &["branch", "--list", "core/thing"]), "");
+}
+
+/// Moved out, a former submodule whose `.git` is a gitfile leaves its commits
+/// behind, in the git directory that goes with the worktree.
+#[test]
+fn a_former_submodule_kept_in_the_worktrees_git_directory_is_not_to_be_moved_out() {
+    let (r, wt, _) = worktree_with_submodule("ignsubkept");
+    r.commit_in(&wt.join("sub"), "unpushed", "x\n");
+    r.git(&wt, &["rm", "-q", "--cached", "sub"]);
+    r.commit_in(&wt, ".gitignore", "cache/\nsub/\n");
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(
+        err.contains("embedded repository sub/ (its commits are in this worktree's own git")
+            && err.contains("push them")
+            && !err.contains("move it out"),
+        "{err}"
+    );
+    assert!(wt.join("sub/unpushed").exists());
+}
+
+/// So does one whose git directory is elsewhere in the worktree. Each of several
+/// is named with its own way out, five at most.
+#[test]
+fn several_embedded_repositories_are_listed_each_with_its_way_out() {
+    let (r, wt) = worktree_ignoring("ignseveral", "ign/\n");
+    embedded_repo(&r, &wt, "ign/a");
+    let kept = wt.join("ign/kept");
+    r.git(
+        &wt,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            kept.to_str().unwrap(),
+            "ign/x",
+        ],
+    );
+    r.commit_in(&wt.join("ign/x"), "mine", "local work\n");
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(
+        err.contains("embedded repositories ign/a/ (move it out of the worktree), ign/x/ (its")
+            && err.contains("in another directory of this worktree and go with it: push them")
+            && err.contains("to discard them"),
+        "{err}"
+    );
+    for i in 0..5 {
+        embedded_repo(&r, &wt, &format!("ign/b{i}"));
+    }
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(err.contains("(+2 more)"), "{err}");
+}
+
+#[test]
+fn a_linked_worktree_nested_in_a_worktree_is_to_be_moved_with_git() {
+    let (r, wt) = worktree_ignoring("ignlinked", "nested/\n");
+    let at = wt.join("nested/x");
+    r.git(
+        &r.main,
+        &["worktree", "add", "-q", "-b", "s/x", at.to_str().unwrap()],
+    );
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(
+        err.contains("nested/x/ (a linked worktree: `git worktree move`"),
+        "{err}"
+    );
+    assert!(at.join("README").exists());
+}
+
+#[test]
+fn an_embedded_repository_is_named_escaped() {
+    let (r, wt) = worktree_ignoring("ignescaped", "e*/\n");
+    embedded_repo(&r, &wt, "e\u{202e}\x1b[2K'x;y");
+    let err = r.refuses(&r.main, &["wt", "rm", "core/thing"]);
+    assert!(err.contains("embedded repository"), "{err}");
+    assert!(
+        err.chars().all(|c| !c.is_control() || c == '\n') && !err.contains('\u{202e}'),
+        "{err}"
+    );
+    assert!(!err.contains("';"), "{err}");
+    assert!(wt.exists());
+}
+
+#[test]
+fn the_dirty_refusal_hint_is_one_command_for_every_branch_name() {
+    for (i, branch) in [
+        "core/a;b", "core/a$b", "core/a`b", "core/a&b", "core/a'b", "core/a(b",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Repo::new(&format!("dirtyhint{i}"));
+        r.ok(&r.main, &["wt", "new", branch]);
+        let wt = r.wt(branch);
+        std::fs::write(wt.join("loose"), "x\n").unwrap();
+        let err = r.refuses(&r.main, &["wt", "rm", branch]);
+        assert!(err.contains("uncommitted or untracked"), "{branch}: {err}");
+        assert!(
+            !err.contains(&format!("rm {branch}")) && err.contains("--force"),
+            "{branch}: {err}"
+        );
+        assert!(wt.exists(), "{branch}");
+    }
+    // A plain name keeps its command.
+    let r = Repo::new("dirtyhintplain");
+    r.ok(&r.main, &["wt", "new", "core/ok"]);
+    std::fs::write(r.wt("core/ok").join("loose"), "x\n").unwrap();
+    let err = r.refuses(&r.main, &["wt", "rm", "core/ok"]);
+    assert!(err.contains("`5w wt rm core/ok --force`"), "{err}");
+}
+
+#[test]
+fn a_submodule_gitfile_over_the_cap_is_refused_unread_before_a_rebase() {
+    let (r, wt, _) = worktree_with_submodule("gitfilecap");
+    r.ok(&r.main, &["add", "thing"]);
+    r.commit_in(&wt, "thing.txt", "done\n");
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["accept", "1"]);
+    r.commit_in(&r.main, "k", "trunk\n");
+    // The gitfile git kept, padded past 1 MB: a line git would read, if it read it.
+    let dotgit = wt.join("sub/.git");
+    let mut text = std::fs::read(&dotgit).unwrap();
+    assert!(text.starts_with(b"gitdir: "));
+    text.extend(std::iter::repeat_n(b'\n', (1 << 20) + 1));
+    std::fs::write(&dotgit, &text).unwrap();
+    let err = r.refuses(&r.main, &["ship", "core/thing", "--sync"]);
+    assert!(
+        err.contains("submodule sub") && err.contains("over 1 MB"),
+        "{err}"
+    );
+    assert!(!err.trim_end().contains('\n'), "{err}");
+    // Trimmed back to what git wrote, it is read.
+    text.truncate(text.len() - ((1 << 20) + 1));
+    std::fs::write(&dotgit, &text).unwrap();
+    r.ok(&r.main, &["ship", "core/thing", "--sync"]);
 }
