@@ -1313,8 +1313,10 @@ fn share_marker(repo: &Repo, w: &Path) {
     });
     let told = |side| matches!(undoes(repo, side, &staged), Ok(Some(_)));
     if told(Side::Files) && !told(Side::Index) {
-        // A row it has right already would vouch for the rest of a joined range.
-        if left_over(repo, w, Side::Index) {
+        // Its own marker stays only for rows it still lacks: one it has right, or
+        // edited, would vouch for the rest of a joined range.
+        let lacking = |st: &Stand| !st.edited() || !st.lacks.is_empty();
+        if stand(repo, w, Side::Index, 0).is_ok_and(|st| !st.as_ref().is_some_and(lacking)) {
             clear(repo, Side::Index);
         }
         // Both ranges, where the index has a marker already.
@@ -1806,7 +1808,7 @@ impl Stand {
             .collect();
         let text = lost.iter().any(|l| !in_rows.contains(*l));
         let what = match (ids.is_empty(), text) {
-            (true, false) => return Some(format!("{reset}, which the files hold too")),
+            (true, false) => return Some(format!("{reset}, no line of which the files lack")),
             (true, true) => "text".to_string(),
             (false, false) => rows(&ids),
             (false, true) => format!("{} and text", rows(&ids)),

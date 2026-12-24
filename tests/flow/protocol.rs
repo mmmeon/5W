@@ -2348,7 +2348,7 @@ fn text_staged_on_an_old_queue_that_the_files_lack_is_named_before_it_is_dropped
     assert!(
         !ok && err.contains("has text as the files do not: `git -C ")
             && err.contains(" diff --cached -- TASKS.md` shows it")
-            && !err.contains("the files hold too"),
+            && !err.contains("no line of which the files lack"),
         "{err}"
     );
     // Kept in the file, it is dropped from the index without a loss.
@@ -2357,13 +2357,54 @@ fn text_staged_on_an_old_queue_that_the_files_lack_is_named_before_it_is_dropped
         .replace("## Open\n", "## Open\n\nkeep this note\n");
     std::fs::write(r.main.join("TASKS.md"), t).unwrap();
     let (ok, err) = commits(&r, &["commit", "-qm", "wip"]);
-    assert!(!ok && err.contains("the files hold too"), "{err}");
+    assert!(
+        !ok && err.contains("no line of which the files lack"),
+        "{err}"
+    );
     follow_fix(&r, &err);
     let (ok, err) = commits(&r, &["commit", "-qam", "a note"]);
     assert!(ok, "{err}");
     let queue = r.git(&r.main, &["show", "main:TASKS.md"]);
     assert!(
         queue.contains("s/new") && queue.contains("keep this note"),
+        "{queue}"
+    );
+}
+
+/// The working file a plain old copy again, the edit only staged: the steps, in
+/// the order named, catch the file up and keep the edit.
+#[test]
+fn an_edit_staged_over_a_plain_old_file_survives_the_steps_in_their_order() {
+    let r = missed_a_branch("behind-staged-only");
+    let old = r.tasks();
+    let edited = old.replace("## Done", "- [ ] #9 by hand\n\n## Done");
+    std::fs::write(r.main.join("TASKS.md"), edited).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    std::fs::write(r.main.join("TASKS.md"), old).unwrap();
+
+    let err = r.fails(&r.main, &["lint", "--staged"]);
+    let steps: Vec<&str> = err.split('`').skip(1).step_by(2).collect();
+    let [apply, show, reset, ..] = steps[..] else {
+        panic!("{err}")
+    };
+    assert!(
+        err.contains("` catches the files up; then what is staged there has #9 as")
+            && apply.contains(" apply")
+            && show.contains(" diff --cached ")
+            && reset.contains(" reset -q "),
+        "{err}"
+    );
+    follow_fix(&r, &format!("`{apply}`"));
+    let t = r.tasks();
+    assert!(t.contains("s/new"), "{t}");
+    let t = t.replace("## Done", "- [ ] #9 by hand\n\n## Done");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    follow_fix(&r, &format!("`{reset}`"));
+    let (ok, err) = commits(&r, &["commit", "-qam", "chore(tasks): add #9"]);
+    assert!(ok, "{err}");
+    let queue = r.git(&r.main, &["show", "main:TASKS.md"]);
+    assert!(
+        queue.contains("s/new") && queue.contains("#9 by hand"),
         "{queue}"
     );
 }
@@ -2392,7 +2433,7 @@ fn a_row_moved_or_removed_in_what_is_staged_is_named_before_it_is_dropped() {
         let err = r.fails(&r.main, &["lint", "--staged"]);
         assert!(
             err.contains("has #2 as the files do not: `git -C ")
-                && !err.contains("the files hold too"),
+                && !err.contains("no line of which the files lack"),
             "{err}"
         );
     }
@@ -2457,25 +2498,30 @@ fn the_hook_refuses_a_missed_row_reworded_by_hand_until_it_is_settled() {
     );
 }
 
-/// The index has a marker of its own when an old copy is staged. Where a row is
-/// still to settle its range goes on from there; where it stands for nothing any
-/// more it goes, as a row the index has right would vouch for the rest.
+/// The index has a marker of its own when an old copy is staged. Where it still
+/// lacks a row its range goes on from there; else it goes, as a row the index has
+/// right, or edited, would vouch for the rest.
 #[test]
-fn an_index_marker_older_than_the_files_keeps_its_start_only_while_it_stands() {
-    for (name, stands) in [
-        ("behind-older-marker", true),
-        ("behind-stale-marker", false),
+fn an_index_marker_older_than_the_files_keeps_its_start_only_while_a_row_is_lacking() {
+    for (name, from, to) in [
+        ("behind-marker-lacks", "#3 third !3", "#3 third"),
+        ("behind-marker-stale", "", ""),
+        ("behind-marker-edited", "#2 second !3", "#2 second !4"),
+        ("behind-marker-reworded", "#2 second", "#2 reworded"),
     ] {
-        index_marker_older_than_the_files(name, stands);
+        index_marker_older_than_the_files(name, from, to);
     }
 }
 
-fn index_marker_older_than_the_files(name: &str, stands: bool) {
+fn index_marker_older_than_the_files(name: &str, was: &str, now: &str) {
+    let lacks = name.ends_with("lacks");
     let r = Repo::new(name);
     r.ok(&r.main, &["add", "first", "branch:s/old"]);
     r.ok(&r.main, &["add", "second"]);
+    r.ok(&r.main, &["add", "third"]);
     let start = r.git(&r.main, &["rev-parse", "main"]);
     r.ok(&r.main, &["set", "2", "level", "3"]);
+    r.ok(&r.main, &["set", "3", "level", "3"]);
     let mid = r.git(&r.main, &["rev-parse", "main"]);
     {
         let _ro = sandboxed(&r);
@@ -2486,8 +2532,9 @@ fn index_marker_older_than_the_files(name: &str, stands: bool) {
     let marker = r.main.join(".git/5w-missed-main");
     std::fs::write(&marker, format!("{start} {mid}\n")).unwrap();
     let mut t = r.tasks().replace("## Done", "- [ ] #9 by hand\n\n## Done");
-    if stands {
-        t = t.replace("!3", "!4");
+    assert!(t.contains(was), "{t}");
+    if !was.is_empty() {
+        t = t.replace(was, now);
     }
     std::fs::write(r.main.join("TASKS.md"), t).unwrap();
     r.git(&r.main, &["add", "TASKS.md"]);
@@ -2495,10 +2542,14 @@ fn index_marker_older_than_the_files(name: &str, stands: bool) {
     let err = r.fails(&r.main, &["lint", "--staged"]);
     assert!(err.contains("it undoes main's #1 — "), "{err}");
     let text = std::fs::read_to_string(&marker).unwrap();
-    let from = if stands { &start } else { &mid };
+    let from = if lacks { &start } else { &mid };
     assert_eq!(text, format!("{from} {tip}\n"));
 
-    // The files put right, their marker goes: the index's still tells.
+    // The files put right, their marker goes: the index's still tells, unless it
+    // was brought part of the way (the README's limit).
+    if lacks {
+        return;
+    }
     follow_fix(&r, "`git show main:TASKS.md > TASKS.md`");
     for _ in 0..2 {
         let err = r.fails(&r.main, &["lint", "--staged"]);

@@ -608,11 +608,12 @@ neither tells nothing. So these undoings pass: an old copy brought only part of 
 edited, a missed change edited to a third value, and a row added by hand under the id of a missed
 `add`, which cannot be told from that row reworded. An old copy that was staged is still known once
 the files have caught up: the hook, or a write, then leaves the index's own marker. Where an edit
-was staged on an old copy, the fix is to unstage it and let a write take the missed rows in; what is
-staged that the files lack is named first, to be copied there. The limit is an older version, or a
+was staged on an old copy, the fix is to unstage it and let a write take the missed rows in (files
+that are plain old copies are caught up first); what is staged that the files lack is named before
+that, to be copied there. The limit is an older version, or a
 single missed change, put back on purpose over a left-over marker, which reads as the miss: `5w lint
 --staged` before making that edit clears the marker, as any commit with the hook does, and `5w set`
-or `5w rework` makes the change without it. A commit that leaves both files alone, one on another
+makes the change without it. A commit that leaves both files alone, one on another
 branch, and one with a detached HEAD (a rebase) are not judged by this.
 
 While the queue or archive is in conflict in the trunk checkout
