@@ -631,6 +631,40 @@ fn a_review_log_that_cannot_be_read_ships_nothing() {
     }
 }
 
+/// #240: two tasks on one branch, one accepted and one sent back, whose ref alone
+/// names the branch: unread, it would leave the accepted one to answer for both.
+#[test]
+fn an_unread_rejection_beside_an_accepted_row_ships_nothing() {
+    for empty in [false, true] {
+        let r = Repo::new(if empty { "unreadempty" } else { "unreadbeside" });
+        r.ok(&r.main, &["add", "one"]);
+        r.ok(&r.main, &["add", "two"]);
+        r.ok(&r.main, &["wt", "new", "a/x"]);
+        r.commit_in(&r.wt("a/x"), "f", "1\n");
+        r.ok(&r.main, &["submit", "1", "a/x"]);
+        r.ok(&r.main, &["submit", "2", "a/x"]);
+        r.ok(&r.main, &["accept", "1"]);
+        r.ok(&r.main, &["reject", "2", "no"]);
+        r.refuses(&r.main, &["ship", "--sync", "a/x"]);
+        let git = r.main.join(".git");
+        if empty {
+            // As a crash can leave it: git passes over such a ref with a warning.
+            std::fs::write(git.join("refs/5w/review/2"), "").unwrap();
+        } else {
+            let sha = r.git(&r.main, &["rev-parse", "refs/5w/review/2"]);
+            let object = git.join("objects").join(&sha[..2]).join(&sha[2..]);
+            std::fs::rename(object, git.join("kept")).unwrap();
+        }
+        let before = r.git(&r.main, &["rev-parse", "main", "a/x"]);
+        let err = r.refuses(&r.main, &["ship", "--sync", "a/x"]);
+        assert!(
+            err.contains("a rejection of a/x may be missed") && err.contains("refs/5w/review/2"),
+            "{err}"
+        );
+        assert_eq!(r.git(&r.main, &["rev-parse", "main", "a/x"]), before);
+    }
+}
+
 /// #240: a live chain the trunk cut short is read again whole; the task's finished
 /// log, which was not cut, is not, so work landed below it adds no event.
 #[test]
