@@ -3558,6 +3558,12 @@ fn plain_wt_rm_and_ship_refuse_a_nested_repository_status_does_not_list() {
     refused("embedded repository ign/broken/ (move it out");
     std::fs::remove_dir_all(wt.join("ign/broken")).unwrap();
 
+    // A bare one that names itself its git directory.
+    r.git(&wt, &["init", "-q", "--bare", "ign/self"]);
+    std::fs::write(wt.join("ign/self/.git"), "gitdir: .\n").unwrap();
+    refused("embedded repository ign/self/ (");
+    std::fs::remove_dir_all(wt.join("ign/self")).unwrap();
+
     // Whatever its `.git` is: a FIFO is not opened.
     std::fs::create_dir_all(wt.join("ign/fifo")).unwrap();
     let mut c = Command::new("mkfifo");
@@ -3669,6 +3675,52 @@ fn a_removed_submodules_commits_no_remote_has_are_not_deleted_with_the_worktree(
         "--discard-ignored",
     ];
     r.ok(&r.main, &ship);
+    assert!(!wt.exists());
+}
+
+/// #258: so does `deinit`, for a submodule still in the index; nor does one git cannot
+/// read go unasked, one inside another's, or a bare one, but for a disposable name.
+#[test]
+fn what_a_deinitialised_submodule_leaves_is_asked_about() {
+    let (r, wt, _) = worktree_with_submodule("subdeinit");
+    r.commit_in(&wt.join("sub"), "f", "2\n");
+    r.git(&wt, &["commit", "-qam", "bump sub"]);
+    r.git(&wt, &["submodule", "--quiet", "deinit", "-f", "sub"]);
+    let rm = ["wt", "rm", "core/thing"];
+    let err = r.refuses(&r.main, &rm);
+    assert!(err.contains("modules/sub (a submodule no longer"), "{err}");
+    let gd = r.git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    let left = std::path::PathBuf::from(gd).join("modules/sub");
+    let inner = left.join("modules/inner");
+    r.git(&wt, &["init", "-q", "--bare", inner.to_str().unwrap()]);
+    std::fs::remove_file(inner.join("HEAD")).unwrap();
+    let err = r.refuses(&r.main, &rm);
+    assert!(
+        err.contains("modules/sub/modules/inner (a submodule")
+            && err.contains("git cannot read it"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&left).unwrap();
+    // `target` is disposable by default.
+    let exclude = r.git(
+        &wt,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ],
+    );
+    std::fs::write(&exclude, "target/\nother/\n").unwrap();
+    r.git(&wt, &["init", "-q", "--bare", "other/bare"]);
+    r.git(&wt, &["init", "-q", "--bare", "target/bare"]);
+    let err = r.refuses(&r.main, &rm);
+    assert!(
+        err.contains("embedded repository other/bare/ (") && !err.contains("target/bare"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(wt.join("other")).unwrap();
+    r.ok(&r.main, &rm);
     assert!(!wt.exists());
 }
 
