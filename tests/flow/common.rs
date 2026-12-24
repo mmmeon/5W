@@ -160,6 +160,21 @@ impl Repo {
         refusal(&self.cli(cwd, args), args)
     }
 
+    /// An edit whose commit landed and whose checkout did not take it: exit 0 and
+    /// exactly one line on stderr, which is returned.
+    pub fn lands_behind(&self, cwd: &Path, args: &[&str]) -> String {
+        let o = self.cli(cwd, args);
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(o.status.success(), "5w {args:?}: {err}");
+        assert!(
+            err.contains(" to main, but the checkout was not updated")
+                && err.ends_with('\n')
+                && err.matches('\n').count() == 1,
+            "5w {args:?}: {err:?}"
+        );
+        err
+    }
+
     pub fn git(&self, cwd: &Path, args: &[&str]) -> String {
         let mut c = Command::new("git");
         c.args(args).current_dir(cwd);
