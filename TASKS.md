@@ -84,6 +84,17 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   Recommendation: No: --force stays an explicit discard; plain wt rm, prune and ship now refuse and name the repository
 - [ ] #263 three more places read a path or branch name git gives lossily or by line !3 @vcs
   Found by #250's review, by reading unless said; each was there before it. (a) git::worktrees reads the branch name lossily, so a branch named x\xff matches a request for x<U+FFFD>, and wt path, wt rm or submit on the second can get the first one's worktree. (b) git::toplevel is lossy and trims trailing newlines: wt link or wt install with no argument, run inside a worktree whose name ends in a newline or is not UTF-8, resolves to a sibling with the look-alike name if there is one. (c) git::discover splits rev-parse's output by line: with a newline in the repository's own path the first two lines are two halves of one path (seen in plain git), so a chosen directory name could name another common directory. Start each with a failing test; close the part that does not reproduce.
+- [ ] #264 Design: a run record, so a fresh supervisor can carry on without the old conversation @queue !3
+  Owner, 2026-12-25, in a session in ~/r/llm: "another aspect i'm considering is if a full reset could be done if all needed infl is external, for example a 5w supervisor", then "yes" to filing this. Design only; build nothing until the owner agrees to the note.
+  Aim: replace a supervisor's session after each round instead of compacting it. What a fresh one cannot continue from what is recorded is a gap to fill.
+  First step, before any design: when a supervisor finishes a round, start a fresh one beside it, read-only, and ask both what happens next and why. Each difference is something to record; if there are none, close this.
+  Believed missing today, to be confirmed by that test: the scope of the run, how many at once, and when to stop; what the owner allowed, in their words; which worker is on which task and at what step (a worktree shows work started, not whether anyone is on it); review findings before a verdict; things the owner said that nobody filed.
+  To settle in the note:
+  - Where the record lives, who may write it, and how a stale one is noticed. It is updated before acting, so a crash costs no more than a reset.
+  - Permission: the record is a claim any session could write. Limits may live in it; leave to land comes only from the root-owned grant (#256, #257). Without a grant, a fresh supervisor prepares and reviews, then waits for the owner.
+  - When to reset: verdict recorded and no subagent running. Not checked: whether /clear leaves background subagents alive or delivers their reports.
+  - One new session per round (pud start) or /clear in the same one. The proposal was a new session per round.
+  - What of this belongs in 5w, and what in the supervisor skill or pud.
 
 ## Done
 
