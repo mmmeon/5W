@@ -95,6 +95,12 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   - When to reset: verdict recorded and no subagent running. Not checked: whether /clear leaves background subagents alive or delivers their reports.
   - One new session per round (pud start) or /clear in the same one. The proposal was a new session per round.
   - What of this belongs in 5w, and what in the supervisor skill or pud.
+- [ ] #265 A pre-push hook refuses a trunk push whose closes have no review log on the remote, naming the push to run @ship !2
+  Found 2026-12-26 looking at why this repository's CI kept failing. All 9 failed ci runs of the last 23 stopped at 5w ci with "#N closes in this landing, but its review (refs/5w/log/N) is not here". Six (2026-11-19 to 26) were the missing fetch, #159. Three (2026-12-08, two on 2026-12-24) were logs nobody had pushed: 77 were only local, because git push origin main does not send them. ship prints the push per landing, which is lost when many landings are pushed at once. After git push origin 'refs/5w/log/*:refs/5w/log/*' the rerun of 51682376642 passed.
+  Proposed: 5w hook pre-push, beside pre-commit and pre-receive (src/lint.rs, kind near line 1878; src/upkeep.rs, the hook list near line 681). It reads git's lines on stdin; for a push of the trunk, it finds the folded closes in the new range with the same rule 5w ci uses, and refuses in one line, naming the push to run, when a needed refs/5w/log/<id> is neither on the remote at the local value nor in the same push. Other branches, and trunk pushes with no folded close, pass untouched and make no extra remote query.
+  To settle: how it learns what the remote has (git ls-remote is a second connection, and may prompt for a key); a new trunk with no old value, or an old value not in this clone; a remote that cannot be read. Hook installation is #248's question; doctor should at least cover the new hook as it does the others.
+  Lighter alternative, if the hook proves too heavy: a doctor note counting unpushed logs. Do not loosen the check in 5w ci.
+  Tests, end to end against a scratch bare remote: a folded close with its log unpushed is refused; with the log already there, or in the same push, it passes; a queue-only trunk push and a feature branch push pass. README.md describes the hook, and both protocols if they name the hooks.
 
 ## Done
 
