@@ -40,6 +40,12 @@ const UNSTAGE: Who = Who {
     ..ABORT
 };
 
+/// Whether `5w wt rebase <branch> --abort` would act in the worktree at `top`:
+/// what another command may name for a rebase of `branch` it found there.
+pub fn acts_in(repo: &Repo, branch: &str, top: &Path) -> bool {
+    commit::gate(ABORT.name).is_ok() && commit::allowed(repo, &ABORT, branch, top).is_ok()
+}
+
 /// The most paths a refusal names.
 const NAMED: usize = 20;
 

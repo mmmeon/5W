@@ -4708,14 +4708,20 @@ fn a_task_goes_from_worktree_to_trunk_with_a_caller_who_never_writes_dot_git() {
         std::fs::write(wt.join("README"), "scratch\n").unwrap();
         assert!(caller_sh(&r, &wt, "git show HEAD:README > README"));
         assert_eq!(r.git(&wt, &["status", "--porcelain"]), "");
-        std::fs::write(wt.join("extra"), "e\n").unwrap();
+        // A binary file, which a plain diff would not carry.
+        std::fs::write(wt.join("extra"), b"\0\x01e\n").unwrap();
     }
     r.ok(&r.main, &["commit", "work/task-1", "-m", "extra", "--all"]);
     {
         // Undo that commit: its diff applied in reverse, to the files alone.
         let _s = sealed(&git);
         assert!(!caller_sh(&r, &wt, "git revert --no-edit HEAD"));
-        assert!(caller_sh(&r, &wt, "git diff HEAD~ HEAD | git apply -R"));
+        assert!(!caller_sh(&r, &wt, "git diff HEAD~ HEAD | git apply -R"));
+        assert!(caller_sh(
+            &r,
+            &wt,
+            "git diff --binary --no-ext-diff HEAD~ HEAD | git apply -R"
+        ));
         assert!(!wt.join("extra").exists());
     }
     r.ok(
@@ -4779,6 +4785,29 @@ fn a_branch_found_mid_rebase_names_5w_wt_rebase_where_it_can_run() {
         "{err}"
     );
     assert_eq!(err.trim().lines().count(), 1, "{err}");
+    // A worktree those commands do not act in (outside the worktree root): git's own.
+    let out_wt = r.root.join("elsewhere");
+    r.git(
+        &r.main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "o/r",
+            out_wt.to_str().unwrap(),
+            "s/r~0",
+        ],
+    );
+    git_may_conflict(&r, &out_wt, &["rebase", "main"]);
+    let err = r.refuses(&r.main, &["ship", "o/r"]);
+    assert!(
+        err.contains("o/r is mid-rebase in ")
+            && err.contains("`git rebase --continue` or `git rebase --abort`")
+            && !err.contains("wt rebase"),
+        "{err}"
+    );
+    git_may_conflict(&r, &out_wt, &["rebase", "--abort"]);
     // Unhardened that command refuses, so git's own is named.
     std::fs::remove_file(r.root.join("config/5w/repos")).unwrap();
     let err = r.refuses(&r.main, &["ship", "s/r"]);
@@ -4787,4 +4816,9 @@ fn a_branch_found_mid_rebase_names_5w_wt_rebase_where_it_can_run() {
             && !err.contains("5w wt rebase"),
         "{err}"
     );
+    // The command it named for s/r, hardened, does end it.
+    harden(&r);
+    r.ok(&r.main, &["wt", "rebase", "s/r", "--abort"]);
+    let err = r.refuses(&r.main, &["ship", "s/r"]);
+    assert!(!err.contains("mid-rebase"), "{err}");
 }
