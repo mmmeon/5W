@@ -8,6 +8,7 @@ mod config;
 mod git;
 mod lint;
 mod queue;
+mod rebase;
 mod report;
 mod review;
 mod rule;
@@ -66,9 +67,9 @@ fn main() {
         util::NO_COLOR_FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // Recording a failure finds the repository where the caller stands: not
-    // for a `commit` the gate refuses, which must run no git at all.
+    // for a command the gate refuses, which must run no git at all.
     let reporting = args.first().is_some_and(|a| a == "report")
-        || (args.first().is_some_and(|a| a == "commit") && commit::gate().is_err());
+        || gated(&args).is_some_and(|c| commit::gate(c).is_err());
     if let Err(e) = dispatch(args.clone()) {
         // A refusal is one line, whatever is named in it.
         let e = out::line(&e);
@@ -142,6 +143,17 @@ fn own_help(cmd: &str, rest: &[String]) -> Option<&'static str> {
     (first == "help" || flag(first) || later).then_some(usage)
 }
 
+/// The command `args` name when it is one that runs only hardened (`commit::gate`).
+fn gated(args: &[String]) -> Option<&'static str> {
+    let word = |i: usize| args.get(i).map(String::as_str);
+    match (word(0), word(1)) {
+        (Some("commit"), _) => Some("5w commit"),
+        (Some("wt"), Some("rebase")) => Some("5w wt rebase"),
+        (Some("wt"), Some("unstage")) => Some("5w wt unstage"),
+        _ => None,
+    }
+}
+
 fn dispatch(args: Vec<String>) -> Res<()> {
     let cmd = args.first().cloned().unwrap_or_else(|| "ready".into());
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
@@ -200,6 +212,11 @@ fn dispatch(args: Vec<String>) -> Res<()> {
         && let Some(r) = commit::before_repo(rest)
     {
         return r;
+    }
+    if cmd == "wt"
+        && let Some(c) = gated(&args)
+    {
+        commit::gate(c)?;
     }
     git::check_env()?;
     // `ci` judges pushes on a server: one whose trunk config broke must still
