@@ -3949,8 +3949,8 @@ pub fn rebase(dir: &Path, onto: &str) -> Res<Out> {
     )
 }
 
-/// Go on with the rebase stopped in `dir`'s worktree, its conflicts resolved in
-/// the index. `git commit` runs under it, whose status looks inside submodules.
+/// Go on with the rebase stopped in `dir`'s worktree, the commit it stopped at made
+/// (`replay_commit`), so that git makes none of its own from the index.
 pub fn rebase_continue(dir: &Path) -> Res<Out> {
     subs_kept(&locate(dir)?, &["HEAD"])?;
     raw(dir, &["rebase", "--continue"], &REBASE_ENV, None)
@@ -4594,7 +4594,9 @@ impl Shut {
     /// none of its settings make the rebase another one than asked for. No
     /// branch but the one checked out moves (`rebase.updateRefs`, which `wt
     /// setup` turns on), nothing is stashed, no commit is left out by a reflog
-    /// (`forkPoint`), and no editor opens. A merge driver git config defines is
+    /// (`forkPoint`), and no editor opens. A message stays as it is
+    /// (`commit.cleanup`), and no diff is made for one (`commit.verbose`), which
+    /// would run the textconv the caller's attributes name. A merge driver git config defines is
     /// `false`, which fails: a conflict where it would have run, never a merge
     /// that quietly keeps one side.
     pub fn for_rebase(dir: &Path) -> Res<Shut> {
@@ -4602,6 +4604,10 @@ impl Shut {
         for s in [
             "core.editor=:",
             "sequence.editor=:",
+            "commit.verbose=false",
+            "commit.status=false",
+            "commit.cleanup=verbatim",
+            "pull.twohead=ort",
             "commit.gpgSign=false",
             "rebase.backend=merge",
             "rebase.updateRefs=false",
@@ -4824,6 +4830,42 @@ pub fn index_info(dir: &Path, shut: &Shut, input: &[u8]) -> Res<()> {
 pub fn index_to_head(dir: &Path, shut: &Shut) -> Res<()> {
     shut.run(dir, &["read-tree", "--reset", "HEAD"], None)
         .map(|_| ())
+}
+
+/// The commit `of` again, on `parent` with `tree`: its author, encoding and message
+/// byte for byte, as `git commit` would not leave them, unsigned.
+pub fn replay_commit(dir: &Path, shut: &Shut, of: &str, tree: &str, parent: &str) -> Res<String> {
+    let raw = shut.run(dir, &["cat-file", "commit", of], None)?;
+    let end = find(&raw, b"\n\n").ok_or_else(|| format!("{of} holds no commit message"))?;
+    let kept = |name: &[u8]| {
+        raw[..end]
+            .split(|b| *b == b'\n')
+            .find(|l| l.starts_with(name))
+            .map(|l| [l, b"\n"].concat())
+            .unwrap_or_default()
+    };
+    let who = shut.run(dir, &["var", "GIT_COMMITTER_IDENT"], None)?;
+    let new = [
+        format!("tree {tree}\nparent {parent}\n").into_bytes(),
+        kept(b"author "),
+        b"committer ".to_vec(),
+        who.trim_ascii_end().to_vec(),
+        b"\n".to_vec(),
+        kept(b"encoding "),
+        raw[end + 1..].to_vec(),
+    ]
+    .concat();
+    let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
+    let out = shut.run(dir, &args, Some(&new))?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// Move the detached HEAD of the worktree at `dir` from `old` to `new`, as a rebase
+/// going on does.
+pub fn move_head(dir: &Path, shut: &Shut, new: &str, old: &str) -> Res<()> {
+    let msg = "rebase (continue)";
+    let args = ["update-ref", "--no-deref", "-m", msg, "HEAD", new, old];
+    shut.run(dir, &args, None).map(|_| ())
 }
 
 /// The index of the worktree at `dir` written out as a tree.

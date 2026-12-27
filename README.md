@@ -1770,9 +1770,20 @@ conflict it exits 1 with the rebase open, naming the files. Edit them in the wor
 `--continue`: every change there is the resolution, new files included, and 5w reads each file
 itself as `5w commit` does. A file that still holds the markers git left is refused; one git leaves
 without any (a binary file, one side's deletion) is taken as it stands. `--abort` puts the branch and
-its files back as they were, dropping the edits. A run that is killed leaves git's own rebase state:
-the next `wt rebase` sees it and names the two, and `--continue` goes on with a rebase you began too,
-unless it does more than pick commits (an `exec` line would run in files the caller wrote).
+its tracked files back as they were, dropping the edits; a new untracked file made meanwhile stays,
+and the next `wt rebase` wants it committed or removed. `--continue` goes on with a rebase you began
+too, unless it does more than pick commits (an `exec` line would run in files the caller wrote).
+
+A run that is killed leaves git's own rebase state, which the next `wt rebase` sees. `--abort` ends
+it, and `--continue` goes on where it had stopped at a conflict or between two commits; killed
+within a commit, with changes left that belong to none, `--continue` refuses and names only
+`--abort`. Killing `5w` alone can leave the git it started running, as with `5w commit`: let that end
+before you run it again.
+
+Each replayed commit keeps its author and message. 5w makes the commit that stopped at a conflict
+itself, so `git commit` cleans nothing out of the message (a line that starts with `#`, say),
+whatever `commit.cleanup` is set to. Git drops blank lines before the subject of one it replays
+without a conflict, and records a message in another encoding in `i18n.commitEncoding`.
 
 It never replaces a commit somebody was asked to read: a branch whose task is submitted, or accepted
 and not landed, is refused, also by `--continue` when the submit came in between, and `ship --sync`
@@ -1781,7 +1792,10 @@ is refused, naming it; `rebase.updateRefs` is off for the run, so no other branc
 config names runs: no hook, filter, merge driver, editor or diff program. A hook that would have run,
 or a filter or merge driver the worktree's attributes name, is refused as `5w commit` refuses it; a
 merge driver only the parent's attributes name leaves a conflict, and `--continue` refuses it, for
-you to finish. `merge.default` is read as `text`. 5w's own pre-commit check does not run, as git
+you to finish. A filter only the parent's attributes name is skipped without a word: after a clean
+replay the files it applies to are in the worktree unfiltered (as LFS pointers), until you check them
+out again. With `core.autocrlf` or `eol=crlf`, a resolved file is stored as git wrote it, CRLF
+included. `merge.default` is read as `text`. 5w's own pre-commit check does not run, as git
 runs none in a rebase; `submit` and `ship` judge the branch as ever.
 
 **`5w wt unstage`** puts the worktree's index back to its HEAD and touches no file: for what a killed
