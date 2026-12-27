@@ -4218,6 +4218,8 @@ fn wt_rebase_runs_nothing_git_config_names_and_moves_no_other_branch() {
     r.git(&r.main, &["config", "merge.default", "n"]);
     r.git(&r.main, &["config", "rebase.updateRefs", "true"]);
     r.git(&r.main, &["config", "rebase.backend", "apply"]);
+    r.git(&r.main, &["config", "commit.verbose", "true"]);
+    r.git(&r.main, &["config", "commit.status", "true"]);
     let attributes = |text: &str| {
         std::fs::create_dir_all(r.main.join(".git/info")).unwrap();
         std::fs::write(r.main.join(".git/info/attributes"), text).unwrap();
@@ -4235,6 +4237,8 @@ fn wt_rebase_runs_nothing_git_config_names_and_moves_no_other_branch() {
     assert!(err.contains("in conflict: README"), "{err}");
     ran("at the start");
     std::fs::write(wt.join("README"), "both\n").unwrap();
+    // The caller's own file names the driver as well as git's would.
+    std::fs::write(wt.join(".gitattributes"), "* diff=d\n").unwrap();
     r.ok(&r.main, &["wt", "rebase", "s/r", "--continue"]);
     ran("under --continue");
     assert_eq!(tip_of(&r, "backup"), backup);
@@ -4423,4 +4427,206 @@ fn wt_rebase_continue_never_runs_git_in_the_repository_a_submodule_gitfile_names
     std::fs::write(&dotgit, kept).unwrap();
     r.ok(&r.main, &args);
     assert!(!marker.exists());
+}
+
+/// The message of `rev` as git keeps it, and the size of the whole commit, which a
+/// replay leaves alone: every header it changes keeps its length.
+fn message(r: &Repo, wt: &Path, rev: &str) -> (String, String) {
+    (
+        r.git(wt, &["log", "-1", "--format=%an %at%n%B", rev]),
+        r.git(wt, &["cat-file", "-s", rev]),
+    )
+}
+
+#[test]
+fn wt_rebase_keeps_every_message_byte_for_byte() {
+    for cleanup in [None, Some("whitespace"), Some("strip"), Some("scissors")] {
+        let r = Repo::new("rebase-message");
+        r.ok(&r.main, &["wt", "new", "s/r"]);
+        let wt = r.wt("s/r");
+        r.commit_in(&r.main, "README", "theirs\n");
+        harden(&r);
+        if let Some(c) = cleanup {
+            r.git(&r.main, &["config", "commit.cleanup", c]);
+        }
+        // The first stops at a conflict; git replays the two after it.
+        let body = "# a line of the body  \n\n\n\tafter two blank ones\n# ----";
+        for (file, subject) in [("README", "#12 first"), ("b", "#13 second"), ("c", "third")] {
+            std::fs::write(wt.join(file), "ours\n").unwrap();
+            r.ok(&wt, &["commit", "-m", subject, "-m", body, "--all"]);
+        }
+        let revs = ["HEAD~2", "HEAD~1", "HEAD"];
+        let before = revs.map(|c| message(&r, &wt, c));
+        assert!(
+            before[0]
+                .0
+                .contains("#12 first\n\n# a line of the body  \n\n\n\tafter")
+        );
+        let err = r.refuses(&wt, &["wt", "rebase"]);
+        assert!(err.contains("in conflict: README"), "{err}");
+        std::fs::write(wt.join("README"), "both\n").unwrap();
+        r.ok(&wt, &["wt", "rebase", "--continue"]);
+        assert_eq!(revs.map(|c| message(&r, &wt, c)), before, "{cleanup:?}");
+        assert_eq!(r.git(&wt, &["rev-parse", "HEAD~3"]), tip_of(&r, "main"));
+    }
+}
+
+#[test]
+fn wt_rebase_continues_its_own_rebase_where_the_owner_names_a_strategy() {
+    let (r, wt) = conflicted("rebase-twohead");
+    r.git(&r.main, &["config", "pull.twohead", "ort"]);
+    let err = r.refuses(&wt, &["wt", "rebase"]);
+    assert!(err.contains("in conflict: README"), "{err}");
+    std::fs::write(wt.join("README"), "both\n").unwrap();
+    let out = r.ok(&wt, &["wt", "rebase", "--continue"]);
+    assert!(out.contains("2 commit(s)"), "{out}");
+}
+
+/// `git rebase main` in `wt`, killed by a hook `kind` holding `when`.
+fn killed_by(r: &Repo, wt: &Path, kind: &str, when: &str) {
+    let hooks = r.root.join(format!("killing-{kind}"));
+    std::fs::create_dir_all(&hooks).unwrap();
+    write_script(
+        &hooks.join(kind),
+        &format!("#!/bin/sh\n{when} && kill -9 $PPID\nexit 0\n"),
+    );
+    let path = format!("core.hooksPath={}", hooks.display());
+    assert!(!git_may_conflict(r, wt, &["-c", &path, "rebase", "main"]));
+}
+
+#[test]
+fn wt_rebase_killed_within_a_commit_names_only_abort_and_between_two_goes_on() {
+    let r = Repo::new("rebase-killed");
+    r.ok(&r.main, &["wt", "new", "s/r"]);
+    let wt = r.wt("s/r");
+    r.commit_in(&wt, "a", "a\n");
+    r.commit_in(&wt, "b", "b\n");
+    r.commit_in(&r.main, "trunk", "t\n");
+    harden(&r);
+    let before = tip_of(&r, "s/r");
+    killed_by(&r, &wt, "prepare-commit-msg", "true");
+    assert_eq!(r.git(&wt, &["diff", "--cached", "--name-only"]), "a");
+    let err = r.refuses(&r.main, &["wt", "rebase", "s/r", "--continue"]);
+    assert!(
+        err.contains("changes left in it")
+            && err.contains("`5w wt rebase s/r --abort`")
+            && !err.contains("git commit")
+            && !err.contains("--continue"),
+        "{err}"
+    );
+    r.ok(&r.main, &["wt", "rebase", "s/r", "--abort"]);
+    assert_eq!(tip_of(&r, "s/r"), before);
+    assert_eq!(r.git(&wt, &["status", "--porcelain"]), "");
+    // The first commit made, the second not begun.
+    let done = r.main.join(".git/worktrees/s-r/rebase-merge/done");
+    let when = format!(
+        "[ \"$1\" = committed ] && [ -s '{}' ] && grep -q ' HEAD$'",
+        done.display()
+    );
+    killed_by(&r, &wt, "reference-transaction", &when);
+    assert_eq!(r.git(&wt, &["log", "-1", "--format=%s"]), "edit a");
+    assert_ne!(r.git(&wt, &["rev-parse", "HEAD"]), before);
+    let out = r.ok(&r.main, &["wt", "rebase", "s/r", "--continue"]);
+    assert!(out.contains("2 commit(s)"), "{out}");
+    assert_eq!(r.git(&wt, &["log", "-2", "--format=%s"]), "edit b\nedit a");
+    assert_eq!(r.git(&wt, &["rev-parse", "HEAD~2"]), tip_of(&r, "main"));
+}
+
+#[test]
+fn wt_rebase_continue_never_records_what_is_left_beside_a_commit_git_is_to_try_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("rebase-retry");
+    r.ok(&r.main, &["wt", "new", "s/r"]);
+    let wt = r.wt("s/r");
+    r.commit_in(&wt, "README", "ours\n");
+    r.commit_in(&wt, ".mcp.json", "{}\n");
+    r.commit_in(&r.main, "README", "theirs\n");
+    harden(&r);
+    r.refuses(&wt, &["wt", "rebase"]);
+    std::fs::write(wt.join("README"), "both\n").unwrap();
+    // A sandbox's placeholder in the way of the second commit.
+    let stub = wt.join(".mcp.json");
+    std::fs::write(&stub, "").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let args = ["wt", "rebase", "--continue"];
+    let err = r.refuses(&wt, &args);
+    assert!(err.contains(".mcp.json"), "{err}");
+    std::fs::write(wt.join("stray"), "s\n").unwrap();
+    let err = r.refuses(&wt, &args);
+    assert!(err.contains("changes left in it"), "{err}");
+    std::fs::remove_file(wt.join("stray")).unwrap();
+    std::fs::remove_file(&stub).unwrap();
+    let out = r.ok(&wt, &args);
+    assert!(out.contains("2 commit(s)"), "{out}");
+    assert_eq!(r.git(&wt, &["show", "HEAD:.mcp.json"]), "{}");
+}
+
+#[test]
+fn wt_rebase_abort_leaves_a_new_file_the_next_run_asks_about() {
+    let (r, wt) = stopped("rebase-abort-new");
+    std::fs::write(wt.join("extra"), "e\n").unwrap();
+    r.ok(&wt, &["wt", "rebase", "--abort"]);
+    assert_eq!(r.git(&wt, &["status", "--porcelain"]), "?? extra");
+    let err = r.refuses(&wt, &["wt", "rebase"]);
+    assert!(
+        err.contains("uncommitted files in") && err.contains(": extra;"),
+        "{err}"
+    );
+}
+
+#[test]
+fn wt_rebase_continue_looks_for_markers_without_keeping_a_line_whole() {
+    use std::io::Write;
+    let (r, wt) = stopped("rebase-long-line");
+    let sha = r.git(&wt, &["rev-parse", "--short", "REBASE_HEAD"]);
+    // One line of 2 GB, holes, then the marker; 5w has 1 GB to run in.
+    let mut f = std::fs::File::create(wt.join("README")).unwrap();
+    f.set_len(2 << 30).unwrap();
+    use std::io::Seek;
+    f.seek(std::io::SeekFrom::End(0)).unwrap();
+    write!(f, "\n>>>>>>> {sha} (edit README)\n").unwrap();
+    drop(f);
+    let mut c = Command::new("sh");
+    c.args(["-c", "ulimit -v 1000000; exec \"$0\" wt rebase --continue"])
+        .arg(bin5w())
+        .current_dir(&wt);
+    env(&mut c, &r.root);
+    let err = refusal(&c.output().unwrap(), &["wt", "rebase", "--continue"]);
+    assert!(err.contains("still holds the conflict's markers"), "{err}");
+    // A long last line with no end to it is no marker.
+    std::fs::write(wt.join("README"), "x".repeat(100_000)).unwrap();
+    r.ok(&wt, &["wt", "rebase", "--continue"]);
+}
+
+#[test]
+fn wt_rebase_continue_leaves_to_the_owner_a_rebase_that_does_more_than_pick() {
+    let (r, wt) = conflicted("rebase-theirs");
+    r.git(&r.main, &["branch", "side", "s/r~1"]);
+    let before = tip_of(&r, "s/r");
+    let edit = "sequence.editor=sed -i -e 1s/pick/edit/";
+    for (args, says) in [
+        (&["rebase", "--apply", "main"][..], "begun with --apply"),
+        (&["rebase", "--autostash", "main"], "holds a stash"),
+        (&["rebase", "--update-refs", "main"], "moves other branches"),
+        (&["rebase", "-s", "resolve", "main"], "a merge strategy"),
+        (&["-c", edit, "rebase", "-i", "main"], "the step edit"),
+    ] {
+        let stash = args.contains(&"--autostash");
+        if stash {
+            std::fs::write(wt.join("own"), "dirt\n").unwrap();
+        }
+        assert!(!git_may_conflict(&r, &wt, args), "{args:?}");
+        std::fs::write(wt.join("README"), "both\n").unwrap();
+        let err = r.refuses(&r.main, &["wt", "rebase", "s/r", "--continue"]);
+        assert!(
+            err.contains(says) && err.contains("`5w wt rebase s/r --abort`"),
+            "{args:?}: {err}"
+        );
+        r.ok(&r.main, &["wt", "rebase", "s/r", "--abort"]);
+        assert_eq!(tip_of(&r, "s/r"), before, "{args:?}");
+        if stash {
+            assert_eq!(r.git(&wt, &["status", "--porcelain"]), " M own");
+            r.git(&wt, &["checkout", "-q", "own"]);
+        }
+    }
 }
