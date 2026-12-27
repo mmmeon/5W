@@ -1365,10 +1365,18 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         let _ = writeln!(out, "docs: {}", shown.join(", "));
     }
     if !missing.is_empty() {
-        // What a sandboxed worker can run, where 5w can run it for them.
-        let how = match hardened {
-            true => format!("{} rebase {branch_w} first", cfg.cmd_wt),
-            false => format!(
+        // What a sandboxed worker can run, where 5w can run it for them. It
+        // replays on the recorded parent: stacked, the trunk's doc is not there.
+        let stacked = crate::git::parent_of(&repo.primary, &branch)
+            .filter(|p| *p != repo.trunk && crate::git::branch_exists(&repo.primary, p));
+        let how = match (hardened, stacked) {
+            (_, Some(p)) => format!(
+                "it is stacked on {}, so read them on {}",
+                crate::git::esc_text(&p),
+                crate::git::esc_text(&repo.trunk)
+            ),
+            (true, None) => format!("{} rebase {branch_w} first", cfg.cmd_wt),
+            (false, None) => format!(
                 "git rebase {} in its worktree first",
                 shell_word(&repo.trunk)
             ),
@@ -1403,13 +1411,15 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
     );
     // Before the footer too. Only where these can run: unhardened they refuse.
     if hardened {
-        let (c, w) = (&cfg.cmd_tasks, &cfg.cmd_wt);
+        let (c, w, b) = (&cfg.cmd_tasks, &cfg.cmd_wt, &branch_w);
         let _ = writeln!(
             out,
-            "sandbox: where git cannot write .git — commit: {c} commit -m <msg> --all; \
-             behind or in conflict: {w} rebase, then --continue or --abort; \
-             staged leftovers: {w} unstage; discard: git show HEAD:<path> > <path>; \
-             undo <c>: git diff <c>~ <c> | git apply -R, then commit; \
+            "sandbox: where git cannot write .git, each a call of its own — \
+             commit: {c} commit {b} -m <msg> --all; \
+             behind or in conflict: {w} rebase {b}, then with --continue or --abort; \
+             staged leftovers: {w} unstage {b}; \
+             at the worktree's top, discard: git show HEAD:<path> > <path>; \
+             undo <c>: git diff --binary --no-ext-diff <c>~ <c> | git apply -R, then commit; \
              no stash or amend: commit on top"
         );
     }
@@ -2265,9 +2275,32 @@ fn submit(repo: &Repo, args: &[String]) -> Res<()> {
         bail!("no branch {branch}");
     }
     if let Some(wt) = git::worktree_of(&repo.primary, &branch)? {
-        if git::dirty_deep(&wt, &git::submodules(&wt)?)? {
+        let subs = git::submodules(&wt)?;
+        if git::dirty_deep(&wt, &subs)? {
+            // In a submodule alone, which a commit here passes over: say where.
+            let own = git::dirty(&wt)?;
+            let sub = subs
+                .iter()
+                .filter(|_| !own)
+                .find(|s| git::dirty_deep(&wt, std::slice::from_ref(*s)).unwrap_or(true));
+            if let Some(s) = sub {
+                bail!(
+                    "{branch} has uncommitted files in its submodule {} (in {}); remove or commit them there, then submit",
+                    s.path,
+                    wt.display()
+                );
+            }
+            // The commit a sandboxed worker can make, where it can run.
+            let how = match crate::commit::gate("5w commit") {
+                Ok(()) => format!(
+                    "`{} commit {} -m <msg> --all`",
+                    repo.cfg.cmd_tasks,
+                    shell_word(&branch)
+                ),
+                Err(_) => "commit".to_string(),
+            };
             bail!(
-                "{branch} has uncommitted files in {}; commit, then submit",
+                "{branch} has uncommitted files in {}; {how}, then submit",
                 wt.display()
             );
         }

@@ -1475,7 +1475,7 @@ fn the_brief_suggests_5w_commit_only_where_it_can_run() {
     );
     harden(&r);
     let brief = r.ok(&r.main, &["delegate", "1"]);
-    assert!(brief.contains("5w commit -m <msg> --all"), "{brief}");
+    assert!(brief.contains("commit: 5w commit "), "{brief}");
     // One line for what git cannot do in a sandbox, a project's own footer or not.
     let line = |brief: &str| -> String {
         let l: Vec<&str> = brief
@@ -1486,12 +1486,22 @@ fn the_brief_suggests_5w_commit_only_where_it_can_run() {
         l[0].to_string()
     };
     let l = line(&brief);
+    // Each names the branch: from the primary a bare `5w commit` refuses.
+    let b = l
+        .split("5w commit ")
+        .nth(1)
+        .and_then(|t| t.split(' ').next())
+        .unwrap()
+        .to_string();
+    r.ok(&r.main, &["wt", "new", &b]);
     for want in [
-        "5w commit -m <msg> --all",
-        "5w wt rebase, then --continue or --abort",
-        "5w wt unstage",
+        "each a call of its own",
+        &format!("5w commit {b} -m <msg> --all"),
+        &format!("5w wt rebase {b}, then with --continue or --abort"),
+        &format!("5w wt unstage {b}"),
+        "at the worktree's top",
         "git show HEAD:<path> > <path>",
-        "git diff <c>~ <c> | git apply -R",
+        "git diff --binary --no-ext-diff <c>~ <c> | git apply -R",
         "no stash or amend",
     ] {
         assert!(l.contains(want), "{want}: {l}");
@@ -1512,6 +1522,7 @@ fn the_brief_suggests_5w_commit_only_where_it_can_run() {
 #[test]
 fn commit_all_passes_over_a_submodule_at_its_recorded_commit_whatever_it_holds() {
     let r = Repo::new("commit-sub");
+    r.ok(&r.main, &["add", "code"]);
     let up = r.root.join("up");
     std::fs::create_dir_all(&up).unwrap();
     r.git(&up, &["init", "-q", "-b", "main"]);
@@ -1544,6 +1555,15 @@ fn commit_all_passes_over_a_submodule_at_its_recorded_commit_whatever_it_holds()
         std::fs::read_to_string(wt.join("sub/f")).unwrap(),
         "changed\n"
     );
+    // Submit looks inside, and says where: there is nothing here to commit.
+    let err = r.refuses(&r.main, &["submit", "1", "s/sub"]);
+    assert!(
+        err.contains("has uncommitted files in its submodule sub (in ")
+            && err.contains("remove or commit them there, then submit")
+            && !err.contains("5w commit"),
+        "{err}"
+    );
+    assert_eq!(err.trim().lines().count(), 1, "{err}");
     // Its checkout moved: that is a change to the pin.
     let before = tip(&r, "s/sub");
     r.git(
@@ -1558,4 +1578,17 @@ fn commit_all_passes_over_a_submodule_at_its_recorded_commit_whatever_it_holds()
     r.ok(&wt, &["commit", "-m", "c", "--", "c"]);
     assert_eq!(head_files(&r, &wt), "c");
     assert_eq!(r.git(&wt, &["ls-files", "-s", "sub"]), pin);
+    // The submodule as recorded and clean again; the worktree's own file names
+    // the commit a sandboxed caller can make, and then it submits.
+    let at = pin.split_whitespace().nth(1).unwrap().to_string();
+    r.git(&wt.join("sub"), &["checkout", "-q", "-f", "--detach", &at]);
+    std::fs::remove_file(wt.join("sub/built.o")).unwrap();
+    write(&wt, "d", "d\n");
+    let err = r.refuses(&r.main, &["submit", "1", "s/sub"]);
+    assert!(
+        err.contains("`5w commit s/sub -m <msg> --all`, then submit") && !err.contains("submodule"),
+        "{err}"
+    );
+    r.ok(&r.main, &["commit", "s/sub", "-m", "d", "--all"]);
+    r.ok(&r.main, &["submit", "1", "s/sub"]);
 }

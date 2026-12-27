@@ -805,6 +805,27 @@ fn a_brief_for_a_branch_cut_before_a_split_says_to_rebase() {
             .lines()
             .any(|l| l.starts_with("rebase: "))
     );
+    // Stacked, that command replays on the parent, which lacks the doc too.
+    r.ok(&r.main, &["add", "two", "area:bee"]);
+    r.ok(
+        &r.main,
+        &["wt", "new", "bee/task-2", "--from", "ara/task-1"],
+    );
+    r.commit_in(&r.main, "plan/bee.md", "section\n");
+    for hardened in [true, false] {
+        if !hardened {
+            std::fs::remove_file(r.root.join("config/5w/repos")).unwrap();
+        }
+        let b = r.ok(&r.main, &["delegate", "2"]);
+        let lines: Vec<&str> = b.lines().filter(|l| l.starts_with("rebase: ")).collect();
+        assert_eq!(
+            lines,
+            [
+                "rebase: bee/task-2 lacks plan/bee.md — it is stacked on ara/task-1, so read them on main"
+            ],
+            "{b}"
+        );
+    }
 }
 
 /// A section counts only when marked (#151): a parenthesised size or a bare
