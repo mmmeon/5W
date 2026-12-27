@@ -15,7 +15,7 @@ use crate::util::{Res, read_nofollow, shell_word, short};
 use crate::writable;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -340,9 +340,31 @@ fn go_on(repo: &Repo, open: &Open, rerun: &str) -> Res<()> {
     };
     let (tip, onto) = (commit_in("orig-head")?, commit_in("onto")?);
     git::subs_kept_replaying(top, &onto, &tip)?;
-    let set = resolved(top, &held.shut)?;
-    crate::lint::say_note();
-    git::index_info(top, &held.shut, &commit::index_info(&set, &tip))?;
+    // The commit it stopped at, whose resolution this is. Git records none for a
+    // pick it was killed in, nor for one it is to try again.
+    let stopped = commit_in("stopped-sha").ok();
+    let set = resolved(top, &held.shut, stopped.as_deref())?;
+    match stopped {
+        None if !set.is_empty() || !git::staged_z(top, &held.shut)?.is_empty() => bail!(
+            "the rebase of {} in {} did not stop at a conflict, and the changes left in it belong to no commit; `{} rebase {} --abort` puts the branch back",
+            git::esc_text(branch),
+            git::esc_path(top),
+            repo.cfg.cmd_wt,
+            shell_word(branch)
+        ),
+        None => crate::lint::say_note(),
+        Some(of) => {
+            crate::lint::say_note();
+            git::index_info(top, &held.shut, &commit::index_info(&set, &tip))?;
+            let head = git::rev(top, "HEAD").ok_or("cannot resolve HEAD")?;
+            let tree = git::index_tree(top, &held.shut)?;
+            // No change left in it: dropped, as git drops one.
+            if tree != git::tree_of(top, &head)? {
+                let new = git::replay_commit(top, &held.shut, &of, &tree, &head)?;
+                git::move_head(top, &held.shut, &new, &head)?;
+            }
+        }
+    }
     let o = git::rebase_continue(top)?;
     ended(repo, open, &held.shut, &o, &tip, &onto)
 }
@@ -357,21 +379,32 @@ fn not_ours(read: &dyn Fn(&str) -> std::io::Result<String>) -> Option<String> {
     }
     for (f, what) in [
         ("gpg_sign_opt", "it signs"),
-        ("strategy", "it names a merge strategy"),
+        ("strategy", "it names a merge strategy of its own"),
         ("autostash", "it holds a stash"),
         ("update-refs", "it moves other branches"),
     ] {
         // Git leaves `update-refs` empty when there is nothing in it.
-        if there(f) && !read(f).is_ok_and(|s| s.trim().is_empty()) {
+        // The strategy is there where git config names one, as `Shut::for_rebase` does.
+        let plain = |s: String| match f {
+            "strategy" => matches!(s.trim(), "ort" | "recursive"),
+            _ => s.trim().is_empty(),
+        };
+        if there(f) && !read(f).is_ok_and(plain) {
             return Some(what.into());
         }
     }
-    let todo = match read("git-rebase-todo") {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        Err(_) => return Some("its list of steps cannot be read".into()),
+    let steps = |f: &str| match read(f) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
+        r => r,
     };
-    todo.lines()
+    let (Ok(todo), Ok(done)) = (steps("git-rebase-todo"), steps("done")) else {
+        return Some("its list of steps cannot be read".into());
+    };
+    // The step it stopped at too: an `edit` or `squash` has its own commit to make.
+    done.lines()
+        .last()
+        .into_iter()
+        .chain(todo.lines())
         .filter_map(|l| l.split_whitespace().next())
         .find(|w| !matches!(*w, "pick" | "p" | "noop") && !w.starts_with('#'))
         .map(|w| format!("it has the step {}", git::esc_text(w)))
@@ -381,9 +414,8 @@ fn not_ours(read: &dyn Fn(&str) -> std::io::Result<String>) -> Option<String> {
 /// `5w commit` reads them. The worktree was clean when the rebase began, so
 /// they are the resolution, new files included. Refused while a file git left
 /// in conflict still holds its markers.
-fn resolved(top: &Path, shut: &Shut) -> Res<Vec<Change>> {
+fn resolved(top: &Path, shut: &Shut, stopped: Option<&str>) -> Res<Vec<Change>> {
     let (index, unmerged) = index(top, shut)?;
-    let stopped = git::rev(top, "REBASE_HEAD");
     let filemode = commit::filemode(top);
     let mut set = Vec::new();
     for e in commit::split_z(&git::worktree_status(top, shut)?) {
@@ -402,7 +434,7 @@ fn resolved(top: &Path, shut: &Shut) -> Res<Vec<Change>> {
             continue;
         }
         if conflict.is_some()
-            && let Some(sha) = &stopped
+            && let Some(sha) = stopped
             && holds_marker(top, path, sha)?
         {
             bail!(
@@ -459,19 +491,32 @@ fn holds_marker(top: &Path, path: &[u8], sha: &str) -> Res<bool> {
     let Got::File(f, _) = commit::open_in(top, path)? else {
         return Ok(false);
     };
-    for line in BufReader::new(f).split(b'\n') {
-        let line = line.map_err(|e| format!("{}: {e}", git::esc_bytes(path)))?;
+    marked(BufReader::new(f), sha).map_err(|e| format!("{}: {e}", git::esc_bytes(path)))
+}
+
+/// `holds_marker` of what `r` reads. Only the start of a line is kept: a marker is
+/// there, and the caller's line may be as long as the disk is large.
+fn marked(mut r: impl BufRead, sha: &str) -> std::io::Result<bool> {
+    const KEPT: u64 = 1024;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if (&mut r).take(KEPT).read_until(b'\n', &mut line)? == 0 {
+            return Ok(false);
+        }
+        if line.last() != Some(&b'\n') {
+            r.skip_until(b'\n')?;
+        }
         let label = line
             .iter()
             .position(|b| *b != b'>')
             .filter(|n| *n > 0)
             .and_then(|n| line[n..].strip_prefix(b" "));
-        let named = label.and_then(|l| l.split(|b| b" \r:".contains(b)).next());
+        let named = label.and_then(|l| l.split(|b| b" \r\n:".contains(b)).next());
         if named.is_some_and(|n| n.len() >= 4 && sha.as_bytes().starts_with(n)) {
             return Ok(true);
         }
     }
-    Ok(false)
 }
 
 /// Say how git left the rebase of `open`, begun at `tip`: done, or stopped, which
