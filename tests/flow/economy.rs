@@ -821,7 +821,7 @@ fn a_brief_for_a_branch_cut_before_a_split_says_to_rebase() {
         assert_eq!(
             lines,
             [
-                "rebase: bee/task-2 lacks plan/bee.md — it is stacked on ara/task-1, so read them on main"
+                "rebase: bee/task-2 lacks plan/bee.md — it is stacked on ara/task-1: read them with git show main:<path>"
             ],
             "{b}"
         );
