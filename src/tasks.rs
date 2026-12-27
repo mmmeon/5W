@@ -1371,7 +1371,7 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
             .filter(|p| *p != repo.trunk && crate::git::branch_exists(&repo.primary, p));
         let how = match (hardened, stacked) {
             (_, Some(p)) => format!(
-                "it is stacked on {}, so read them on {}",
+                "it is stacked on {}: read them with git show {}:<path>",
                 crate::git::esc_text(&p),
                 crate::git::esc_text(&repo.trunk)
             ),
@@ -2285,7 +2285,7 @@ fn submit(repo: &Repo, args: &[String]) -> Res<()> {
                 .find(|s| git::dirty_deep(&wt, std::slice::from_ref(*s)).unwrap_or(true));
             if let Some(s) = sub {
                 bail!(
-                    "{branch} has uncommitted files in its submodule {} (in {}); remove or commit them there, then submit",
+                    "{branch} has uncommitted files in its submodule {} (in {}); clean them there, then submit",
                     s.path,
                     wt.display()
                 );

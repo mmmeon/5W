@@ -1559,7 +1559,7 @@ fn commit_all_passes_over_a_submodule_at_its_recorded_commit_whatever_it_holds()
     let err = r.refuses(&r.main, &["submit", "1", "s/sub"]);
     assert!(
         err.contains("has uncommitted files in its submodule sub (in ")
-            && err.contains("remove or commit them there, then submit")
+            && err.contains("clean them there, then submit")
             && !err.contains("5w commit"),
         "{err}"
     );
