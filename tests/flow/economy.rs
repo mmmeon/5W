@@ -790,9 +790,21 @@ fn a_brief_for_a_branch_cut_before_a_split_says_to_rebase() {
         ["rebase: ara/task-1 lacks plan/ara.md — git rebase main in its worktree first"],
         "{b}"
     );
-    let wt = r.wt("ara/task-1");
-    r.git(&wt, &["rebase", "-q", "main"]);
-    assert!(!r.ok(&r.main, &["delegate", "1"]).contains("rebase"));
+    // Hardened, the command a sandboxed worker can run.
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    let b = r.ok(&r.main, &["delegate", "1"]);
+    let lines: Vec<&str> = b.lines().filter(|l| l.starts_with("rebase: ")).collect();
+    assert_eq!(
+        lines,
+        ["rebase: ara/task-1 lacks plan/ara.md — 5w wt rebase ara/task-1 first"],
+        "{b}"
+    );
+    r.ok(&r.main, &["wt", "rebase", "ara/task-1"]);
+    assert!(
+        !r.ok(&r.main, &["delegate", "1"])
+            .lines()
+            .any(|l| l.starts_with("rebase: "))
+    );
 }
 
 /// A section counts only when marked (#151): a parenthesised size or a bare

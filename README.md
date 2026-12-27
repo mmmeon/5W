@@ -1344,7 +1344,8 @@ The queue is read by agents, so every read is priced in tokens.
   measures what an entry resolves to against `doc_max_kb`. Where to cut the prose is the project's
   call; `5w` splits nothing. Docs resolve against the primary checkout (a bare repository: the
   trunk's tip), so a branch cut before the split may lack a cited file: the brief then adds
-  `rebase: <branch> lacks plan/faces.md — git rebase main in its worktree first`. A brief cites
+  `rebase: <branch> lacks plan/faces.md — git rebase main in its worktree first` (hardened, it names
+`5w wt rebase <branch>`, which a sandboxed worker can run). A brief cites
   nothing outside the checkout: a citation in a task's text that is absolute, holds `..`, or leads
   out through a symlink is left out, and so is a doc that is not there (a link to nothing too), so a
   brief never tells whether a path outside exists; `doctor` notes a `delegate.context` entry left
@@ -1713,6 +1714,27 @@ narrows hundreds of branches to the possible copies in one git call.
 5w wt rebase [<branch>] [--continue | --abort]
 5w wt unstage [<branch>]
 ```
+
+With `.git` read-only to the caller, git still reads (`status`, `diff`, `log`, `show`, `blame`,
+`grep`) and `git apply` still writes files; whatever writes the index or a ref fails. Each common
+task has a way, and `5w delegate` gives the worker the same in one `sandbox:` line where the
+repository is hardened:
+
+| Task | For a caller who cannot write `.git` |
+|---|---|
+| a branch and its worktree; removing one | `5w wt new`, `wt add`, `wt rm`, `wt prune` |
+| commit | `5w commit -m <msg> --all`, or `-- <path>...` |
+| rename, delete | on the files, then `5w commit --all` |
+| discard an edit | `git show HEAD:<path> > <path>` |
+| undo or pick a commit | `git diff <c>~ <c> \| git apply -R` (without `-R` to pick), then `5w commit` |
+| bring the branch up to date, resolve a conflict | `5w wt rebase`, then `--continue` or `--abort` |
+| drop what a killed `5w commit` left staged | `5w wt unstage` |
+| stash | none: commit the work in progress |
+| amend | none, on purpose: a fix is a commit on top |
+| a worktree of the harness's own (under `.git/worktrees`, outside the worktree root) | not made from a sandbox, and `5w commit` refuses one: `5w wt new` |
+| a submodule's pin | yours: `5w commit` passes over a submodule at its recorded commit, whatever a build left in it, and refuses one checked out elsewhere |
+| a commit on the trunk in the primary checkout | yours; 5w commits only its own queue edits there |
+| fetch, pull, push, tag | yours |
 
 A sandbox that keeps `.git/worktrees` read-only (above) lets an agent edit a worktree's files but
 not commit there: git writes the worktree's index, HEAD and reflog under

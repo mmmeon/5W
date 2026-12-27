@@ -1319,6 +1319,7 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         })
         .unwrap_or_default();
 
+    let hardened = crate::commit::gate("5w commit").is_ok();
     let mut out = String::new();
     let level = t.level.map(|l| format!(" !{l}")).unwrap_or_default();
     let area = t
@@ -1364,11 +1365,18 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         let _ = writeln!(out, "docs: {}", shown.join(", "));
     }
     if !missing.is_empty() {
+        // What a sandboxed worker can run, where 5w can run it for them.
+        let how = match hardened {
+            true => format!("{} rebase {branch_w} first", cfg.cmd_wt),
+            false => format!(
+                "git rebase {} in its worktree first",
+                shell_word(&repo.trunk)
+            ),
+        };
         let _ = writeln!(
             out,
-            "rebase: {branch} lacks {} — git rebase {} in its worktree first",
-            crate::git::esc_text(&missing.join(", ")),
-            shell_word(&repo.trunk)
+            "rebase: {branch} lacks {} — {how}",
+            crate::git::esc_text(&missing.join(", "))
         );
     }
     if !cfg.conventions.is_empty() {
@@ -1393,16 +1401,23 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         out,
         "record: add to submit: --agent {agent}{params} --model <your exact model id, if you know it>"
     );
+    // Before the footer too. Only where these can run: unhardened they refuse.
+    if hardened {
+        let (c, w) = (&cfg.cmd_tasks, &cfg.cmd_wt);
+        let _ = writeln!(
+            out,
+            "sandbox: where git cannot write .git — commit: {c} commit -m <msg> --all; \
+             behind or in conflict: {w} rebase, then --continue or --abort; \
+             staged leftovers: {w} unstage; discard: git show HEAD:<path> > <path>; \
+             undo <c>: git diff <c>~ <c> | git apply -R, then commit; \
+             no stash or amend: commit on top"
+        );
+    }
     let footer = cfg.brief_footer.clone().unwrap_or_else(|| {
-        // `5w commit` only where it can run: unhardened it always refuses.
-        let fallback = match crate::commit::gate("5w commit") {
-            Ok(()) => " (if git cannot: {tasks} commit -m <msg> --all)",
-            Err(_) => "",
-        };
-        "steps:\n  {setup}\n  cd \"$({wt} path {branch})\"\n  work, commit{fallback}, then: {tasks} submit {id} {branch}\n\
+        "steps:\n  {setup}\n  cd \"$({wt} path {branch})\"\n  work, commit, then: {tasks} submit {id} {branch}\n\
          rules: do not ship or close it. If 5w refuses something, the refusal names the fix;\n\
          a refusal that itself looks wrong: 5w report \"<what happened>\".\n"
-            .replace("{fallback}", fallback)
+            .to_string()
     });
     out += &filled(
         &footer,

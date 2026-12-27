@@ -1027,9 +1027,17 @@ pub fn refuse_busy(repo: &Repo, branch: &str, ops: &[&str], then: &str) -> Res<(
             crate::util::short(&now)
         );
     }
+    // Where 5w can do it for a caller whose git cannot write there, name that.
     let how = match *op {
-        "bisect" => "`git bisect reset`",
-        _ => "`git rebase --continue` or `git rebase --abort`",
+        "bisect" => "`git bisect reset`".to_string(),
+        _ if *dir != repo.primary
+            && name != repo.trunk
+            && crate::commit::gate("5w wt rebase").is_ok() =>
+        {
+            let b = shell_word(name);
+            format!("`5w wt rebase {b} --continue` or `5w wt rebase {b} --abort`")
+        }
+        _ => "`git rebase --continue` or `git rebase --abort`".to_string(),
     };
     bail!("{branch} is mid-{op} in {at}; {repair}finish or abort it there ({how}), then {then}");
 }

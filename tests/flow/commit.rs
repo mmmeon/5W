@@ -1476,4 +1476,86 @@ fn the_brief_suggests_5w_commit_only_where_it_can_run() {
     harden(&r);
     let brief = r.ok(&r.main, &["delegate", "1"]);
     assert!(brief.contains("5w commit -m <msg> --all"), "{brief}");
+    // One line for what git cannot do in a sandbox, a project's own footer or not.
+    let line = |brief: &str| -> String {
+        let l: Vec<&str> = brief
+            .lines()
+            .filter(|l| l.starts_with("sandbox: "))
+            .collect();
+        assert_eq!(l.len(), 1, "{brief}");
+        l[0].to_string()
+    };
+    let l = line(&brief);
+    for want in [
+        "5w commit -m <msg> --all",
+        "5w wt rebase, then --continue or --abort",
+        "5w wt unstage",
+        "git show HEAD:<path> > <path>",
+        "git diff <c>~ <c> | git apply -R",
+        "no stash or amend",
+    ] {
+        assert!(l.contains(want), "{want}: {l}");
+    }
+    assert!(brief.find("sandbox: ") < brief.find("steps:"), "{brief}");
+    r.commit_in(
+        &r.main,
+        ".5w.toml",
+        "[delegate]\nfooter = \"steps:\\n  go {id}\\n\"\n",
+    );
+    let own = r.ok(&r.main, &["delegate", "1"]);
+    assert_eq!(line(&own), l, "{own}");
+    assert!(own.ends_with("steps:\n  go 1\n"), "{own}");
+}
+
+/// A submodule at the commit the branch records is no change, whatever a build
+/// left in it; one checked out elsewhere is, and stays the owner's.
+#[test]
+fn commit_all_passes_over_a_submodule_at_its_recorded_commit_whatever_it_holds() {
+    let r = Repo::new("commit-sub");
+    let up = r.root.join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    r.git(&up, &["init", "-q", "-b", "main"]);
+    r.commit_in(&up, "f", "1\n");
+    r.commit_in(&up, "f", "2\n");
+    let add = ["-c", "protocol.file.allow=always", "submodule"];
+    let mut a = add.to_vec();
+    a.extend(["add", "-q", up.to_str().unwrap(), "sub"]);
+    r.git(&r.main, &a);
+    r.git(&r.main, &["commit", "-qm", "add submodule"]);
+    r.ok(&r.main, &["wt", "new", "s/sub"]);
+    let wt = r.wt("s/sub");
+    let mut u = add.to_vec();
+    u.extend(["update", "-q", "--init", "sub"]);
+    r.git(&wt, &u);
+    harden(&r);
+    let pin = r.git(&wt, &["ls-files", "-s", "sub"]);
+    // Checked out and untouched.
+    write(&wt, "a", "a\n");
+    r.ok(&wt, &["commit", "-m", "a", "--all"]);
+    assert_eq!(head_files(&r, &wt), "a");
+    // A build wrote in it: a new file, and a tracked one changed.
+    write(&wt, "sub/built.o", "o\n");
+    write(&wt, "sub/f", "changed\n");
+    write(&wt, "b", "b\n");
+    r.ok(&wt, &["commit", "-m", "b", "--all"]);
+    assert_eq!(head_files(&r, &wt), "b");
+    assert_eq!(r.git(&wt, &["ls-files", "-s", "sub"]), pin);
+    assert_eq!(
+        std::fs::read_to_string(wt.join("sub/f")).unwrap(),
+        "changed\n"
+    );
+    // Its checkout moved: that is a change to the pin.
+    let before = tip(&r, "s/sub");
+    r.git(
+        &wt.join("sub"),
+        &["checkout", "-q", "-f", "--detach", "HEAD~1"],
+    );
+    write(&wt, "c", "c\n");
+    let err = r.refuses(&wt, &["commit", "-m", "c", "--all"]);
+    assert!(err.contains("sub is a submodule"), "{err}");
+    assert_eq!(tip(&r, "s/sub"), before);
+    // The rest still goes, named.
+    r.ok(&wt, &["commit", "-m", "c", "--", "c"]);
+    assert_eq!(head_files(&r, &wt), "c");
+    assert_eq!(r.git(&wt, &["ls-files", "-s", "sub"]), pin);
 }
