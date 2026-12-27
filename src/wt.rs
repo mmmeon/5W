@@ -1027,9 +1027,21 @@ pub fn refuse_busy(repo: &Repo, branch: &str, ops: &[&str], then: &str) -> Res<(
             crate::util::short(&now)
         );
     }
+    // Where 5w can do it for a caller whose git cannot write there, name that:
+    // only for the branch the rebase is of, in a worktree those commands act in.
+    // One another branch's `--update-refs` is to move, or in a worktree of the
+    // owner's, they would refuse.
+    let own = ["rebase-merge", "rebase-apply"].iter().any(|d| {
+        crate::util::read_nofollow(&admin.join(d).join("head-name"))
+            .is_ok_and(|h| h.trim() == format!("refs/heads/{name}"))
+    });
     let how = match *op {
-        "bisect" => "`git bisect reset`",
-        _ => "`git rebase --continue` or `git rebase --abort`",
+        "bisect" => "`git bisect reset`".to_string(),
+        _ if own && crate::rebase::acts_in(repo, name, dir) => {
+            let (w, b) = (&repo.cfg.cmd_wt, shell_word(name));
+            format!("`{w} rebase {b} --continue` or `{w} rebase {b} --abort`")
+        }
+        _ => "`git rebase --continue` or `git rebase --abort`".to_string(),
     };
     bail!("{branch} is mid-{op} in {at}; {repair}finish or abort it there ({how}), then {then}");
 }

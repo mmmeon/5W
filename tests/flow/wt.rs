@@ -4630,3 +4630,195 @@ fn wt_rebase_continue_leaves_to_the_owner_a_rebase_that_does_more_than_pick() {
         }
     }
 }
+
+/// Everything under `git` made unwritable, as a caller sees a `.git` its
+/// sandbox mounts read-only; put back when dropped. Links are left alone.
+fn sealed(git: &Path) -> Vec<ReadOnly> {
+    let mut all = vec![];
+    let mut dirs = vec![git.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            let t = e.file_type().unwrap();
+            if t.is_dir() {
+                dirs.push(e.path());
+            } else if t.is_file() {
+                all.push(e.path());
+            }
+        }
+        all.push(d);
+    }
+    for p in &all {
+        assert!(
+            p.symlink_metadata().is_ok(),
+            "gone while sealing: {}",
+            p.display()
+        );
+    }
+    all.into_iter().map(ReadOnly::new).collect()
+}
+
+/// `script` under `sh` in `cwd`, as the caller runs git; whether it succeeded.
+fn caller_sh(r: &Repo, cwd: &Path, script: &str) -> bool {
+    let mut c = Command::new("sh");
+    c.args(["-c", script]).current_dir(cwd);
+    env(&mut c, &r.root);
+    c.output().unwrap().status.success()
+}
+
+/// #267: the whole of a task with `.git` unwritable to the caller. Each of the
+/// caller's steps runs with it sealed, so none needs a write there; it is
+/// writable only around the 5w calls, which a sandbox lets out.
+#[test]
+fn a_task_goes_from_worktree_to_trunk_with_a_caller_who_never_writes_dot_git() {
+    let r = Repo::new("ro-flow");
+    // The trunk's commit below is plain git, whose maintenance would still be
+    // writing in the background when the next seal goes on.
+    r.git(&r.main, &["config", "maintenance.auto", "false"]);
+    r.ok(&r.main, &["add", "code"]);
+    harden(&r);
+    let git = r.main.join(".git");
+    r.ok(&r.main, &["wt", "new", "work/task-1"]);
+    let wt = r.wt("work/task-1");
+    let tip = || tip_of(&r, "work/task-1");
+    let before = tip();
+    {
+        let _s = sealed(&git);
+        std::fs::write(wt.join("README"), "ours\n").unwrap();
+        std::fs::write(wt.join("new.txt"), "n\n").unwrap();
+        // Reading works; nothing that writes does.
+        let st = r.git(&wt, &["status", "--porcelain"]);
+        assert!(st.contains("README") && st.contains("new.txt"), "{st}");
+        assert!(r.git(&wt, &["diff"]).contains("+ours"));
+        for w in [
+            "git add new.txt",
+            "git commit -qam m",
+            "git stash",
+            "git restore README",
+        ] {
+            assert!(!caller_sh(&r, &wt, w), "{w}");
+        }
+        assert_eq!(tip(), before);
+    }
+    r.ok(&r.main, &["commit", "work/task-1", "-m", "work", "--all"]);
+    assert_eq!(r.git(&wt, &["status", "--porcelain"]), "");
+    {
+        // Discard an edit: the file as HEAD has it, written by the caller.
+        let _s = sealed(&git);
+        std::fs::write(wt.join("README"), "scratch\n").unwrap();
+        assert!(caller_sh(&r, &wt, "git show HEAD:README > README"));
+        assert_eq!(r.git(&wt, &["status", "--porcelain"]), "");
+        // A binary file, which a plain diff would not carry.
+        std::fs::write(wt.join("extra"), b"\0\x01e\n").unwrap();
+    }
+    r.ok(&r.main, &["commit", "work/task-1", "-m", "extra", "--all"]);
+    {
+        // Undo that commit: its diff applied in reverse, to the files alone.
+        let _s = sealed(&git);
+        assert!(!caller_sh(&r, &wt, "git revert --no-edit HEAD"));
+        assert!(!caller_sh(&r, &wt, "git diff HEAD~ HEAD | git apply -R"));
+        assert!(caller_sh(
+            &r,
+            &wt,
+            "git diff --binary --no-ext-diff HEAD~ HEAD | git apply -R"
+        ));
+        assert!(!wt.join("extra").exists());
+    }
+    r.ok(
+        &r.main,
+        &["commit", "work/task-1", "-m", "undo extra", "--all"],
+    );
+    assert_eq!(
+        r.git(&wt, &["ls-files"]),
+        r.git(&wt, &["ls-tree", "-r", "--name-only", "HEAD~2"])
+    );
+    // The trunk moves under it, on the same line.
+    r.commit_in(&r.main, "README", "theirs\n");
+    {
+        // Git may exit 0 where it could not write its rebase's state: nothing moved.
+        let _s = sealed(&git);
+        let at = tip();
+        caller_sh(&r, &wt, "git rebase main");
+        assert_eq!(tip(), at);
+        assert_eq!(
+            r.git(&wt, &["symbolic-ref", "HEAD"]),
+            "refs/heads/work/task-1"
+        );
+        assert!(!git.join("worktrees/work-task-1/rebase-merge").exists());
+    }
+    let err = r.refuses(&r.main, &["wt", "rebase", "work/task-1"]);
+    assert!(err.contains("in conflict: README"), "{err}");
+    {
+        let _s = sealed(&git);
+        assert!(r.git(&wt, &["status", "--porcelain"]).contains("README"));
+        std::fs::write(wt.join("README"), "both\n").unwrap();
+        assert!(!caller_sh(&r, &wt, "git add README"));
+        caller_sh(&r, &wt, "git rebase --continue");
+        assert!(r.git(&wt, &["ls-files", "-u"]).contains("README"));
+        assert!(git.join("worktrees/work-task-1/rebase-merge").exists());
+    }
+    r.ok(&r.main, &["wt", "rebase", "work/task-1", "--continue"]);
+    assert_eq!(r.git(&wt, &["rev-parse", "HEAD~3"]), tip_of(&r, "main"));
+    assert_eq!(r.git(&wt, &["status", "--porcelain"]), "");
+    r.ok(&r.main, &["submit", "1", "work/task-1"]);
+    r.ok(&r.main, &["accept", "1"]);
+    r.ok(&r.main, &["ship", "work/task-1"]);
+    assert_eq!(r.git(&r.main, &["show", "main:README"]), "both");
+    assert_eq!(r.git(&r.main, &["show", "main:new.txt"]), "n");
+    assert!(
+        !r.git(&r.main, &["ls-tree", "--name-only", "main"])
+            .contains("extra")
+    );
+    assert!(!wt.exists());
+}
+
+/// #267: a branch another command finds mid-rebase is finished by the command a
+/// sandboxed caller can run, where that command runs.
+#[test]
+fn a_branch_found_mid_rebase_names_5w_wt_rebase_where_it_can_run() {
+    let (r, _wt) = stopped("rebase-busy-names");
+    let err = r.refuses(&r.main, &["ship", "s/r"]);
+    assert!(
+        err.contains("s/r is mid-rebase in ")
+            && err.contains("`5w wt rebase s/r --continue` or `5w wt rebase s/r --abort`")
+            && !err.contains("git rebase"),
+        "{err}"
+    );
+    assert_eq!(err.trim().lines().count(), 1, "{err}");
+    // A worktree those commands do not act in (outside the worktree root): git's own.
+    let out_wt = r.root.join("elsewhere");
+    r.git(
+        &r.main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "o/r",
+            out_wt.to_str().unwrap(),
+            "s/r~0",
+        ],
+    );
+    git_may_conflict(&r, &out_wt, &["rebase", "main"]);
+    let err = r.refuses(&r.main, &["ship", "o/r"]);
+    assert!(
+        err.contains("o/r is mid-rebase in ")
+            && err.contains("`git rebase --continue` or `git rebase --abort`")
+            && !err.contains("wt rebase"),
+        "{err}"
+    );
+    git_may_conflict(&r, &out_wt, &["rebase", "--abort"]);
+    // Unhardened that command refuses, so git's own is named.
+    std::fs::remove_file(r.root.join("config/5w/repos")).unwrap();
+    let err = r.refuses(&r.main, &["ship", "s/r"]);
+    assert!(
+        err.contains("`git rebase --continue` or `git rebase --abort`")
+            && !err.contains("5w wt rebase"),
+        "{err}"
+    );
+    // The command it named for s/r, hardened, does end it.
+    harden(&r);
+    r.ok(&r.main, &["wt", "rebase", "s/r", "--abort"]);
+    let err = r.refuses(&r.main, &["ship", "s/r"]);
+    assert!(!err.contains("mid-rebase"), "{err}");
+}
