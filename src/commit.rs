@@ -56,18 +56,39 @@ const HOOKS: [&str; 7] = [
     "pre-auto-gc",
 ];
 
-/// The one place that decides whether `5w commit` may run at all. Unhardened,
+/// A command that acts in a worktree for a caller who cannot: `5w commit`, and
+/// those in `rebase`.
+pub struct Who {
+    pub name: &'static str,
+    /// Whether it makes commits, and is held to what else a commit there would
+    /// run: signing, hooks (`HOOKS` and `hooks`) and the drivers `attrs` names.
+    pub commits: bool,
+    pub hooks: &'static [&'static str],
+    pub attrs: &'static [&'static str],
+    /// What its git calls run with.
+    pub shut: fn(&Path) -> Res<Shut>,
+}
+
+const COMMIT: Who = Who {
+    name: "5w commit",
+    commits: true,
+    hooks: &[],
+    attrs: &["filter"],
+    shut: Shut::new,
+};
+
+/// The one place that decides whether `5w commit` or its like (`cmd`) may run at all. Unhardened,
 /// the repository is whatever the caller's directory and the worktree's `.git`
 /// gitfile lead git to — the caller's choice, with its own config — so a
 /// command whose only purpose is to act unsandboxed for that caller runs only
 /// where the owner's allowlist pins the repository (`git::hardened`). Relax
 /// it here, and only here.
-pub fn gate() -> Res<()> {
+pub fn gate(cmd: &str) -> Res<()> {
     if git::hardened().is_some() {
         return Ok(());
     }
     bail!(
-        "5w commit runs only hardened: the owner lists this repository in ~/.config/5w/repos (see the README, Committing from a sandbox); until then the owner commits"
+        "{cmd} runs only hardened: the owner lists this repository in ~/.config/5w/repos (see the README, Committing from a sandbox); until then the owner does it"
     )
 }
 
@@ -87,7 +108,7 @@ pub fn before_repo(args: &[String]) -> Option<Res<()>> {
         }
         i += 1;
     }
-    gate().err().map(Err)
+    gate(COMMIT.name).err().map(Err)
 }
 
 pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
@@ -131,48 +152,17 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         (true, None) => None,
         (false, Some(p)) => Some(p),
     };
-    gate()?;
-    let (branch, top) = worktree(repo, branch)?;
+    gate(COMMIT.name)?;
+    let (branch, top) = worktree(repo, &COMMIT, branch)?;
     let shown = git::esc_path(&top);
     let git_dir = git::worktree_git_dir(&top)?;
     if let Some(what) = in_progress(&git_dir) {
-        bail!(
-            "{shown} is in the middle of a {what}; the owner finishes or aborts it, then run again"
-        );
-    }
-    // The owner's key must not vouch for what the caller wrote: no signature,
-    // and no unsigned commit where the owner signs either (it would be the one
-    // unsigned commit in a signed history), so the owner commits.
-    if git::signs_commits(&top) {
-        bail!(
-            "git config sets commit.gpgsign, and 5w commit never signs what its caller wrote with your key; commit in {shown} yourself (git commit -S), or set commit.gpgsign false"
-        );
+        return Err(in_middle(repo, &top, what));
     }
     let rerun = writable::command_line(&format!("{} commit", repo.cfg.cmd_tasks), args);
-    writable::require(
-        repo,
-        &[
-            Part::Path(git_dir.clone()),
-            Part::Path(repo.common.join("objects")),
-            Part::Path(repo.common.join("refs/heads").join(&branch)),
-        ],
-        &rerun,
-    )?;
-    // Only the files format's paths are checked for links: reftable's own
-    // directory, linked elsewhere, would be followed.
-    if let Some(format) = git::config(&top, "extensions.refStorage").filter(|f| f != "files") {
-        bail!(
-            "git config sets extensions.refStorage to {}, and 5w commit writes a branch only where refs are files, whose paths it checks; the owner commits in {shown}",
-            git::esc_text(&format)
-        );
-    }
+    let held = hold(repo, &COMMIT, &branch, &top, &git_dir, &rerun)?;
+    let shut = &held.shut;
     let head = format!("refs/heads/{branch}");
-    git::refuse_linked_ref(&repo.common, &head)?;
-    git::refuse_linked_objects(&repo.common)?;
-    let _lock = Lock::take(&git_dir)?;
-    let shut = Shut::new(&top)?;
-    let lint = hooks(repo, &top)?;
-    filters(&top, &shut)?;
     let tip = git::rev(&top, &head).ok_or_else(|| format!("cannot resolve {head}"))?;
     if git::rev(&top, "HEAD").as_deref() != Some(tip.as_str()) {
         bail!("{shown} moved while 5w commit read it; run again");
@@ -196,7 +186,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         Some(n) => n.iter().any(|r| under(path, r)),
     };
     // Listed by git; status stores nothing, and nothing it says is content.
-    let entries = status(&git::worktree_status(&top, &shut)?);
+    let entries = status(&git::worktree_status(&top, shut)?);
     if let (Some(n), Some(given)) = (&named, &paths) {
         for (r, p) in n.iter().zip(given) {
             // Opened as every path is, unchanged or not: one through a
@@ -210,17 +200,23 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
             }
         }
     }
-    let index = index_entries(&git::index_z(&top, &shut)?)?;
-    let staged: BTreeSet<Vec<u8>> = split_z(&git::staged_z(&top, &shut)?).collect();
-    let zero = "0".repeat(tip.len());
-    let filemode = git::config(&top, "core.fileMode").as_deref() != Some("false");
+    let index = index_entries(&git::index_z(&top, shut)?)?;
+    let staged: BTreeSet<Vec<u8>> = split_z(&git::staged_z(&top, shut)?).collect();
+    let filemode = filemode(&top);
+    let unstage = format!(
+        "{} unstage {}",
+        repo.cfg.cmd_wt,
+        crate::util::shell_word(&branch)
+    );
     let not_named = |p: &[u8]| {
         format!(
-            "{} was staged before 5w commit ran and is not named; name it too, or the owner commits or unstages it",
+            "{} was staged before 5w commit ran and is not named; name it too, or drop what is staged (`{unstage}`), then run again",
             git::esc_bytes(p)
         )
     };
 
+    let way =
+        "5w commit does not record one — leave it out (name other paths), or the owner commits it";
     // Each wanted path as 5w itself reads it: the entry it gets in the index.
     let mut new: BTreeMap<Vec<u8>, Option<(String, String)>> = BTreeMap::new();
     let mut passed = 0;
@@ -236,44 +232,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
             passed += 1;
             continue;
         }
-        if path.ends_with(b"/") {
-            bail!(
-                "{} is a repository inside {shown}; 5w commit does not record one — leave it out (name other paths), or the owner commits it",
-                git::esc_bytes(path)
-            );
-        }
-        // A submodule's entry changes only by its own commit, never by what is
-        // (or is no longer) in its place here: removed, it is refused too.
-        let gitlink = index.get(path).is_some_and(|(m, _)| m == "160000");
-        let got = if gitlink {
-            Got::Dir
-        } else {
-            open_in(&top, path)?
-        };
-        let entry = match got {
-            Got::File(f, exec) => {
-                let keep = index
-                    .get(path)
-                    .filter(|_| !filemode)
-                    .map(|(m, _)| m.clone())
-                    .filter(|m| m == "100644" || m == "100755");
-                let mode = keep.unwrap_or(if exec { "100755" } else { "100644" }.into());
-                Some((mode, git::hash_file(&top, &shut, f)?))
-            }
-            Got::Link(target) => Some(("120000".into(), git::hash_bytes(&top, &shut, &target)?)),
-            Got::Gone => None,
-            // A directory where a file was: the file's deletion. What is in
-            // the directory git lists on its own, a repository with a `/`.
-            Got::Dir if !gitlink => None,
-            Got::Dir => bail!(
-                "{} is a submodule in {shown}; 5w commit does not record one — leave it out (name other paths), or the owner commits it",
-                git::esc_bytes(path)
-            ),
-            Got::Other => bail!(
-                "{} is not a regular file, symlink or directory (a FIFO, socket or device); remove it, or name other paths",
-                git::esc_bytes(path)
-            ),
-        };
+        let entry = read_entry(&top, shut, path, index.get(path), filemode, way)?;
         new.insert(path.clone(), entry);
     }
     // A change staged before this run is refused unless it is exactly what this
@@ -284,7 +243,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         }
         if new.get(s).map(Option::as_ref) != Some(index.get(s)) {
             bail!(
-                "{} has a staged version that differs from the file; the owner commits or unstages it (git restore --staged), then run again",
+                "{} has a staged version that differs from the file; `{unstage}` drops what is staged and leaves the files, then run again",
                 git::esc_bytes(s)
             );
         }
@@ -304,33 +263,25 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
             .map(|s| format!(" ({s} left out; one named after -- is committed)"));
         bail!("nothing to commit in {shown}{}", left.unwrap_or_default());
     }
-    let info = |list: &[Change]| {
-        let mut out = Vec::new();
-        for (path, e) in list {
-            let (mode, oid) = e.clone().unwrap_or(("0".into(), zero.clone()));
-            out.extend_from_slice(format!("{mode} {oid}\t").as_bytes());
-            out.extend_from_slice(path);
-            out.push(0);
-        }
-        out
-    };
-    git::index_info(&top, &shut, &info(&set))?;
+    git::index_info(&top, shut, &index_info(&set, &tip))?;
     let undo = |why: String| -> String {
-        match git::index_info(&top, &shut, &info(&back)) {
+        match git::index_info(&top, shut, &index_info(&back, &tip)) {
             Ok(()) => format!("{why}; nothing committed in {shown}"),
             Err(e) => format!(
                 "{why}; nothing committed in {shown}, and its index could not be put back ({e})"
             ),
         }
     };
-    let tree = git::index_tree(&top, &shut).map_err(undo)?;
+    let tree = git::index_tree(&top, shut).map_err(undo)?;
     if git::tree_of(&top, &tip).ok().as_deref() == Some(tree.as_str()) {
         return Err(undo("nothing to commit".into()));
     }
     // Every check that reads hook or filter config is done: from here on, the
     // calls 5w's own check makes in the worktree are shut as well.
     shut.every_call();
-    if lint && let Err(e) = crate::lint::run(&at(repo, &top), &["--staged".to_string()]) {
+    if held.lint
+        && let Err(e) = crate::lint::run(&at(repo, &top), &["--staged".to_string()])
+    {
         return Err(undo(format!("5w's pre-commit check: {e}")));
     }
     let commit = git::commit_tree_unsigned(&top, &tree, &tip, &message).map_err(|e| {
@@ -345,17 +296,9 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
         .find(|l| !l.trim().is_empty())
         .unwrap_or("")
         .trim();
-    git::move_branch(&top, &shut, &branch, &commit, &tip, "5w commit").map_err(undo)?;
+    git::move_branch(&top, shut, &branch, &commit, &tip, "5w commit").map_err(undo)?;
     let b = git::esc_text(&branch);
-    let next = task_for(repo, &branch)
-        .map(|id| {
-            format!(
-                " — next: {} submit {id} {}",
-                repo.cfg.cmd_tasks,
-                crate::util::shell_word(&branch)
-            )
-        })
-        .unwrap_or_default();
+    let next = next_submit(repo, &branch);
     println!(
         "commit: {b} {} {}{next}",
         crate::util::short(&commit),
@@ -367,8 +310,141 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     Ok(())
 }
 
-/// An index entry to set: the path, and its `(mode, oid)` or none (removed).
-type Change = (Vec<u8>, Option<(String, String)>);
+/// An index entry's `(mode, oid)`.
+pub type Entry = (String, String);
+
+/// An index entry to set: the path, and its mode and object, or none (removed).
+pub type Change = (Vec<u8>, Option<Entry>);
+
+/// `list` as `git::index_info` reads it; `sha` is any object id, for its length.
+pub fn index_info(list: &[Change], sha: &str) -> Vec<u8> {
+    let zero = "0".repeat(sha.len());
+    let mut out = Vec::new();
+    for (path, e) in list {
+        let (mode, oid) = match e {
+            Some((m, o)) => (m.as_str(), o.as_str()),
+            None => ("0", zero.as_str()),
+        };
+        out.extend_from_slice(format!("{mode} {oid}\t").as_bytes());
+        out.extend_from_slice(path);
+        out.push(0);
+    }
+    out
+}
+
+/// Whether git reads the exec bit off the files in `top`.
+pub fn filemode(top: &Path) -> bool {
+    git::config(top, "core.fileMode").as_deref() != Some("false")
+}
+
+/// The index entry `path` gets, read by 5w itself (`open_in`), its content
+/// stored; none for a deletion. `was` is the one it has, whose mode stays where
+/// git does not read modes off files. `way` ends the refusal of a repository.
+pub fn read_entry(
+    top: &Path,
+    shut: &Shut,
+    path: &[u8],
+    was: Option<&Entry>,
+    filemode: bool,
+    way: &str,
+) -> Res<Option<Entry>> {
+    if path.ends_with(b"/") {
+        bail!(
+            "{} is a repository inside {}; {way}",
+            git::esc_bytes(path),
+            git::esc_path(top)
+        );
+    }
+    // A submodule's entry changes only by its own commit, never by what is
+    // (or is no longer) in its place here: removed, it is refused too.
+    if was.is_some_and(|(m, _)| m == "160000") {
+        bail!(
+            "{} is a submodule in {}; {way}",
+            git::esc_bytes(path),
+            git::esc_path(top)
+        );
+    }
+    Ok(match open_in(top, path)? {
+        Got::File(f, exec) => {
+            let keep = was
+                .filter(|_| !filemode)
+                .map(|(m, _)| m.clone())
+                .filter(|m| m == "100644" || m == "100755");
+            let mode = keep.unwrap_or(if exec { "100755" } else { "100644" }.into());
+            Some((mode, git::hash_file(top, shut, f)?))
+        }
+        Got::Link(target) => Some(("120000".into(), git::hash_bytes(top, shut, &target)?)),
+        // A directory where a file was: the file's deletion. What is in the
+        // directory git lists on its own, a repository with a `/`.
+        Got::Gone | Got::Dir => None,
+        Got::Other => bail!(
+            "{} is not a regular file, symlink or directory (a FIFO, socket or device); remove it, or name other paths",
+            git::esc_bytes(path)
+        ),
+    })
+}
+
+/// What `hold` keeps while a command changes a worktree: the lock, and what
+/// every git call there runs with.
+pub struct Held {
+    _lock: Lock,
+    pub shut: Shut,
+    /// 5w's own pre-commit hook is installed, so its check is to be run.
+    lint: bool,
+}
+
+/// Everything asked before `who` has git write in the worktree at `top`, on
+/// `branch`, for a caller who can write its files: that nothing would sign, run
+/// or be skipped unseen, that git can write, and only through real files and
+/// directories, and that no other run is at it.
+pub fn hold(
+    repo: &Repo,
+    who: &Who,
+    branch: &str,
+    top: &Path,
+    git_dir: &Path,
+    rerun: &str,
+) -> Res<Held> {
+    let (cmd, shown) = (who.name, git::esc_path(top));
+    // The owner's key must not vouch for what the caller wrote: no signature,
+    // and no unsigned commit where the owner signs either (it would be the one
+    // unsigned commit in a signed history), so the owner commits.
+    if who.commits && git::signs_commits(top) {
+        bail!(
+            "git config sets commit.gpgsign, and {cmd} never signs what its caller wrote with your key; do it in {shown} yourself with git, or set commit.gpgsign false"
+        );
+    }
+    writable::require(
+        repo,
+        &[
+            Part::Path(git_dir.to_path_buf()),
+            Part::Path(repo.common.join("objects")),
+            Part::Path(repo.common.join("refs/heads").join(branch)),
+        ],
+        rerun,
+    )?;
+    // Only the files format's paths are checked for links: reftable's own
+    // directory, linked elsewhere, would be followed.
+    if let Some(format) = git::config(top, "extensions.refStorage").filter(|f| f != "files") {
+        bail!(
+            "git config sets extensions.refStorage to {}, and {cmd} writes a branch only where refs are files, whose paths it checks; the owner does it in {shown}",
+            git::esc_text(&format)
+        );
+    }
+    git::refuse_linked_ref(&repo.common, &format!("refs/heads/{branch}"))?;
+    git::refuse_linked_objects(&repo.common)?;
+    let lock = Lock::take(git_dir)?;
+    let shut = (who.shut)(top)?;
+    let lint = who.commits && hooks(repo, who, top)?;
+    for attr in who.attrs {
+        undriven(who, top, &shut, attr)?;
+    }
+    Ok(Held {
+        _lock: lock,
+        shut,
+        lint,
+    })
+}
 
 /// Whether the path `path` is `r` or below it; everything for `r` empty.
 fn under(path: &[u8], r: &[u8]) -> bool {
@@ -376,7 +452,7 @@ fn under(path: &[u8], r: &[u8]) -> bool {
     r.is_empty() || path == r || path.strip_prefix(r).is_some_and(|s| s.starts_with(b"/"))
 }
 
-fn split_z(out: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
+pub fn split_z(out: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
     out.split(|b| *b == 0)
         .filter(|e| !e.is_empty())
         .map(<[u8]>::to_vec)
@@ -414,11 +490,11 @@ fn index_entries(out: &[u8]) -> Res<BTreeMap<Vec<u8>, (String, String)>> {
     Ok(m)
 }
 
-/// The branch and the top of the worktree to commit in: the one holding
+/// The branch and the top of the worktree `who` acts in: the one holding
 /// `branch`, or the one 5w was started in. Refused unless it is a 5w
 /// worktree: registered, under the worktree root, not the primary checkout,
 /// on a branch that is neither the trunk nor perennial, nor a symbolic ref.
-fn worktree(repo: &Repo, branch: Option<String>) -> Res<(String, PathBuf)> {
+pub fn worktree(repo: &Repo, who: &Who, branch: Option<String>) -> Res<(String, PathBuf)> {
     let (branch, top) = match branch {
         Some(b) => match git::worktree_of(&repo.primary, &b)? {
             // Checked as every call is: a worktree swapped for a symlink, or
@@ -428,21 +504,21 @@ fn worktree(repo: &Repo, branch: Option<String>) -> Res<(String, PathBuf)> {
                 None => bail!("no worktree for {}", git::esc_text(&b)),
             },
             None => bail!(
-                "no worktree holds {} (`{} add {}` makes one; a branch mid-rebase has none)",
+                "no worktree holds {} (`{wt} add {word}` makes one; a branch mid-rebase has none: `{wt} rebase {word} --continue` or `--abort`)",
                 git::esc_text(&b),
-                repo.cfg.cmd_wt,
-                crate::util::shell_word(&b)
+                wt = repo.cfg.cmd_wt,
+                word = crate::util::shell_word(&b)
             ),
         },
         None => {
             let Some(top) = git::worktree_top(&repo.cwd)? else {
-                bail!("not in a worktree; name the branch: 5w commit <branch> -m <message> ...");
+                bail!(
+                    "not in a worktree; name the branch: {} <branch> ...",
+                    who.name
+                );
             };
             if let Some(what) = in_progress(&git::worktree_git_dir(&top)?) {
-                bail!(
-                    "{} is in the middle of a {what}; the owner finishes or aborts it, then run again",
-                    git::esc_path(&top)
-                );
+                return Err(in_middle(repo, &top, what));
             }
             match git::head_one_level(&top)
                 .and_then(|r| r.strip_prefix("refs/heads/").map(String::from))
@@ -455,44 +531,70 @@ fn worktree(repo: &Repo, branch: Option<String>) -> Res<(String, PathBuf)> {
             }
         }
     };
-    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let shown = git::esc_path(&top);
-    // The queue lives in the primary checkout, and 5w commits it there itself.
-    if real(&top) == real(&repo.primary) {
+    allowed(repo, who, &branch, &top)?;
+    if git::head_one_level(&top) != Some(format!("refs/heads/{branch}")) {
         bail!(
-            "{shown} is the primary checkout; 5w commit commits only in a worktree `{} new` made",
-            repo.cfg.cmd_wt
-        );
-    }
-    let b = git::esc_text(&branch);
-    if branch == repo.trunk {
-        bail!("{b} is the trunk: queue edits commit themselves, and code lands with ship");
-    }
-    if repo.is_perennial(&branch) {
-        bail!("{b} is perennial; 5w commit commits only on a branch it ships");
-    }
-    let head = format!("refs/heads/{branch}");
-    if git::head_one_level(&top).as_deref() != Some(head.as_str()) {
-        bail!("{shown} no longer has {b} checked out; run again");
-    }
-    // A branch ref that names another would move that one instead.
-    if git::symbolic_ref(&top, &head).is_some() {
-        bail!("{b} is a symbolic ref to another branch; the owner replaces it with a branch");
-    }
-    let root = repo.wt_root()?;
-    if !real(&top).starts_with(real(&root)) {
-        bail!(
-            "{shown} is not under the worktree root {}; 5w commit commits only in a worktree `{} new` made",
-            git::esc_path(&root),
-            repo.cfg.cmd_wt
+            "{} no longer has {} checked out; run again",
+            git::esc_path(&top),
+            git::esc_text(&branch)
         );
     }
     Ok((branch, top))
 }
 
+/// Refuse unless the worktree at `top`, which holds `branch` or is rebasing it, is
+/// one `who` may act in.
+pub fn allowed(repo: &Repo, who: &Who, branch: &str, top: &Path) -> Res<()> {
+    let cmd = who.name;
+    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let shown = git::esc_path(top);
+    // The queue lives in the primary checkout, and 5w commits it there itself.
+    if real(top) == real(&repo.primary) {
+        bail!(
+            "{shown} is the primary checkout; {cmd} acts only in a worktree `{} new` made",
+            repo.cfg.cmd_wt
+        );
+    }
+    let b = git::esc_text(branch);
+    if branch == repo.trunk {
+        bail!("{b} is the trunk: queue edits commit themselves, and code lands with ship");
+    }
+    if repo.is_perennial(branch) {
+        bail!("{b} is perennial; {cmd} acts only on a branch it ships");
+    }
+    // A branch ref that names another would move that one instead.
+    if git::symbolic_ref(top, &format!("refs/heads/{branch}")).is_some() {
+        bail!("{b} is a symbolic ref to another branch; the owner replaces it with a branch");
+    }
+    let root = repo.wt_root()?;
+    if !real(top).starts_with(real(&root)) {
+        bail!(
+            "{shown} is not under the worktree root {}; {cmd} acts only in a worktree `{} new` made",
+            git::esc_path(&root),
+            repo.cfg.cmd_wt
+        );
+    }
+    Ok(())
+}
+
+/// The refusal while `what` is under way in the worktree at `top`.
+pub fn in_middle(repo: &Repo, top: &Path, what: &str) -> String {
+    let end = match what {
+        "rebase" => format!(
+            "`{} rebase --continue` there finishes it, `--abort` drops it",
+            repo.cfg.cmd_wt
+        ),
+        _ => "the owner finishes or aborts it".to_string(),
+    };
+    format!(
+        "{} is in the middle of a {what}; {end}, then run again",
+        git::esc_path(top)
+    )
+}
+
 /// A rebase, merge, cherry-pick, revert or bisect under way in the worktree
 /// whose git directory is `git_dir`.
-fn in_progress(git_dir: &Path) -> Option<&'static str> {
+pub fn in_progress(git_dir: &Path) -> Option<&'static str> {
     [
         ("rebase-merge", "rebase"),
         ("rebase-apply", "rebase"),
@@ -532,7 +634,7 @@ fn inside(top: &Path, base: &Path, p: &str) -> Res<Vec<u8>> {
 }
 
 /// What `open_in` found at a path.
-enum Got {
+pub enum Got {
     /// A regular file, open, and whether its owner may execute it.
     File(File, bool),
     /// A symlink, by its target (checked to stay inside).
@@ -608,12 +710,12 @@ unsafe extern "C" {
 /// for a link while this runs cannot lead the open outside, as a path handed
 /// to git could. A symlink as the last component is read, not followed, and
 /// must point inside `top`; one on the way is refused.
-fn open_in(top: &Path, rel: &[u8]) -> Res<Got> {
+pub fn open_in(top: &Path, rel: &[u8]) -> Res<Got> {
     use std::io::ErrorKind;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let Some(flags) = OPEN_FLAGS else {
-        bail!("5w commit cannot open files safely on this platform; the owner commits");
+        bail!("5w cannot open the worktree's files safely on this platform; the owner does this");
     };
     let shown = || git::esc_bytes(rel);
     let mut dir = fs::OpenOptions::new()
@@ -705,7 +807,7 @@ fn link_in(top: &Path, rel: &[u8], dir: &File, name: &CString) -> Res<Got> {
     Ok(Got::Link(buf))
 }
 
-/// Held while one `5w commit` stages and commits in a worktree: a second
+/// Held while one `5w commit` or `5w wt rebase` works in a worktree: a second
 /// would commit the first one's paths. An advisory lock (`flock`) on a file in
 /// the worktree's own git directory, so it ends with the process however that
 /// ends, killed included; the file stays (removing it would let a second run
@@ -739,7 +841,7 @@ impl Lock {
         match f.try_lock() {
             Ok(()) => Ok(Lock { _held: f }),
             Err(fs::TryLockError::WouldBlock) => bail!(
-                "another 5w commit is running in this worktree (it holds {shown}); run again when it ends"
+                "another 5w commit is running in this worktree, or a wt rebase (it holds {shown}); run again when it ends"
             ),
             Err(fs::TryLockError::Error(e)) => bail!("{shown}: {e}"),
         }
@@ -750,18 +852,19 @@ impl Lock {
 /// owner's place, and any hook git config defines; whether 5w's own is there,
 /// to run its check here. Hooks are switched off for every call (`Shut`), so a
 /// refusal is about the owner's gate, which skipping would bypass unseen.
-fn hooks(repo: &Repo, top: &Path) -> Res<bool> {
+fn hooks(repo: &Repo, who: &Who, top: &Path) -> Res<bool> {
     use std::os::unix::fs::PermissionsExt;
+    let cmd = who.name;
     if let Some(k) = git::config_hooks(top)?.first() {
         bail!(
-            "git config defines hooks ({}); 5w commit runs no hook and will not skip one, so the owner commits, or removes them",
+            "git config defines hooks ({}); {cmd} runs no hook and will not skip one, so the owner commits, or removes them",
             git::esc_bytes(k)
         );
     }
     let dir = PathBuf::from(git::hooks_dir(top).ok_or("cannot find the hooks directory")?);
     let real = |p: &Path| fs::canonicalize(p).ok();
     let mut lint = false;
-    for kind in HOOKS {
+    for &kind in HOOKS.iter().chain(who.hooks) {
         let path = dir.join(kind);
         // What git would run: an executable file, through a symlink too.
         if !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
@@ -783,7 +886,7 @@ fn hooks(repo: &Repo, top: &Path) -> Res<bool> {
             }
         }
         bail!(
-            "the {kind} hook {} is not 5w's, or is where whoever commits may change it; 5w commit runs no hook and will not skip one, so the owner commits, or removes it",
+            "the {kind} hook {} is not 5w's, or is where whoever commits may change it; {cmd} runs no hook and will not skip one, so the owner commits, or removes it",
             git::esc_path(&path)
         );
     }
@@ -791,23 +894,29 @@ fn hooks(repo: &Repo, top: &Path) -> Res<bool> {
 }
 
 /// Refuse when the attributes the caller writes name, for any path in the
-/// worktree, a filter driver git config defines. Every call runs with the
-/// drivers emptied (`Shut`) and content is hashed without filters, so this
-/// keeps out a commit that stores unfiltered what the owner's setup filters.
-fn filters(top: &Path, shut: &Shut) -> Res<()> {
-    let drivers = git::filter_drivers(top)?;
+/// worktree, a driver of the kind `attr` (`filter`, `merge`) git config defines.
+/// Every call runs with the drivers switched off (`Shut`) and content is hashed
+/// without filters, so this keeps out a commit that stores unfiltered what the
+/// owner's setup filters, or merges as text what it merges its own way.
+fn undriven(who: &Who, top: &Path, shut: &Shut, attr: &str) -> Res<()> {
+    let drivers = git::drivers(top, attr)?;
     if drivers.is_empty() {
         return Ok(());
     }
     let paths = git::worktree_paths(top, shut)?;
-    if let Some((path, name)) = git::filter_attrs(top, shut, &paths)?
+    if let Some((path, name)) = git::attrs(top, shut, attr, &paths)?
         .into_iter()
         .find(|(_, v)| drivers.contains(v))
     {
+        let without = match attr {
+            "filter" => "store the file unfiltered",
+            _ => "merge the file without it",
+        };
         bail!(
-            "{} has filter={} from the worktree's attributes, a driver git config defines; 5w commit runs no filter and will not store the file unfiltered, so the owner commits, or the attribute goes",
+            "{} has {attr}={} from the worktree's attributes, a driver git config defines; {} runs no {attr} driver and will not {without}, so the owner does this, or the attribute goes",
             git::esc_bytes(&path),
-            git::esc_bytes(&name)
+            git::esc_bytes(&name),
+            who.name
         );
     }
     Ok(())
@@ -820,6 +929,19 @@ fn at(repo: &Repo, top: &Path) -> Repo {
         cwd: top.to_path_buf(),
         ..repo.clone()
     }
+}
+
+/// ` — next: 5w submit <id> <branch>`, when a task names `branch`.
+pub fn next_submit(repo: &Repo, branch: &str) -> String {
+    task_for(repo, branch)
+        .map(|id| {
+            format!(
+                " — next: {} submit {id} {}",
+                repo.cfg.cmd_tasks,
+                crate::util::shell_word(branch)
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// The open task that names `branch`, or whose suggested branch it is.

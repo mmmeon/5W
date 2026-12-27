@@ -27,6 +27,12 @@ usage: 5w wt <command> [args]
   rm <branch> [--force]       Remove the worktree; the branch is kept
   prune [--yes]               List branches with no commits past their parent, no task naming
                               them and a clean worktree (or none); --yes removes both
+  rebase [<branch>] [--continue | --abort]
+                              Replay the branch on its recorded parent, from outside a sandbox that
+                              cannot (hardened only). At a conflict it stops and names the files:
+                              edit them, then --continue takes every change in the worktree;
+                              --abort puts the branch back
+  unstage [<branch>]          Put the worktree's index back to HEAD, its files untouched (hardened only)
   link [<branch>|<path>]      Re-link gitignored artifacts into a worktree of this repository
                               (default: the one you stand in; never the primary)
   install [<branch>|<path>]   Run the configured install command in such a worktree
@@ -118,6 +124,8 @@ fn dispatch(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
             };
             prune(repo, yes)
         }
+        "rebase" => crate::rebase::run(repo, rest),
+        "unstage" => crate::rebase::unstage(repo, rest),
         "link" => link(repo, &target(repo, cmd, rest)?).map(|_| ()),
         "install" => match install(repo, &target(repo, cmd, rest)?)? {
             Some(refused) => Err(refused),
@@ -137,7 +145,7 @@ fn dispatch(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
 
 /// A refusal for a `--flag` the wt command does not take, worded as the queue
 /// commands word theirs.
-fn unknown_flag(repo: &Repo, cmd: &str, flag: &str) -> String {
+pub fn unknown_flag(repo: &Repo, cmd: &str, flag: &str) -> String {
     format!(
         "unknown flag {flag} for wt {cmd} ({} wt {cmd} --help)",
         repo.cfg.cmd_tasks
@@ -456,6 +464,21 @@ fn rerun(repo: &Repo, cmd: &str, args: &[String]) -> String {
 /// The `wt` arguments that record `parent` as `branch`'s.
 pub fn reparenting(branch: &str, parent: &str) -> String {
     format!("reparent {} {}", shell_word(branch), shell_word(parent))
+}
+
+/// The branches git config records `branch` as the parent of, there or not.
+pub fn children(repo: &Repo, branch: &str) -> Vec<String> {
+    git::config_matching(&repo.primary, r"^git-town-branch\..*\.parent$")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(_, parent)| *parent == branch)
+        .filter_map(|(key, _)| {
+            key.strip_prefix("git-town-branch.")?
+                .strip_suffix(".parent")
+                .map(String::from)
+        })
+        .collect()
 }
 
 /// The one line for a setting `.git/config` would not take, which a sandbox can mount

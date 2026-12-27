@@ -3923,13 +3923,17 @@ pub fn staged_names_from(dir: &Path, rev: &str, env: &[(&str, &str)]) -> Res<Out
     )
 }
 
+/// Git's own English, for the callers that read why it stopped; and its own word
+/// in the reflog, which the environment could otherwise set to any text.
+const REBASE_ENV: [(&str, &str); 2] = [("LC_ALL", "C"), ("GIT_REFLOG_ACTION", "rebase")];
+
 /// Replay `branch`'s commits above `upstream` onto `onto`, in `dir`'s worktree.
 pub fn rebase_onto(dir: &Path, onto: &str, upstream: &str) -> Res<Out> {
     subs_kept(&locate(dir)?, &[onto, "HEAD"])?;
     raw(
         dir,
         &["rebase", "--onto", onto, "--end-of-options", upstream],
-        &[("LC_ALL", "C")],
+        &REBASE_ENV,
         None,
     )
 }
@@ -3940,14 +3944,30 @@ pub fn rebase(dir: &Path, onto: &str) -> Res<Out> {
     raw(
         dir,
         &["rebase", "--end-of-options", onto],
-        &[("LC_ALL", "C")],
+        &REBASE_ENV,
         None,
     )
 }
 
+/// Go on with the rebase stopped in `dir`'s worktree, its conflicts resolved in
+/// the index. `git commit` runs under it, whose status looks inside submodules.
+pub fn rebase_continue(dir: &Path) -> Res<Out> {
+    subs_kept(&locate(dir)?, &["HEAD"])?;
+    raw(dir, &["rebase", "--continue"], &REBASE_ENV, None)
+}
+
 /// Abandon a rebase in progress, leaving the branch where it started.
-pub fn rebase_abort(dir: &Path) {
-    let _ = raw(dir, &["rebase", "--abort"], &[], None);
+pub fn rebase_abort(dir: &Path) -> Res<Out> {
+    raw(dir, &["rebase", "--abort"], &REBASE_ENV, None)
+}
+
+/// `subs_kept` over every commit a rebase of `tip` onto `onto` replays, not only
+/// its ends: a submodule one commit adds and a later one drops is merged too.
+pub fn subs_kept_replaying(dir: &Path, onto: &str, tip: &str) -> Res<()> {
+    let own = rev_list(dir, &format!("{onto}..{tip}"))?;
+    let base = merge_base_opt(dir, onto, tip);
+    let revs: Vec<&str> = own.lines().chain(base.as_deref()).chain([onto]).collect();
+    subs_kept(&locate(dir)?, &revs)
 }
 
 /// Put the checked-out branch, the index and the working tree back to `sha`.
@@ -4517,8 +4537,8 @@ pub fn tree_with(dir: &Path, common: &Path, base: &str, files: &[(&str, &str)]) 
 // re-read one only to tell whether it changed) and read its attributes. Every
 // such call carries `Shut`: no hook, filter or fsmonitor runs.
 
-/// The hook events a call `5w commit` makes could fire.
-const COMMIT_EVENTS: [&str; 9] = [
+/// The hook events a call `5w commit` or `5w wt rebase` makes could fire.
+const COMMIT_EVENTS: [&str; 14] = [
     "pre-commit",
     "prepare-commit-msg",
     "commit-msg",
@@ -4528,6 +4548,11 @@ const COMMIT_EVENTS: [&str; 9] = [
     "pre-auto-gc",
     "post-rewrite",
     "post-checkout",
+    "pre-rebase",
+    "post-merge",
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
 ];
 
 /// What every call `5w commit` makes runs with: pathspecs read literally, no
@@ -4555,20 +4580,42 @@ impl Shut {
         for e in COMMIT_EVENTS {
             v.extend(["-c".into(), format!("hook.{e}.enabled=false")]);
         }
-        for name in filter_drivers(dir)? {
-            let Some(name) = String::from_utf8(name.clone())
-                .ok()
-                .filter(|n| !n.contains(['=', '\n', '\0']))
-            else {
-                return Err(format!(
-                    "git config defines the filter driver {}, whose name 5w cannot switch off on git's command line; the owner renames or removes it",
-                    esc_bytes(&name)
-                ));
-            };
+        for name in drivers(dir, "filter")? {
+            let name = settable("filter", name)?;
             for k in ["clean", "smudge", "process"] {
                 v.extend(["-c".into(), format!("filter.{name}.{k}=")]);
             }
             v.extend(["-c".into(), format!("filter.{name}.required=false")]);
+        }
+        Ok(Shut(v))
+    }
+
+    /// `new`, for a rebase: nothing git config names runs or signs under it, and
+    /// none of its settings make the rebase another one than asked for. No
+    /// branch but the one checked out moves (`rebase.updateRefs`, which `wt
+    /// setup` turns on), nothing is stashed, no commit is left out by a reflog
+    /// (`forkPoint`), and no editor opens. A merge driver git config defines is
+    /// `false`, which fails: a conflict where it would have run, never a merge
+    /// that quietly keeps one side.
+    pub fn for_rebase(dir: &Path) -> Res<Shut> {
+        let Shut(mut v) = Shut::new(dir)?;
+        for s in [
+            "core.editor=:",
+            "sequence.editor=:",
+            "commit.gpgSign=false",
+            "rebase.backend=merge",
+            "rebase.updateRefs=false",
+            "rebase.autoStash=false",
+            "rebase.autoSquash=false",
+            "rebase.forkPoint=false",
+            "rebase.rebaseMerges=false",
+            "merge.default=text",
+        ] {
+            v.extend(["-c".into(), s.into()]);
+        }
+        for name in drivers(dir, "merge")? {
+            let name = settable("merge", name)?;
+            v.extend(["-c".into(), format!("merge.{name}.driver=false")]);
         }
         Ok(Shut(v))
     }
@@ -4629,12 +4676,13 @@ fn config_keys(dir: &Path, pattern: &str) -> Res<Vec<Vec<u8>>> {
     }
 }
 
-/// The filter drivers git config defines anything for.
-pub fn filter_drivers(dir: &Path) -> Res<Vec<Vec<u8>>> {
-    let mut v: Vec<Vec<u8>> = config_keys(dir, r"^filter\.")?
+/// The drivers of `kind` (`filter`, `merge`) git config defines anything for.
+pub fn drivers(dir: &Path, kind: &str) -> Res<Vec<Vec<u8>>> {
+    let section = format!("{kind}.");
+    let mut v: Vec<Vec<u8>> = config_keys(dir, &format!(r"^{kind}\."))?
         .into_iter()
         .filter_map(|k| {
-            let k = k.strip_prefix(b"filter.")?;
+            let k = k.strip_prefix(section.as_bytes())?;
             let dot = k.iter().rposition(|b| *b == b'.')?;
             Some(k[..dot].to_vec())
         })
@@ -4642,6 +4690,22 @@ pub fn filter_drivers(dir: &Path) -> Res<Vec<Vec<u8>>> {
     v.sort();
     v.dedup();
     Ok(v)
+}
+
+/// The driver's name as `-c` can carry it, or a refusal.
+fn settable(kind: &str, name: Vec<u8>) -> Res<String> {
+    String::from_utf8(name)
+        .map_err(|e| e.into_bytes())
+        .and_then(|n| match n.contains(['=', '\n', '\0']) {
+            true => Err(n.into_bytes()),
+            false => Ok(n),
+        })
+        .map_err(|name| {
+            format!(
+                "git config defines the {kind} driver {}, whose name 5w cannot switch off on git's command line; the owner renames or removes it",
+                esc_bytes(&name)
+            )
+        })
 }
 
 /// The hooks git config defines (`hook.<name>.command` / `.event`), by key.
@@ -4689,10 +4753,10 @@ pub fn worktree_paths(dir: &Path, shut: &Shut) -> Res<Vec<u8>> {
     )
 }
 
-/// The `filter` attribute of each path on `paths` (NUL-separated), as
-/// `(path, value)`: `unspecified`, `set`, `unset` or a driver's name.
-pub fn filter_attrs(dir: &Path, shut: &Shut, paths: &[u8]) -> Res<Vec<(Vec<u8>, Vec<u8>)>> {
-    let out = shut.run(dir, &["check-attr", "-z", "--stdin", "filter"], Some(paths))?;
+/// The attribute `attr` (`filter`, `merge`) of each path on `paths` (NUL-separated),
+/// as `(path, value)`: `unspecified`, `set`, `unset` or a driver's name.
+pub fn attrs(dir: &Path, shut: &Shut, attr: &str, paths: &[u8]) -> Res<Vec<(Vec<u8>, Vec<u8>)>> {
+    let out = shut.run(dir, &["check-attr", "-z", "--stdin", attr], Some(paths))?;
     let f: Vec<&[u8]> = out.split(|b| *b == 0).collect();
     Ok(f.as_chunks::<3>()
         .0
@@ -4752,6 +4816,13 @@ pub fn hash_bytes(dir: &Path, shut: &Shut, bytes: &[u8]) -> Res<String> {
 /// (mode 0 removes the path): no file is read.
 pub fn index_info(dir: &Path, shut: &Shut, input: &[u8]) -> Res<()> {
     shut.run(dir, &["update-index", "-z", "--index-info"], Some(input))
+        .map(|_| ())
+}
+
+/// Put the index of the worktree at `dir` back to its HEAD. No file is written, nor
+/// read: an entry that stays keeps what git knew of its file.
+pub fn index_to_head(dir: &Path, shut: &Shut) -> Res<()> {
+    shut.run(dir, &["read-tree", "--reset", "HEAD"], None)
         .map(|_| ())
 }
 
