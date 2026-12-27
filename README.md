@@ -1346,7 +1346,7 @@ The queue is read by agents, so every read is priced in tokens.
   trunk's tip), so a branch cut before the split may lack a cited file: the brief then adds
   `rebase: <branch> lacks plan/faces.md — git rebase main in its worktree first` (hardened, it names
   `5w wt rebase <branch>`, which a sandboxed worker can run; for a branch stacked on another, which
-  that would not bring the file to, it says to read it on the trunk). A brief cites
+  that would not bring the file to, it says to read it with `git show <trunk>:<path>`). A brief cites
   nothing outside the checkout: a citation in a task's text that is absolute, holds `..`, or leads
   out through a symlink is left out, and so is a doc that is not there (a link to nothing too), so a
   brief never tells whether a path outside exists; `doctor` notes a `delegate.context` entry left
