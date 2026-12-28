@@ -148,10 +148,16 @@ impl HookAt {
         // (`..` taken lexically): git's own answer resolves symlinks, so a
         // linked `.githooks` would read as wherever it points. The hook goes
         // where this text says, and that is the path judged below.
+        let trees = git::worktrees(&repo.primary)?;
         let dir = match git::hooks_path_config(&repo.primary) {
             Some(p) => {
+                let p = PathBuf::from(p);
+                let p = match p.is_absolute() {
+                    true => p,
+                    false => Self::base(repo, kind, &trees)?.join(p),
+                };
                 let mut d = PathBuf::new();
-                for c in repo.primary.join(p).components() {
+                for c in p.components() {
                     match c {
                         std::path::Component::ParentDir => {
                             d.pop();
@@ -180,12 +186,7 @@ impl HookAt {
             repo.common.clone(),
             repo.wt_root_named().0,
         ];
-        roots.extend(
-            git::worktrees(&repo.primary)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|w| w.path),
-        );
+        roots.extend(trees.into_iter().map(|w| w.path));
         let roots: Vec<PathBuf> = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
         // Only `<common>/hooks` is the owner's: the rest of `.git` (`.git/5w`
         // among it) is written by the caller.
@@ -198,6 +199,58 @@ impl HookAt {
         };
         let (root, linked) = Self::place(&from, &roots, &owner);
         Ok(HookAt { path, root, linked })
+    }
+
+    /// Where a relative `core.hooksPath` starts from for a hook of `kind`. Git reads it
+    /// from the top of the worktree a commit runs in: the primary checkout's stands for
+    /// all. A bare repository has none, so there it is the worktree 5w stands in, else
+    /// the trunk's, else the first. `pre-receive` runs in the repository itself.
+    fn base(repo: &Repo, kind: &str, trees: &[git::Worktree]) -> Res<PathBuf> {
+        if !repo.bare || kind == "pre-receive" {
+            return Ok(repo.primary.clone());
+        }
+        // The first is the bare directory.
+        let live: Vec<_> = trees.iter().skip(1).filter(|w| w.path.exists()).collect();
+        if let Some(w) = Self::stands_in(repo, &live)? {
+            return Ok(w.path.clone());
+        }
+        let trunk = |w: &&&git::Worktree| w.branch.as_deref() == Some(&repo.trunk);
+        let at = live.iter().find(trunk).or(live.first());
+        Ok(at.map_or(repo.primary.clone(), |w| w.path.clone()))
+    }
+
+    /// Which of a bare repository's worktrees `live` 5w stands in: the nearest going up,
+    /// by real paths, as git lists one as recorded, which can lead through a link. One git
+    /// has no record of, moved say, is refused, not taken for another; `git::toplevel`
+    /// answers for none that was moved.
+    fn stands_in<'a>(repo: &Repo, live: &[&'a git::Worktree]) -> Res<Option<&'a git::Worktree>> {
+        let real = |p: &Path| p.canonicalize().ok();
+        let (Some(cwd), Some(common)) = (real(&repo.cwd), real(&repo.common)) else {
+            return Ok(None);
+        };
+        if cwd.starts_with(&common) {
+            return Ok(None);
+        }
+        for top in cwd.ancestors() {
+            if let Some(w) = live.iter().find(|w| real(&w.path).as_deref() == Some(top)) {
+                return Ok(Some(w));
+            }
+            let dotgit = top.join(".git");
+            let named = match dotgit.is_file() {
+                true => git::gitfile(&dotgit)?.map(|n| top.join(n)),
+                false => None,
+            };
+            if real(named.as_ref().unwrap_or(&dotgit)).as_ref() == Some(&common) {
+                return Ok(None);
+            }
+            if named.is_some() {
+                bail!(
+                    "git has no record of a worktree at {}; if it was moved, run `git worktree repair` in it",
+                    git::esc_path(top)
+                );
+            }
+        }
+        Ok(None)
     }
 
     /// `path` walked to the first of `roots` it comes into outside `owner`, with what

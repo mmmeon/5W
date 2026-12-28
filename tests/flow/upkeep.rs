@@ -823,6 +823,99 @@ fn doctor_in_a_worktree_of_a_bare_repository_notes_a_skipped_hook_of_either_kind
     assert!(!doc.contains("the pre-commit hook "), "{doc}");
 }
 
+/// #243: git reads a relative `core.hooksPath` from the worktree a commit runs in, and
+/// from the repository for a push; a bare one has no primary checkout to stand for them.
+#[test]
+fn a_relative_hooks_path_in_a_bare_repository_is_taken_where_git_takes_it() {
+    let r = Repo::new("hook-relative-hub");
+    let hub = r.root.join("hub.git");
+    r.git(
+        &r.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            r.main.to_str().unwrap(),
+            hub.to_str().unwrap(),
+        ],
+    );
+    r.git(&hub, &["config", "core.hooksPath", ".githooks"]);
+    let (work, side) = (r.root.join("work"), r.root.join("side"));
+    for (at, args) in [(&side, &["-b", "side"][..]), (&work, &["main"])] {
+        let mut a = vec!["worktree", "add", "-q", at.to_str().unwrap()];
+        a.extend(args);
+        r.git(&hub, &a);
+    }
+    let runs = |top: &Path, kind: &str| {
+        let hooks = r.git(
+            top,
+            &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+        );
+        PathBuf::from(hooks).join(kind)
+    };
+    // A folder whose `.git` file names the bare repository is no worktree either.
+    let named = r.root.join("named");
+    std::fs::create_dir(&named).unwrap();
+    std::fs::write(named.join(".git"), format!("gitdir: {}\n", hub.display())).unwrap();
+    // From the worktree 5w stands in, and from outside one, the trunk's.
+    for (from, top) in [(&side, &side), (&hub, &work), (&named, &work)] {
+        r.ok(from, &["hook", "install"]);
+        let hook = runs(top, "pre-commit");
+        assert!(hook.starts_with(top) && hook.is_file(), "{hook:?}");
+        std::fs::remove_file(&hook).unwrap();
+        std::os::unix::fs::symlink(r.root.join("x"), &hook).unwrap();
+        let doc = r.ok(from, &["doctor"]);
+        let note = format!("the pre-commit hook {}", hook.display());
+        assert!(doc.contains(&note), "{note}: {doc}");
+        std::fs::remove_file(&hook).unwrap();
+    }
+    // Git passes over a stray `.git` folder.
+    let stray = side.join("v");
+    std::fs::create_dir_all(stray.join(".git")).unwrap();
+    r.ok(&stray, &["hook", "install"]);
+    assert!(runs(&side, "pre-commit").is_file());
+    assert!(!runs(&work, "pre-commit").exists());
+    std::fs::remove_file(runs(&side, "pre-commit")).unwrap();
+    // And follows a linked one.
+    std::fs::rename(side.join(".git"), r.root.join("side-git")).unwrap();
+    std::os::unix::fs::symlink(r.root.join("side-git"), side.join(".git")).unwrap();
+    r.ok(&side, &["hook", "install"]);
+    assert!(runs(&side, "pre-commit").is_file());
+    assert!(!runs(&work, "pre-commit").exists());
+    std::fs::rename(r.root.join("side-git"), side.join(".git")).unwrap();
+
+    assert!(!hub.join(".githooks").exists());
+    r.ok(&work, &["hook", "install", "pre-receive"]);
+    assert!(runs(&hub, "pre-receive").is_file());
+    assert!(hub.join(".githooks/pre-receive").is_file());
+
+    // Worktrees moved, a link left where they were: git still lists them there.
+    let (trees, moved) = (r.root.join("trees"), r.root.join("moved"));
+    std::fs::create_dir(&trees).unwrap();
+    let far = trees.join("far");
+    r.git(
+        &hub,
+        &["worktree", "add", "-q", "-b", "far", far.to_str().unwrap()],
+    );
+    std::fs::rename(&trees, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &trees).unwrap();
+    let sub = moved.join("far/sub");
+    std::fs::create_dir(&sub).unwrap();
+    r.ok(&sub, &["hook", "install"]);
+    assert!(runs(&moved.join("far"), "pre-commit").is_file());
+    assert!(!runs(&work, "pre-commit").exists());
+
+    // Moved with no link, inside another worktree too: none is taken for it.
+    let lost = work.join("lost");
+    std::fs::rename(moved.join("far"), &lost).unwrap();
+    let err = r.refuses(&lost, &["hook", "install"]);
+    assert!(err.contains("run `git worktree repair` in it"), "{err}");
+    assert!(!runs(&work, "pre-commit").exists());
+    r.git(&lost, &["worktree", "repair"]);
+    r.ok(&lost, &["hook", "install"]);
+    assert!(runs(&lost, "pre-commit").is_file());
+}
+
 #[test]
 fn a_file_or_fifo_in_place_of_the_hooks_folder_is_refused_naming_the_fix() {
     let r = Repo::new("hook-fifo-folder");

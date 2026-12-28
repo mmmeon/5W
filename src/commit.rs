@@ -871,7 +871,7 @@ fn hooks(repo: &Repo, who: &Who, top: &Path) -> Res<bool> {
             continue;
         }
         if kind == "pre-commit" {
-            let at = crate::upkeep::HookAt::new(repo, kind)?;
+            let at = crate::upkeep::HookAt::new(&at(repo, top), kind)?;
             if at.owners()
                 && real(&at.path).is_some()
                 && real(&at.path) == real(&path)
