@@ -1,9 +1,9 @@
 # CLAUDE.md
 
 5W: a review-gated task queue in a markdown file, stacked worktrees, and a ship that lands only the
-reviewed change. Rust, standard library only, one static binary `5w`. [README.md](README.md) is the
-user's view; [PROTOCOL.md](PROTOCOL.md) the queue's rules. This repository manages its own work with
-5W: [TASKS.md](TASKS.md) is the queue.
+reviewed change. Rust, standard library only, one static binary `5w`. [README.md](README.md) is a
+short summary; [docs/manual.md](docs/manual.md) the full reference; [PROTOCOL.md](PROTOCOL.md) the
+queue's rules. This repository manages its own work with 5W: [TASKS.md](TASKS.md) is the queue.
 
 ## Working here
 
@@ -29,7 +29,7 @@ user's view; [PROTOCOL.md](PROTOCOL.md) the queue's rules. This repository manag
 - **Nothing project-specific in behaviour.** Lane names, games and forges are configuration or
   examples (`examples/ara.toml`); kinds carry behaviour.
 - **Output is read by agents:** compact off a terminal, refusals one line naming the fix, reasoning
-  in the README rather than in error text.
+  in docs/manual.md rather than in error text. Where the source says README, it means the manual.
 - **Keep the two protocols in step:** `templates/PROTOCOL.md` is what `init` and `update-files`
   install; `PROTOCOL.md` here is this repository's stamped copy. `5w doctor` notes a drift.
 
@@ -38,4 +38,4 @@ user's view; [PROTOCOL.md](PROTOCOL.md) the queue's rules. This repository manag
 Bump `Cargo.toml`, then `ci/tag-release.sh` (reproducible build; signed tag whose message is
 SHA256SUMS), push `main` and the tag; the release workflow verifies the signature, rebuilds, and
 publishes only if its sums match. `ci/sign-release.sh v<version>` attaches `SHA256SUMS.asc`. Details
-in the README's *Release binaries*.
+in the manual's *Release binaries*.

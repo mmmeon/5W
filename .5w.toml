@@ -52,7 +52,7 @@ steps:
   work; cargo fmt, cargo clippy --all-targets and cargo test clean; commit, then:
   {tasks} submit {id} {branch}
 rules: do not ship or close it. A fix starts as a test that fails without it. Docs that describe
-the change (README.md, PROTOCOL.md and templates/PROTOCOL.md) change with it. If 5w refuses, the
+the change (docs/manual.md, PROTOCOL.md and templates/PROTOCOL.md) change with it. If 5w refuses, the
 refusal names the fix; a refusal that itself looks wrong: 5w report "<what happened>".
 """
 
@@ -60,7 +60,7 @@ refusal names the fix; a refusal that itself looks wrong: 5w report "<what happe
 checklist = [
   "cargo fmt, cargo clippy --all-targets and cargo test are clean; the report quotes them",
   "Every fix and feature has a test, and a fix's test fails without the fix",
-  "README.md, PROTOCOL.md and templates/PROTOCOL.md describe the change; the two protocols differ only by the stamp line",
+  "docs/manual.md, PROTOCOL.md and templates/PROTOCOL.md describe the change; the two protocols differ only by the stamp line",
   "No dependency added, and nothing project-specific (a lane name, a game, a forge) built into behaviour",
   "Refusals stay one line naming the fix; output stays compact off a terminal",
   "Commits are by mmmeon <si@mmmeon.com>",
