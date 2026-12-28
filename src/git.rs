@@ -810,7 +810,7 @@ const GITFILE_MAX: u64 = 1 << 20;
 /// The path a gitfile names, as git reads it: the whole file after
 /// `gitdir: `, trailing newlines off; `None` when it does not start so. Over
 /// 1 MB, as git refuses, it is refused, and no more than that is read.
-fn gitfile(p: &Path) -> Res<Option<PathBuf>> {
+pub fn gitfile(p: &Path) -> Res<Option<PathBuf>> {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     let shown = || esc_text(&p.display().to_string());
