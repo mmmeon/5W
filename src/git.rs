@@ -1787,6 +1787,13 @@ pub fn current_branch(dir: &Path) -> Option<String> {
     opt(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).filter(|s| !s.is_empty())
 }
 
+/// The top of every worktree still where git recorded it: no link on the way, and its
+/// `.git` names the record back.
+pub fn sound_worktrees() -> Res<Vec<PathBuf>> {
+    let trees = read_trees(ctx()?).into_iter();
+    Ok(trees.filter(|t| t.bad.is_none()).map(|t| t.top).collect())
+}
+
 pub struct Worktree {
     pub path: PathBuf,
     pub branch: Option<String>,
