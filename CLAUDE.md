@@ -14,8 +14,7 @@ queue's rules. This repository manages its own work with 5W: [TASKS.md](TASKS.md
 - **Use the binary this repository builds** when the change you need is not released yet
   (`cargo build --release`, then `target/release/5w`).
 - **Identity:** every commit and tag is `mmmeon <si@mmmeon.com>`. Commits need not be signed;
-  release tags are (see *Releasing*), with subkey `3491A839212CC7DB`. History was rewritten once to
-  remove another identity; do not reintroduce it.
+  release tags are (see *Releasing*), with subkey `3491A839212CC7DB`.
 
 ## Code
 
