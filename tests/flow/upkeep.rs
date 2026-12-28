@@ -1258,7 +1258,7 @@ fn a_quote_in_the_queue_name_stays_inside_the_hooks_shell_word() {
     c.arg(r.main.join(".git/hooks/pre-commit"))
         .current_dir(&r.main);
     env(&mut c, &r.root);
-    let o = c.env("PATH", "/usr/bin:/bin").output().unwrap();
+    let o = c.env("PATH", path_without_5w(&r.root)).output().unwrap();
     assert!(o.status.success(), "{o:?}");
     assert!(!r.main.join("pwned").exists());
 }
@@ -1270,8 +1270,11 @@ fn version_latest_reports_the_newest_release_and_changes_nothing() {
     let before = std::fs::read(&rel.exe).unwrap();
 
     let (ok, out) = rel.run(&rel.root, &path, &["version"]);
+    // A release build names its commit after the version.
+    let version = format!("5w {}", env!("CARGO_PKG_VERSION"));
     assert!(
-        ok && out.trim() == format!("5w {}", env!("CARGO_PKG_VERSION")),
+        ok && (out.trim() == version
+            || out.trim().starts_with(&format!("{version} (")) && out.trim().ends_with(')')),
         "{out}"
     );
 

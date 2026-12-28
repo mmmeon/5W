@@ -3660,7 +3660,7 @@ fn the_hook_blocks_a_bad_hand_edit_and_warns_without_the_binary() {
     let with = commit(format!("{}:/usr/bin:/bin", bin.display()));
     assert!(!with.status.success());
     assert!(String::from_utf8_lossy(&with.stderr).contains("closed without via"));
-    let without = commit("/usr/bin:/bin".into());
+    let without = commit(path_without_5w(&r.root));
     assert!(without.status.success());
     assert!(String::from_utf8_lossy(&without.stderr).contains("Follow PROTOCOL.md"));
     // And range lint catches what the missing binary let through.

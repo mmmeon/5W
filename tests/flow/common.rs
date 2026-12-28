@@ -993,6 +993,26 @@ pub fn path_with_5w() -> String {
     )
 }
 
+/// The system's PATH with no 5w on it, even where one is installed: then a
+/// directory under `root` that links everything else in /usr/bin and /bin.
+pub fn path_without_5w(root: &Path) -> String {
+    let system = ["/usr/bin", "/bin"];
+    if !system.iter().any(|d| Path::new(d).join("5w").exists()) {
+        return system.join(":");
+    }
+    let dir = root.join("system-bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    for entry in system.iter().flat_map(|d| std::fs::read_dir(d).unwrap()) {
+        let entry = entry.unwrap();
+        let link = dir.join(entry.file_name());
+        // /bin is /usr/bin on most systems: the first one stands.
+        if entry.file_name() != "5w" && std::fs::symlink_metadata(&link).is_err() {
+            std::os::unix::fs::symlink(entry.path(), link).unwrap();
+        }
+    }
+    dir.to_str().unwrap().to_string()
+}
+
 /// Write `text` to `path` as a script to run at once. A child process writes it:
 /// a handle this process held open for writing is inherited by whatever another
 /// test's thread forks at that moment, and until that child has run its own
@@ -1110,7 +1130,7 @@ pub fn pre_receive_checks_pushes_to(name: &str) {
     // No 5w on the server: refused, not waved through.
     let out = r.git_path(
         &r.main,
-        "/usr/bin:/bin",
+        &path_without_5w(&r.root),
         &["push", "-q", "origin", "HEAD~1:refs/heads/f/b"],
     );
     assert!(!out.status.success());
