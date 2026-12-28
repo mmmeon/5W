@@ -610,8 +610,9 @@ over a missed archive is still refused. Once the checkout is fixed by hand (the 
 the files restored), the marker is left over and a deliberate unarchive staged after passes; its
 limit is a row the missed commits archived themselves, which reads as the miss while the marker
 stands (`5w lint --staged` before staging that unarchive clears it). A write removes `5w-missed-<trunk>` once the staged copy neither lacks nor differs on a missed row, and so does the hook
-(`5w lint --staged`) once it no longer stands; `5w doctor` names what catches it up while it stands and notes
-one left over, removing nothing.
+(`5w lint --staged`) once it no longer stands. The hook leaves every marker as it is while it cannot take the
+queue's lock (a 5w write under way has it), and the next run clears one left over. `5w doctor` names
+what catches it up while it stands and notes one left over, removing nothing.
 
 The working files lag the same way, and `git commit -am` stages them. So on the trunk the hook
 refuses to commit an older copy of its queue or archive while a marker stands, naming the rows it
@@ -628,8 +629,8 @@ was staged on an old copy, the fix is to unstage it and let a write take the mis
 that are plain old copies are caught up first); what is staged that the files lack is named before
 that, to be copied there. The limit is an older version, or a
 single missed change, put back on purpose over a left-over marker, which reads as the miss: `5w lint
---staged` before making that edit clears the marker, as any commit with the hook does, and `5w set`
-makes the change without it. A commit that leaves both files alone, one on another
+--staged` before making that edit clears the marker, as any commit with the hook does (neither while a
+5w write is under way), and `5w set` makes the change without it. A commit that leaves both files alone, one on another
 branch, and one with a detached HEAD (a rebase) are not judged by this.
 
 While the queue or archive is in conflict in the trunk checkout

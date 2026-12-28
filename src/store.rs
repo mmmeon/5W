@@ -878,6 +878,19 @@ pub struct Files {
 struct Lock(#[allow(dead_code)] fs::File);
 
 fn lock(repo: &Repo) -> Res<Lock> {
+    let (f, path) = lock_file(repo)?;
+    f.lock()
+        .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+    Ok(Lock(f))
+}
+
+/// The lock without a wait: `None` while another 5w has it, or where it cannot be taken.
+fn try_lock(repo: &Repo) -> Option<Lock> {
+    let (f, _) = lock_file(repo).ok()?;
+    f.try_lock().ok().map(|_| Lock(f))
+}
+
+fn lock_file(repo: &Repo) -> Res<(fs::File, PathBuf)> {
     let path = repo.common.join("5w.lock");
     // A symlink, FIFO or device in its place is refused before the open: a FIFO
     // would block it. Another 5w may create the file meanwhile, so the open
@@ -896,9 +909,7 @@ fn lock(repo: &Repo) -> Res<Lock> {
             shell_path(&path)
         );
     }
-    f.lock()
-        .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
-    Ok(Lock(f))
+    Ok((f, path))
 }
 
 /// Carry into `base` any task in `ids` that it lacks and `donor` has — a row
@@ -1283,8 +1294,9 @@ fn clear(repo: &Repo, side: Side) {
 /// A marker recorded for a commit before the trunk takes it, so that a run
 /// killed between the two leaves no checkout behind with nothing to tell. Until
 /// the checkout has the commit, a moment later, a reader sees it as behind; and
-/// until the trunk moves a hook can take the marker for one left over and clear
-/// it, so a copy that did not take the commit is recorded again.
+/// until the trunk moves the marker reads as one left over, which the hook of an
+/// older 5w clears without the lock, so a copy that did not take the commit is
+/// recorded again.
 struct Marked {
     side: Side,
     was: bool,
@@ -1337,8 +1349,10 @@ pub fn marker_left_over(repo: &Repo) -> bool {
 }
 
 /// What catches the checkout up while its index misses commits a marker tells
-/// of; a marker left over is removed here. For `lint --staged` only: reads that
-/// report (doctor, audit) write nothing.
+/// of; a marker left over is removed here, and the index's extended to what the
+/// files' tells, unless the lock cannot be taken: a write that has it owns the
+/// markers, one it has just recorded reads as left over, and they stay for the next
+/// run. For `lint --staged` only: reads that report (doctor, audit) write nothing.
 ///
 /// Its limit: while the marker stands, a deliberate unarchive of a row the missed
 /// commits themselves archived reads as the miss; any write or `lint --staged`
@@ -1348,18 +1362,12 @@ pub fn missed_marker_fix(repo: &Repo) -> Option<String> {
         return None;
     }
     let w = repo.trunk_checkout().ok()??;
-    share_marker(repo, &w);
-    for side in [Side::Files, Side::Index] {
-        // No lock here: a write meanwhile may record what it is about to miss.
-        let seen = || {
-            (
-                crate::util::read_nofollow(&marker_path(repo, side)).ok(),
-                git::rev(&repo.primary, &format!("refs/heads/{}", repo.trunk)),
-            )
-        };
-        let before = seen();
-        if left_over(repo, &w, side) && seen() == before {
-            clear(repo, side);
+    if let Some(_held) = try_lock(repo) {
+        share_marker(repo, &w);
+        for side in [Side::Files, Side::Index] {
+            if left_over(repo, &w, side) {
+                clear(repo, side);
+            }
         }
     }
     behind(repo, false).filter(|b| b.index).map(|b| b.remedy)

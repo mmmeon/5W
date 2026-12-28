@@ -1793,10 +1793,10 @@ fn a_write_killed_once_the_trunk_moved_leaves_the_checkout_known_to_be_behind() 
     assert!(r.tasks().contains("#2 second") && r.tasks().contains("my note"));
 }
 
-/// The hook of a commit made meanwhile finds the marker before the trunk has
-/// moved, takes it for one left over and clears it.
+/// #246: the hook of a commit made meanwhile finds the markers before the trunk has
+/// moved, when they read as left over, and leaves them to the write that has the lock.
 #[test]
-fn a_marker_the_hook_clears_before_the_trunk_moves_is_put_back_where_the_checkout_missed_it() {
+fn the_hook_leaves_the_markers_of_a_write_under_way() {
     let r = Repo::new("behind-hook-race");
     r.ok(&r.main, &["add", "first"]);
     let (path, _) = recording_git(&r.root);
@@ -1805,7 +1805,7 @@ fn a_marker_the_hook_clears_before_the_trunk_moves_is_put_back_where_the_checkou
     let text = std::fs::read_to_string(&script).unwrap().replace(
         "\nexec ",
         &format!(
-            "\ncase \"$*\" in *' update-ref '*refs/heads/main*) (cd '{}' && 5w lint --staged && [ ! -e .git/5w-behind-main ] && [ ! -e .git/5w-missed-main ] && touch '{}');; esac\nexec ",
+            "\ncase \"$*\" in *' update-ref '*refs/heads/main*) (cd '{}' && 5w lint --staged && [ -e .git/5w-behind-main ] && [ -e .git/5w-missed-main ] && touch '{}');; esac\nexec ",
             r.main.display(),
             ran.display()
         ),
@@ -1825,6 +1825,47 @@ fn a_marker_the_hook_clears_before_the_trunk_moves_is_put_back_where_the_checkou
             "{m}: {err}"
         );
     }
+}
+
+/// #246: with the lock taken, a marker left over stays as it is, and so does the
+/// verdict on what is staged; once it is free, the hook clears it.
+#[test]
+fn the_hook_touches_no_marker_while_the_lock_is_taken() {
+    let r = Repo::new("behind-hook-lock");
+    r.ok(&r.main, &["add", "first"]);
+    let tip = r.git(&r.main, &["rev-parse", "main"]);
+    let markers = ["behind", "missed"].map(|m| r.main.join(format!(".git/5w-{m}-main")));
+    let text = format!("{tip} {tip}\n");
+    for m in &markers {
+        std::fs::write(m, &text).unwrap();
+    }
+    let lock = std::fs::File::open(r.main.join(".git/5w.lock")).unwrap();
+    lock.lock().unwrap();
+    r.ok(&r.main, &["lint", "--staged"]);
+    for m in &markers {
+        assert_eq!(std::fs::read_to_string(m).unwrap(), text);
+    }
+    // Not by closing it: a child another test is starting may hold a copy.
+    lock.unlock().unwrap();
+    r.ok(&r.main, &["lint", "--staged"]);
+    assert!(markers.iter().all(|m| !m.exists()));
+
+    // A copy that is behind is refused all the same.
+    std::fs::write(r.main.join(".git/index.lock"), "").unwrap();
+    r.lands_behind(&r.main, &["set", "1", "level", "2"]);
+    std::fs::remove_file(r.main.join(".git/index.lock")).unwrap();
+    let t = r.tasks().replace("# Tasks\n", "# Tasks\n\nmy note\n");
+    std::fs::write(r.main.join("TASKS.md"), t).unwrap();
+    r.git(&r.main, &["add", "TASKS.md"]);
+    let read = || markers.each_ref().map(|m| std::fs::read(m).ok());
+    let before = read();
+    let lock = std::fs::File::open(r.main.join(".git/5w.lock")).unwrap();
+    lock.lock().unwrap();
+    let held = r.fails(&r.main, &["lint", "--staged"]);
+    assert!(held.contains("it undoes main's #1"), "{held}");
+    assert_eq!(read(), before);
+    lock.unlock().unwrap();
+    assert_eq!(r.fails(&r.main, &["lint", "--staged"]), held);
 }
 
 #[test]
