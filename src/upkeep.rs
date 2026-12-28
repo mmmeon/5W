@@ -204,7 +204,7 @@ impl HookAt {
     /// Where a relative `core.hooksPath` starts from for a hook of `kind`. Git reads it
     /// from the top of the worktree a commit runs in: the primary checkout's stands for
     /// all. A bare repository has none, so there it is the worktree 5w stands in, else
-    /// the trunk's, else the first. `pre-receive` runs in the repository itself.
+    /// the trunk's, else the first still in place. `pre-receive` runs in the repository itself.
     fn base(repo: &Repo, kind: &str, trees: &[git::Worktree]) -> Res<PathBuf> {
         if !repo.bare || kind == "pre-receive" {
             return Ok(repo.primary.clone());
@@ -214,6 +214,13 @@ impl HookAt {
         if let Some(w) = Self::stands_in(repo, &live)? {
             return Ok(w.path.clone());
         }
+        // Not one whose recorded place now holds something else, a link or another
+        // repository: the hook would be written there.
+        let sound = git::sound_worktrees()?;
+        let live: Vec<_> = live
+            .into_iter()
+            .filter(|w| sound.contains(&git::lexical(&w.path)))
+            .collect();
         let trunk = |w: &&&git::Worktree| w.branch.as_deref() == Some(&repo.trunk);
         let at = live.iter().find(trunk).or(live.first());
         Ok(at.map_or(repo.primary.clone(), |w| w.path.clone()))
@@ -228,12 +235,13 @@ impl HookAt {
         let (Some(cwd), Some(common)) = (real(&repo.cwd), real(&repo.common)) else {
             return Ok(None);
         };
-        if cwd.starts_with(&common) {
-            return Ok(None);
-        }
         for top in cwd.ancestors() {
             if let Some(w) = live.iter().find(|w| real(&w.path).as_deref() == Some(top)) {
                 return Ok(Some(w));
+            }
+            // Not before the list: a worktree can lie inside the bare directory.
+            if top == common {
+                return Ok(None);
             }
             let dotgit = top.join(".git");
             let named = match dotgit.is_file() {
@@ -689,7 +697,15 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
             ),
         });
     }
-    let hooks = hooks_of(repo)?;
+    let mut hooks = Vec::new();
+    for kind in HOOK_KINDS {
+        match HookAt::new(repo, kind) {
+            Ok(h) => hooks.push((kind, h)),
+            // A note, so that doctor's others are still told; once, for both.
+            Err(e) if !out.contains(&e) => out.push(e),
+            Err(_) => {}
+        }
+    }
     // Only the hooks that run here: pre-commit where commits are made (a
     // checkout, or a bare repository's worktrees), pre-receive in a bare one.
     let commits = !repo.bare || git::has_linked_worktree(&repo.primary)?;
@@ -729,9 +745,12 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
     Ok(out)
 }
 
+/// The hooks 5w installs.
+const HOOK_KINDS: [&str; 2] = ["pre-commit", "pre-receive"];
+
 /// Both hooks 5w installs, with where each is.
 fn hooks_of(repo: &Repo) -> Res<Vec<(&'static str, HookAt)>> {
-    ["pre-commit", "pre-receive"]
+    HOOK_KINDS
         .into_iter()
         .map(|k| Ok((k, HookAt::new(repo, k)?)))
         .collect()

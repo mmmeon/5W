@@ -1592,3 +1592,31 @@ fn commit_all_passes_over_a_submodule_at_its_recorded_commit_whatever_it_holds()
     r.ok(&r.main, &["commit", "s/sub", "-m", "d", "--all"]);
     r.ok(&r.main, &["submit", "1", "s/sub"]);
 }
+
+/// #243: in a bare repository a relative `core.hooksPath` is judged from the worktree the
+/// commit is made in, wherever 5w stands: the owner's outside every checkout is taken for
+/// 5w's own, one inside the worktree is not.
+#[test]
+fn a_relative_hooks_path_of_a_bare_repository_is_judged_from_the_worktree_committed_in() {
+    let r = Repo::new("commit-hub-hooks");
+    let hub = r.root.join("hub.git");
+    let (from, to) = (r.main.to_str().unwrap(), hub.to_str().unwrap());
+    r.git(&r.root, &["clone", "-q", "--bare", from, to]);
+    r.ok(&hub, &["wt", "new", "work/a"]);
+    let wt = PathBuf::from(r.ok(&hub, &["wt", "path", "work/a"]).trim());
+    let hook = wt.join("../../hooks/pre-commit");
+    r.git(&hub, &["config", "core.hooksPath", "../../hooks"]);
+    r.ok(&wt, &["hook", "install"]);
+    assert!(hook.is_file());
+    allowlist(&r, &[to]);
+    write(&wt, "one", "1\n");
+    r.ok(&hub, &["commit", "work/a", "-m", "one", "--all"]);
+    assert_eq!(head_files(&r, &wt), "one");
+
+    r.git(&hub, &["config", "core.hooksPath", ".githooks"]);
+    let text = std::fs::read_to_string(&hook).unwrap();
+    executable(&wt.join(".githooks/pre-commit"), &text);
+    write(&wt, "two", "2\n");
+    let err = r.refuses(&hub, &["commit", "work/a", "-m", "two", "--", "two"]);
+    assert!(err.contains("the pre-commit hook "), "{err}");
+}

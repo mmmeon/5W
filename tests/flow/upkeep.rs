@@ -916,6 +916,101 @@ fn a_relative_hooks_path_in_a_bare_repository_is_taken_where_git_takes_it() {
     assert!(runs(&lost, "pre-commit").is_file());
 }
 
+/// A bare clone of `r`'s repository whose `core.hooksPath` is `.githooks`.
+fn relative_hub(r: &Repo) -> PathBuf {
+    let hub = r.root.join("hub.git");
+    let (from, to) = (r.main.to_str().unwrap(), hub.to_str().unwrap());
+    r.git(&r.root, &["clone", "-q", "--bare", from, to]);
+    r.git(&hub, &["config", "core.hooksPath", ".githooks"]);
+    hub
+}
+
+/// #243: worktrees kept inside the bare repository's own directory.
+#[test]
+fn a_worktree_inside_the_bare_directory_gets_its_own_relative_hook() {
+    let r = Repo::new("hook-relative-inside");
+    let hub = relative_hub(&r);
+    r.git(&hub, &["worktree", "add", "-q", "main", "main"]);
+    r.git(&hub, &["worktree", "add", "-q", "-b", "feat", "feat"]);
+    let hook = |at: &str| hub.join(at).join(".githooks/pre-commit");
+    let sub = hub.join("feat/sub");
+    std::fs::create_dir(&sub).unwrap();
+    r.ok(&sub, &["hook", "install"]);
+    assert!(hook("feat").is_file() && !hook("main").exists());
+    std::fs::remove_file(hook("feat")).unwrap();
+    std::os::unix::fs::symlink(r.root.join("x"), hook("feat")).unwrap();
+    let doc = r.ok(&hub.join("feat"), &["doctor"]);
+    let note = format!("the pre-commit hook {}", hook("feat").display());
+    assert!(doc.contains(&note), "{note}: {doc}");
+    // From the bare directory itself, and one of git's own in it, the trunk's.
+    for from in [hub.clone(), hub.join("refs")] {
+        r.ok(&from, &["hook", "install"]);
+        std::fs::remove_file(hook("main")).unwrap();
+    }
+    assert!(!hub.join(".githooks").exists());
+}
+
+/// #243: standing in no worktree, one whose place holds something else is passed over.
+#[test]
+fn a_relative_hook_is_not_written_where_a_worktree_was_replaced() {
+    let r = Repo::new("hook-relative-replaced");
+    let hub = relative_hub(&r);
+    let (work, side) = (r.root.join("work"), r.root.join("side"));
+    r.git(
+        &hub,
+        &["worktree", "add", "-q", work.to_str().unwrap(), "main"],
+    );
+    r.git(
+        &hub,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            side.to_str().unwrap(),
+        ],
+    );
+    let other = r.root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::rename(&work, r.root.join("was")).unwrap();
+    let installs_in_side = || {
+        r.ok(&hub, &["hook", "install"]);
+        assert!(!work.join(".githooks").exists() && !other.join(".githooks").exists());
+        std::fs::remove_file(side.join(".githooks/pre-commit")).unwrap();
+    };
+    std::os::unix::fs::symlink(&other, &work).unwrap();
+    installs_in_side();
+    std::fs::remove_file(&work).unwrap();
+    r.git(&r.root, &["init", "-q", work.to_str().unwrap()]);
+    installs_in_side();
+}
+
+/// #243: one finding among doctor's, not the end of them.
+#[test]
+fn doctor_notes_a_moved_worktree_of_a_bare_repository_and_goes_on() {
+    let r = Repo::new("hook-relative-moved");
+    let hub = relative_hub(&r);
+    let (work, moved) = (r.root.join("work"), r.root.join("moved"));
+    r.git(
+        &hub,
+        &["worktree", "add", "-q", work.to_str().unwrap(), "main"],
+    );
+    std::fs::rename(&work, &moved).unwrap();
+    // The pre-receive hook is still looked at.
+    std::fs::create_dir(hub.join(".githooks")).unwrap();
+    std::os::unix::fs::symlink(r.root.join("x"), hub.join(".githooks/pre-receive")).unwrap();
+    let doc = r.ok(&moved, &["doctor"]);
+    assert_eq!(
+        doc.matches("run `git worktree repair` in it").count(),
+        1,
+        "{doc}"
+    );
+    assert!(doc.contains("the pre-receive hook "), "{doc}");
+    let err = r.refuses(&moved, &["hook", "install"]);
+    assert!(err.contains("run `git worktree repair` in it"), "{err}");
+}
+
 #[test]
 fn a_file_or_fifo_in_place_of_the_hooks_folder_is_refused_naming_the_fix() {
     let r = Repo::new("hook-fifo-folder");
