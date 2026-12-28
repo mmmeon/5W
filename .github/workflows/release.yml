@@ -38,5 +38,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The version's section of CHANGELOG.md, where there is one.
+          {
+            awk -v h="## ${GITHUB_REF_NAME#v}" '$0 == h {on=1; next} /^## /{on=0} on' CHANGELOG.md || true
+            echo
+            echo "Static Linux binaries. Verify with: sha256sum -c SHA256SUMS"
+          } > "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" dist/5w-* dist/SHA256SUMS \
-            --title "$GITHUB_REF_NAME" --notes "Static Linux binaries. Verify with: sha256sum -c SHA256SUMS"
+            --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
