@@ -2082,7 +2082,8 @@ run it in. A relative `core.hooksPath` is read by git from the worktree a commit
 linked worktree runs its own `.githooks`, which 5w did not install: `wt setup` and `update-files` in
 a worktree install and refresh the primary's. A bare repository has no primary checkout: there a
 relative one is taken from the worktree you run 5w in for `pre-commit`, else the trunk's, else the
-first, and for `pre-receive` from the repository itself, as git does. A hook inside a worktree is one
+first (passing over one whose directory was replaced by a link or another repository), and for
+`pre-receive` from the repository itself, as git does. A hook inside a worktree is one
 its sessions can change, so `5w commit` refuses there: where agents use it, set `core.hooksPath` to
 an absolute folder outside the repository, its worktrees and their root folder, or unset it. A
 `core.hooksPath` set with `git config --worktree` in a linked worktree is not where 5w installs: 5w
