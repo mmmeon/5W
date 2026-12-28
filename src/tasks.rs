@@ -60,6 +60,8 @@ feedback about 5W itself
 
 branches
   wt <new|add|ls|path|rm|prune|link|install|setup|discard-copy>
+  wt rebase [branch] [--continue|--abort]   replay a worktree's branch on its parent, from outside a sandbox
+  wt unstage [branch]     put a worktree's index back to HEAD, from outside a sandbox
   commit [branch] -m <msg> (--all | -- <path>...)   commit in a worktree from outside a sandbox
   ship [branch] [--sync] [--ff | -m msg] [--discard-ignored] [--force]
   init
@@ -1317,6 +1319,7 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         })
         .unwrap_or_default();
 
+    let hardened = crate::commit::gate("5w commit").is_ok();
     let mut out = String::new();
     let level = t.level.map(|l| format!(" !{l}")).unwrap_or_default();
     let area = t
@@ -1362,11 +1365,26 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         let _ = writeln!(out, "docs: {}", shown.join(", "));
     }
     if !missing.is_empty() {
+        // What a sandboxed worker can run, where 5w can run it for them. It
+        // replays on the recorded parent: stacked, the trunk's doc is not there.
+        let stacked = crate::git::parent_of(&repo.primary, &branch)
+            .filter(|p| *p != repo.trunk && crate::git::branch_exists(&repo.primary, p));
+        let how = match (hardened, stacked) {
+            (_, Some(p)) => format!(
+                "it is stacked on {}: read them with git show {}:<path>",
+                crate::git::esc_text(&p),
+                crate::git::esc_text(&repo.trunk)
+            ),
+            (true, None) => format!("{} rebase {branch_w} first", cfg.cmd_wt),
+            (false, None) => format!(
+                "git rebase {} in its worktree first",
+                shell_word(&repo.trunk)
+            ),
+        };
         let _ = writeln!(
             out,
-            "rebase: {branch} lacks {} — git rebase {} in its worktree first",
-            crate::git::esc_text(&missing.join(", ")),
-            shell_word(&repo.trunk)
+            "rebase: {branch} lacks {} — {how}",
+            crate::git::esc_text(&missing.join(", "))
         );
     }
     if !cfg.conventions.is_empty() {
@@ -1391,16 +1409,25 @@ fn brief(q: &Q, t: &Task, exists: bool, wt: Option<&Path>, given: &review::Worke
         out,
         "record: add to submit: --agent {agent}{params} --model <your exact model id, if you know it>"
     );
+    // Before the footer too. Only where these can run: unhardened they refuse.
+    if hardened {
+        let (c, w, b) = (&cfg.cmd_tasks, &cfg.cmd_wt, &branch_w);
+        let _ = writeln!(
+            out,
+            "sandbox: where git cannot write .git, each a call of its own — \
+             commit: {c} commit {b} -m <msg> --all; \
+             behind or in conflict: {w} rebase {b}, then with --continue or --abort; \
+             staged leftovers: {w} unstage {b}; \
+             at the worktree's top, discard: git show HEAD:<path> > <path>; \
+             undo <c>: git diff --binary --no-ext-diff <c>~ <c> | git apply -R, then commit; \
+             no stash or amend: commit on top"
+        );
+    }
     let footer = cfg.brief_footer.clone().unwrap_or_else(|| {
-        // `5w commit` only where it can run: unhardened it always refuses.
-        let fallback = match crate::commit::gate() {
-            Ok(()) => " (if git cannot: {tasks} commit -m <msg> --all)",
-            Err(_) => "",
-        };
-        "steps:\n  {setup}\n  cd \"$({wt} path {branch})\"\n  work, commit{fallback}, then: {tasks} submit {id} {branch}\n\
+        "steps:\n  {setup}\n  cd \"$({wt} path {branch})\"\n  work, commit, then: {tasks} submit {id} {branch}\n\
          rules: do not ship or close it. If 5w refuses something, the refusal names the fix;\n\
          a refusal that itself looks wrong: 5w report \"<what happened>\".\n"
-            .replace("{fallback}", fallback)
+            .to_string()
     });
     out += &filled(
         &footer,
@@ -2248,9 +2275,32 @@ fn submit(repo: &Repo, args: &[String]) -> Res<()> {
         bail!("no branch {branch}");
     }
     if let Some(wt) = git::worktree_of(&repo.primary, &branch)? {
-        if git::dirty_deep(&wt, &git::submodules(&wt)?)? {
+        let subs = git::submodules(&wt)?;
+        if git::dirty_deep(&wt, &subs)? {
+            // In a submodule alone, which a commit here passes over: say where.
+            let own = git::dirty(&wt)?;
+            let sub = subs
+                .iter()
+                .filter(|_| !own)
+                .find(|s| git::dirty_deep(&wt, std::slice::from_ref(*s)).unwrap_or(true));
+            if let Some(s) = sub {
+                bail!(
+                    "{branch} has uncommitted files in its submodule {} (in {}); clean them there, then submit",
+                    s.path,
+                    wt.display()
+                );
+            }
+            // The commit a sandboxed worker can make, where it can run.
+            let how = match crate::commit::gate("5w commit") {
+                Ok(()) => format!(
+                    "`{} commit {} -m <msg> --all`",
+                    repo.cfg.cmd_tasks,
+                    shell_word(&branch)
+                ),
+                Err(_) => "commit".to_string(),
+            };
             bail!(
-                "{branch} has uncommitted files in {}; commit, then submit",
+                "{branch} has uncommitted files in {}; {how}, then submit",
                 wt.display()
             );
         }

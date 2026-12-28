@@ -27,6 +27,12 @@ usage: 5w wt <command> [args]
   rm <branch> [--force]       Remove the worktree; the branch is kept
   prune [--yes]               List branches with no commits past their parent, no task naming
                               them and a clean worktree (or none); --yes removes both
+  rebase [<branch>] [--continue | --abort]
+                              Replay the branch on its recorded parent, from outside a sandbox that
+                              cannot (hardened only). At a conflict it stops and names the files:
+                              edit them, then --continue takes every change in the worktree;
+                              --abort puts the branch back
+  unstage [<branch>]          Put the worktree's index back to HEAD, its files untouched (hardened only)
   link [<branch>|<path>]      Re-link gitignored artifacts into a worktree of this repository
                               (default: the one you stand in; never the primary)
   install [<branch>|<path>]   Run the configured install command in such a worktree
@@ -118,6 +124,8 @@ fn dispatch(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
             };
             prune(repo, yes)
         }
+        "rebase" => crate::rebase::run(repo, rest),
+        "unstage" => crate::rebase::unstage(repo, rest),
         "link" => link(repo, &target(repo, cmd, rest)?).map(|_| ()),
         "install" => match install(repo, &target(repo, cmd, rest)?)? {
             Some(refused) => Err(refused),
@@ -137,7 +145,7 @@ fn dispatch(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
 
 /// A refusal for a `--flag` the wt command does not take, worded as the queue
 /// commands word theirs.
-fn unknown_flag(repo: &Repo, cmd: &str, flag: &str) -> String {
+pub fn unknown_flag(repo: &Repo, cmd: &str, flag: &str) -> String {
     format!(
         "unknown flag {flag} for wt {cmd} ({} wt {cmd} --help)",
         repo.cfg.cmd_tasks
@@ -456,6 +464,21 @@ fn rerun(repo: &Repo, cmd: &str, args: &[String]) -> String {
 /// The `wt` arguments that record `parent` as `branch`'s.
 pub fn reparenting(branch: &str, parent: &str) -> String {
     format!("reparent {} {}", shell_word(branch), shell_word(parent))
+}
+
+/// The branches git config records `branch` as the parent of, there or not.
+pub fn children(repo: &Repo, branch: &str) -> Vec<String> {
+    git::config_matching(&repo.primary, r"^git-town-branch\..*\.parent$")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(_, parent)| *parent == branch)
+        .filter_map(|(key, _)| {
+            key.strip_prefix("git-town-branch.")?
+                .strip_suffix(".parent")
+                .map(String::from)
+        })
+        .collect()
 }
 
 /// The one line for a setting `.git/config` would not take, which a sandbox can mount
@@ -1004,9 +1027,21 @@ pub fn refuse_busy(repo: &Repo, branch: &str, ops: &[&str], then: &str) -> Res<(
             crate::util::short(&now)
         );
     }
+    // Where 5w can do it for a caller whose git cannot write there, name that:
+    // only for the branch the rebase is of, in a worktree those commands act in.
+    // One another branch's `--update-refs` is to move, or in a worktree of the
+    // owner's, they would refuse.
+    let own = ["rebase-merge", "rebase-apply"].iter().any(|d| {
+        crate::util::read_nofollow(&admin.join(d).join("head-name"))
+            .is_ok_and(|h| h.trim() == format!("refs/heads/{name}"))
+    });
     let how = match *op {
-        "bisect" => "`git bisect reset`",
-        _ => "`git rebase --continue` or `git rebase --abort`",
+        "bisect" => "`git bisect reset`".to_string(),
+        _ if own && crate::rebase::acts_in(repo, name, dir) => {
+            let (w, b) = (&repo.cfg.cmd_wt, shell_word(name));
+            format!("`{w} rebase {b} --continue` or `{w} rebase {b} --abort`")
+        }
+        _ => "`git rebase --continue` or `git rebase --abort`".to_string(),
     };
     bail!("{branch} is mid-{op} in {at}; {repair}finish or abort it there ({how}), then {then}");
 }

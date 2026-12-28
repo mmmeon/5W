@@ -2786,6 +2786,16 @@ fn ship_refuses_a_branch_a_stacked_rebase_is_to_update() {
         "{out}"
     );
     assert_eq!(state(), before);
+    // Hardened too it names git's own: `5w wt rebase a/p` would refuse a branch
+    // whose rebase is another's, and say this again.
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    let out = r.refuses(&r.main, &["ship", "a/p"]);
+    assert!(
+        out.contains("`git rebase --continue` or `git rebase --abort`")
+            && !out.contains("wt rebase"),
+        "{out}"
+    );
+    std::fs::remove_file(r.root.join("config/5w/repos")).unwrap();
     r.git(&b, &["rebase", "--continue"]);
     r.ok(&r.main, &["ship", "a/p"]);
     assert_eq!(r.git(&r.main, &["show", "main:a.txt"]), "a");

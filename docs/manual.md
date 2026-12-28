@@ -1347,7 +1347,9 @@ The queue is read by agents, so every read is priced in tokens.
   measures what an entry resolves to against `doc_max_kb`. Where to cut the prose is the project's
   call; `5w` splits nothing. Docs resolve against the primary checkout (a bare repository: the
   trunk's tip), so a branch cut before the split may lack a cited file: the brief then adds
-  `rebase: <branch> lacks plan/faces.md — git rebase main in its worktree first`. A brief cites
+  `rebase: <branch> lacks plan/faces.md — git rebase main in its worktree first` (hardened, it names
+  `5w wt rebase <branch>`, which a sandboxed worker can run; for a branch stacked on another, which
+  that would not bring the file to, it says to read it with `git show <trunk>:<path>`). A brief cites
   nothing outside the checkout: a citation in a task's text that is absolute, holds `..`, or leads
   out through a symlink is left out, and so is a doc that is not there (a link to nothing too), so a
   brief never tells whether a path outside exists; `doctor` notes a `delegate.context` entry left
@@ -1481,6 +1483,7 @@ time still running is measured to now.
 5w wt add <branch>        # worktree for an existing branch
 5w wt ls | path | rm | link | install | setup
 5w wt reparent <branch> <parent>   # change the recorded parent (a stale one blocks ship)
+5w wt rebase | unstage    # for a sandbox that cannot (Committing from a sandbox, below)
 5w wt discard-copy <branch>   # drop the trunk checkout's uncommitted copy of <branch>'s diff
 5w wt prune [--yes]       # list, then remove, branches and worktrees left with nothing in them
 ```
@@ -1712,7 +1715,31 @@ narrows hundreds of branches to the possible copies in one git call.
 
 ```bash
 5w commit [<branch>] -m <message> (--all | -- <path>...)
+5w wt rebase [<branch>] [--continue | --abort]
+5w wt unstage [<branch>]
 ```
+
+With `.git` read-only to the caller, git still reads (`status`, `diff`, `log`, `show`, `blame`,
+`grep`) and `git apply` still writes files; whatever writes the index or a ref fails. Each common
+task has a way, and `5w delegate` gives the worker the same in one `sandbox:` line, with the
+branch named, where the repository is hardened. The two git recipes are run at the worktree's top:
+below it, `git apply` takes only the files under where it stands.
+
+| Task | For a caller who cannot write `.git` |
+|---|---|
+| a branch and its worktree; removing one | `5w wt new`, `wt add`, `wt rm`, `wt prune` |
+| commit | `5w commit -m <msg> --all`, or `-- <path>...` |
+| rename, delete | on the files, then `5w commit --all` |
+| discard an edit | `git show HEAD:<path> > <path>` |
+| undo or pick a commit | `git diff --binary --no-ext-diff <c>~ <c> \| git apply -R` (without `-R` to pick), then `5w commit` |
+| bring the branch up to date, resolve a conflict | `5w wt rebase`, then `--continue` or `--abort` |
+| drop what a killed `5w commit` left staged | `5w wt unstage` |
+| stash | none: commit the work in progress |
+| amend | none, on purpose: a fix is a commit on top |
+| a worktree of the harness's own (under `.git/worktrees`, outside the worktree root) | not made from a sandbox, and `5w commit` refuses one: `5w wt new` |
+| a submodule's pin | yours: `5w commit` passes over a submodule at its recorded commit, whatever a build left in it, and refuses one checked out elsewhere; `submit` does look inside, and names the submodule to clean first |
+| a commit on the trunk in the primary checkout | yours; 5w commits only its own there (queue edits, what `init` writes) |
+| fetch, pull, push, tag | yours |
 
 A sandbox that keeps `.git/worktrees` read-only (above) lets an agent edit a worktree's files but
 not commit there: git writes the worktree's index, HEAD and reflog under
@@ -1754,12 +1781,57 @@ itself (unless it is exactly what it would stage), a repository whose refs are n
 (`extensions.refStorage` other than `files`, as reftable: its directory, linked elsewhere, would be
 followed), an empty message, and nothing to commit. If the commit fails after the index was set,
 the entries it changed are put back as they were. A run that is killed puts nothing back: what it
-staged stays staged, and you unstage it (`git restore --staged`); a later run refuses a staged entry
-it would not stage itself. Git reads the worktree's ignore files to list it, so a FIFO named
+staged stays staged, and `5w wt unstage` drops it; a later run refuses a staged entry it would not
+stage itself. Git reads the worktree's ignore files to list it, so a FIFO named
 `.gitignore` there makes a run wait until it is killed. There is no `--amend`, `-F`, editor or
 `--author`: the identity comes from git config, and amending would rewrite a commit a reviewer may
 already have read; commit a fix on top. Like the other commands that write `.git`, it asks first
 whether it can write the worktree's git directory, the object store and the branch.
+
+**`5w wt rebase`** replays the branch on its recorded parent (the trunk when it has none, or when
+that branch is gone) for a caller who cannot, git keeping a rebase's state in the same directory. It
+is run as `5w commit` is, through the same gate, checks and lock, and refuses what that refuses. The
+commits replayed are those `ship --sync` replays: past a parent that landed squashed, only the
+branch's own. The worktree has to be clean, untracked files included. It prints one line, and on a
+conflict it exits 1 with the rebase open, naming the files. Edit them in the worktree, then
+`--continue`: every change there is the resolution, new files included, and 5w reads each file
+itself as `5w commit` does. A file that still holds the markers git left is refused; one git leaves
+without any (a binary file, one side's deletion) is taken as it stands. `--abort` puts the branch and
+its tracked files back as they were, dropping the edits; a new untracked file made meanwhile stays,
+and the next `wt rebase` wants it committed or removed. `--continue` goes on with a rebase you began
+too, unless it does more than pick commits (an `exec` line would run in files the caller wrote).
+
+A run that is killed leaves git's own rebase state, which the next `wt rebase` sees. `--abort` ends
+it, and `--continue` goes on where it had stopped at a conflict or between two commits; killed
+within a commit, with changes left that belong to none, `--continue` refuses and names only
+`--abort`. Killing `5w` alone can leave the git it started running, as with `5w commit`: let that end
+before you run it again.
+
+Each replayed commit keeps its author and message. 5w makes the commit that stopped at a conflict
+itself, so `git commit` cleans nothing out of the message (a line that starts with `#`, say),
+whatever `commit.cleanup` is set to. Git drops blank lines before the subject of one it replays
+without a conflict, and records a message in another encoding in `i18n.commitEncoding`.
+
+It never replaces a commit somebody was asked to read: a branch whose task is submitted, or accepted
+and not landed, is refused, also by `--continue` when the submit came in between, and `ship --sync`
+brings it up to date as it lands. After a `reject` it runs again. A branch another one is stacked on
+is refused, naming it; `rebase.updateRefs` is off for the run, so no other branch moves. Nothing git
+config names runs: no hook, filter, merge driver, editor or diff program. A hook that would have run,
+or a filter or merge driver the worktree's attributes name, is refused as `5w commit` refuses it; a
+merge driver only the parent's attributes name leaves a conflict, and `--continue` refuses it, for
+you to finish. A filter only the parent's attributes name is skipped without a word: after a clean
+replay the files it applies to are in the worktree unfiltered (as LFS pointers), until you check them
+out again. With `core.autocrlf` or `eol=crlf`, a resolved file is stored as git wrote it, CRLF
+included. `merge.default` is read as `text`. 5w's own pre-commit check does not run, as git
+runs none in a rebase; `submit` and `ship` judge the branch as ever.
+
+**`5w wt unstage`** puts the worktree's index back to its HEAD and touches no file: for what a killed
+`5w commit` left staged. It is refused while a rebase, merge or the like is under way.
+
+Unlike a commit, a rebase has git write the worktree's files, by path. Git writes through no symlink
+it finds there, but it looks before it writes: a caller who swaps a directory for a link at that
+instant can have a file of the branch's written where the link leads, with your account. `ship
+--sync` and `wt new` write files the same way.
 
 **It never signs.** A signature is your key vouching for content the caller wrote, and a caller that
 can have 5w sign anything has your key. So the commit is written with `--no-gpg-sign`, and where git

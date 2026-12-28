@@ -28,6 +28,7 @@ use crate::store::Repo;
 use crate::util::{Res, shell_word, short};
 use crate::wt;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 pub const USAGE: &str = "\
 usage: 5w ship [<branch> | --accepted] [--sync] [--ff] [-m <message>] [--discard-ignored] [--force]
@@ -596,25 +597,13 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             }
         };
         if !o.ok {
-            // Refused at the start, or stopped at a commit, over an untracked file
-            // in the way (a sandbox's placeholder, which the check above passes
-            // over): no conflict, and git's reason names the file.
-            let begun = git::worktree_git_dir(w).map_or(true, |g| {
-                ["rebase-merge", "rebase-apply"]
-                    .iter()
-                    .any(|d| g.join(d).exists())
-            });
-            if !begun || o.stderr.contains("would be overwritten by") {
-                if begun {
-                    git::rebase_abort(w);
-                }
+            if let Some(why) = rebase_refused(w, &o) {
                 bail!(
-                    "rebase onto {trunk} was refused in {}, {branch} is as it was: {}",
-                    git::esc_path(w),
-                    git::esc_text(&crate::util::one_line(&o.stderr))
+                    "rebase onto {trunk} was refused in {}, {branch} is as it was: {why}",
+                    git::esc_path(w)
                 );
             }
-            git::rebase_abort(w);
+            let _ = git::rebase_abort(w);
             bail!(
                 "rebase onto {trunk} conflicts (aborted); rebase by hand in {}, then re-review",
                 w.display()
@@ -880,27 +869,18 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
     }
 
     // Children of the shipped branch now stack on the trunk.
-    if let Some(list) = git::config_matching(p, r"^git-town-branch\..*\.parent$") {
-        for line in list.lines() {
-            if let Some((key, val)) = line.split_once(' ')
-                && val == branch
-            {
-                let child = key
-                    .trim_start_matches("git-town-branch.")
-                    .trim_end_matches(".parent");
-                // Best-effort: a read-only `.git/config` must not undo a landing.
-                match git::config_set(p, key, trunk) {
-                    Ok(()) => println!("ship: {child} now stacks on {trunk}"),
-                    Err(_) => println!(
-                        "ship: {}",
-                        wt::config_unwritable(
-                            repo,
-                            &format!("{child}'s parent"),
-                            &wt::reparenting(child, trunk)
-                        )
-                    ),
-                }
-            }
+    for child in wt::children(repo, &branch) {
+        // Best-effort: a read-only `.git/config` must not undo a landing.
+        match git::config_set(p, &format!("git-town-branch.{child}.parent"), trunk) {
+            Ok(()) => println!("ship: {child} now stacks on {trunk}"),
+            Err(_) => println!(
+                "ship: {}",
+                wt::config_unwritable(
+                    repo,
+                    &format!("{child}'s parent"),
+                    &wt::reparenting(&child, trunk)
+                )
+            ),
         }
     }
     // Not `git branch -D`: that also rewrites `.git/config`, which may be read-only.
@@ -1328,6 +1308,25 @@ pub(crate) fn landed_parents(
     Ok(found)
 }
 
+/// Git's reason when a rebase it was asked to start in `w` failed with no conflict:
+/// refused at the start, or stopped at a commit, over an untracked file in the
+/// way (a sandbox's placeholder, which the checks before it pass over). What had
+/// begun is aborted. None: it stopped at a conflict, and is still open.
+pub(crate) fn rebase_refused(w: &Path, o: &git::Out) -> Option<String> {
+    let begun = git::worktree_git_dir(w).map_or(true, |g| {
+        ["rebase-merge", "rebase-apply"]
+            .iter()
+            .any(|d| g.join(d).exists())
+    });
+    if begun && !o.stderr.contains("would be overwritten by") {
+        return None;
+    }
+    if begun {
+        let _ = git::rebase_abort(w);
+    }
+    Some(git::esc_text(&crate::util::one_line(&o.stderr)))
+}
+
 /// Where `--sync` rebases `branch` from: the reviewed commit of the nearest
 /// accepted parent that has landed (`landed_parents`), so only the branch's own
 /// commits are replayed — a parent landed squashed, or rebased as it
@@ -1338,7 +1337,7 @@ pub(crate) fn landed_parents(
 /// committed queue rather than local config, it is the very commit the gate
 /// compares the branch's change against, and a merge-base with a branch that is
 /// gone cannot be computed. A parent that did not land is never cut away here.
-fn sync_upstream(repo: &Repo, all: &[queue::Task], tip: &str) -> Res<Option<String>> {
+pub(crate) fn sync_upstream(repo: &Repo, all: &[queue::Task], tip: &str) -> Res<Option<String>> {
     let p = &repo.primary;
     let bases: Vec<String> = landed_parents(repo, all, tip, &repo.trunk, true)?
         .into_iter()
