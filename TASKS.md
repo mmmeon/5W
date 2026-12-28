@@ -129,6 +129,8 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
 - [ ] #270 ship --sync on a conflict sends submitted work to a dead end: it says rebase by hand @ship !2 from:#267 needs:#266
   and wt rebase refuses submitted work
   From the reviews of #267, 2026-12-27, reproduced by the reviewer: ship --sync of a submitted or accepted branch that conflicts says rebase onto <trunk> conflicts (aborted); rebase by hand in <worktree>, then re-review (ship.rs near line 608). A sandboxed worker cannot rebase by hand, and 5w wt rebase refuses a branch that is submitted or accepted and names ship --sync. The way out today, by reading: 5w reject <id> <reason>, then 5w wt rebase <branch>, resolve, 5w submit again. Fix: where 5w wt rebase can run (hardened, a worktree it acts in), the ship refusal names that sequence in one line; and the wt rebase refusal for submitted work names reject as the way to rebase it before landing. Also from the same review, same area: ship says has uncommitted files, commit or clean them, when the files are only inside a submodule; name the submodule there as submit does since #267, or pass over it if the owner decides so on #267. Tests in tests/flow/ship.rs and wt.rs, each failing without its change; README where the two refusals are described.
+- [ ] #271 Rewrite README.md as a terse summary and feature table; the old text moves to docs/manual.md @docs !2
+  Owner request, 2026-12-27: the README becomes one summary paragraph, then the features as bullets or a table. The reference text it held moves to docs/manual.md unchanged but for its title, intro and relative links. CLAUDE.md and .5w.toml name the manual where they meant the reference.
 
 ## Done
 
