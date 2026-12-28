@@ -810,7 +810,7 @@ const GITFILE_MAX: u64 = 1 << 20;
 /// The path a gitfile names, as git reads it: the whole file after
 /// `gitdir: `, trailing newlines off; `None` when it does not start so. Over
 /// 1 MB, as git refuses, it is refused, and no more than that is read.
-fn gitfile(p: &Path) -> Res<Option<PathBuf>> {
+pub fn gitfile(p: &Path) -> Res<Option<PathBuf>> {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     let shown = || esc_text(&p.display().to_string());
@@ -1785,6 +1785,13 @@ pub fn names(dir: &Path, value: &str, sha: &str) -> bool {
 
 pub fn current_branch(dir: &Path) -> Option<String> {
     opt(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).filter(|s| !s.is_empty())
+}
+
+/// The top of every worktree still where git recorded it: no link on the way, and its
+/// `.git` names the record back.
+pub fn sound_worktrees() -> Res<Vec<PathBuf>> {
+    let trees = read_trees(ctx()?).into_iter();
+    Ok(trees.filter(|t| t.bad.is_none()).map(|t| t.top).collect())
 }
 
 pub struct Worktree {
