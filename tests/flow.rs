@@ -23,6 +23,8 @@ mod commit;
 mod config;
 #[path = "flow/economy.rs"]
 mod economy;
+#[path = "flow/merge.rs"]
+mod merge;
 #[path = "flow/protocol.rs"]
 mod protocol;
 #[path = "flow/queue.rs"]

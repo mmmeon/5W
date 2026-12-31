@@ -1490,7 +1490,7 @@ time still running is measured to now.
 5w wt add <branch>        # worktree for an existing branch
 5w wt ls | path | rm | link | install | setup
 5w wt reparent <branch> <parent>   # change the recorded parent (a stale one blocks ship)
-5w wt rebase | unstage    # for a sandbox that cannot (Committing from a sandbox, below)
+5w wt rebase | merge | unstage    # for a sandbox that cannot (Committing from a sandbox, below)
 5w wt discard-copy <branch>   # drop the trunk checkout's uncommitted copy of <branch>'s diff
 5w wt prune [--yes]       # list, then remove, branches and worktrees left with nothing in them
 ```
@@ -1723,6 +1723,7 @@ narrows hundreds of branches to the possible copies in one git call.
 ```bash
 5w commit [<branch>] -m <message> (--all | -- <path>...)
 5w wt rebase [<branch>] [--continue | --abort]
+5w wt merge [--into trial/<what>] (<branch>... | --continue | --abort)
 5w wt unstage [<branch>]
 ```
 
@@ -1740,6 +1741,7 @@ below it, `git apply` takes only the files under where it stands.
 | discard an edit | `git show HEAD:<path> > <path>` |
 | undo or pick a commit | `git diff --binary --no-ext-diff <c>~ <c> \| git apply -R` (without `-R` to pick), then `5w commit` |
 | bring the branch up to date, resolve a conflict | `5w wt rebase`, then `--continue` or `--abort` |
+| test several branches together before landing | `5w wt new trial/<what>`, then `5w wt merge --into trial/<what> <branch>...` |
 | drop what a killed `5w commit` left staged | `5w wt unstage` |
 | stash | none: commit the work in progress |
 | amend | none, on purpose: a fix is a commit on top |
@@ -1834,10 +1836,37 @@ out again. With `core.autocrlf` or `eol=crlf`, a resolved file is stored as git 
 included. `merge.default` is read as `text`. 5w's own pre-commit check does not run, as git
 runs none in a rebase; `submit` and `ship` judge the branch as ever.
 
+**`5w wt merge`** merges branches into a trial branch, to test them together before any lands:
+`5w wt new trial/<what>`, then `5w wt merge --into trial/<what> <branch>...` (without `--into`, the
+branch of the worktree you stand in). A trial branch is known by its name, which starts with
+`trial/`, and by no task naming it: any other branch is refused, the trunk among them, as is one a
+task names in any state or would be given (`5w branch <id>`), since work to be reviewed gains no
+merge commits. The branches merged stay as they are. Each is merged in the order given, by the
+commit it was at when the run began, as a merge commit of its own; one the trial already holds is
+passed over.
+
+It runs as `wt rebase` does: only hardened, through the same gate, checks and lock, refusing the
+same hooks, filters, merge drivers and `commit.gpgsign`, in a clean worktree under the worktree
+root, never the primary checkout. The merge is always git's own `ort`: the strategy, options
+(`branch.<name>.mergeOptions`) and signature check git config asks for are switched off. At a
+conflict it exits 1 with the merge open, naming the files, what the trial holds by then and the
+command for the branches left. Edit the files, then `--continue` takes every change in the worktree
+as the resolution; or `--abort` drops that merge and the edits, and keeps the merges before it; a
+new untracked file made meanwhile stays. Both also end a merge of one branch you began by hand. It
+keeps no list of its own: run the command it named for the rest. A merge of several branches at
+once, or one that put a stash aside, was begun by you and is yours to end; so is one between
+branches with more than one merge base. A run killed while git wrote the files leaves them
+uncommitted, with no merge to abort: `5w wt rm trial/<what> --force` removes it, to
+make another. What a filter or merge
+driver named only by a merged branch's attributes meets is as for `wt rebase`.
+
+A trial is thrown away: `5w wt rm trial/<what>`, then `git branch -D trial/<what>`. The branches
+land one by one, each as it was reviewed.
+
 **`5w wt unstage`** puts the worktree's index back to its HEAD and touches no file: for what a killed
 `5w commit` left staged. It is refused while a rebase, merge or the like is under way.
 
-Unlike a commit, a rebase has git write the worktree's files, by path. Git writes through no symlink
+Unlike a commit, a rebase or merge has git write the worktree's files, by path. Git writes through no symlink
 it finds there, but it looks before it writes: a caller who swaps a directory for a link at that
 instant can have a file of the branch's written where the link leads, with your account. `ship
 --sync` and `wt new` write files the same way.

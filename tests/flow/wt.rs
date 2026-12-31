@@ -1821,6 +1821,13 @@ fn hardened_a_links_file_value_the_checkout_wrote_is_never_echoed() {
 /// A repository whose trunk has a submodule `sub`, a worktree `core/thing` with it
 /// checked out and a linked `cache/a`.
 fn worktree_with_submodule(name: &str) -> (Repo, std::path::PathBuf, std::path::PathBuf) {
+    submodule_checked_out(name, "core/thing")
+}
+
+pub fn submodule_checked_out(
+    name: &str,
+    branch: &str,
+) -> (Repo, std::path::PathBuf, std::path::PathBuf) {
     let r = Repo::new(name);
     let up = r.root.join("up");
     std::fs::create_dir_all(&up).unwrap();
@@ -1836,8 +1843,8 @@ fn worktree_with_submodule(name: &str) -> (Repo, std::path::PathBuf, std::path::
     std::fs::write(r.main.join(".gitignore"), "cache/\n").unwrap();
     r.git(&r.main, &["add", ".gitignore", ".worktree-links"]);
     r.git(&r.main, &["commit", "-qm", "add submodule"]);
-    r.ok(&r.main, &["wt", "new", "core/thing"]);
-    let wt = r.wt("core/thing");
+    r.ok(&r.main, &["wt", "new", branch]);
+    let wt = r.wt(branch);
     let mut u = add.to_vec();
     u.extend(["update", "-q", "--init", "sub"]);
     r.git(&wt, &u);

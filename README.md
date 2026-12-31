@@ -31,7 +31,7 @@ cd your-repo && 5w init    # writes and commits .5w.toml, TASKS.md, PROTOCOL.md
 | **Worktrees** | `wt` makes, lists, stacks, links and prunes one worktree per branch. |
 | **CI and servers** | `ci` runs the same checks under any forge or in a `pre-receive` hook, and can turn change-request events into submits and accepts. |
 | **By hand** | [PROTOCOL.md](PROTOCOL.md) says how to edit the queue without the tool; `lint` and a pre-commit hook check such edits. |
-| **Sandboxed agents** | `commit` and `wt rebase` do the git work for an agent that cannot write `.git`. An allowlist limits which repositories `5w` runs in. |
+| **Sandboxed agents** | `commit`, `wt rebase` and `wt merge` do the git work for an agent that cannot write `.git`. An allowlist limits which repositories `5w` runs in. |
 | **Small output** | Compact when not on a terminal; `--json`, `--ids` and `--limit` on lists; `archive` moves closed tasks out of the queue file. |
 | **Upkeep** | `doctor` finds problems, `audit` reports how the queue has been used, `self-update` installs a release after checking its signature. |
 

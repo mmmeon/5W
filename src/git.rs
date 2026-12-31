@@ -2424,8 +2424,13 @@ pub fn signs_commits(dir: &Path) -> bool {
 /// `commit_tree` that never signs, whatever git config says (`--no-gpg-sign`):
 /// for a commit of content 5w's caller wrote, which the owner's key must not
 /// vouch for (`5w commit`).
-pub fn commit_tree_unsigned(dir: &Path, tree: &str, parent: &str, message: &str) -> Res<String> {
-    commit_tree_signed(dir, tree, &[parent], message, &[], false)
+pub fn commit_tree_unsigned(
+    dir: &Path,
+    tree: &str,
+    parents: &[&str],
+    message: &str,
+) -> Res<String> {
+    commit_tree_signed(dir, tree, parents, message, &[], false)
 }
 
 fn commit_tree_signed(
@@ -3124,7 +3129,7 @@ fn kept_git_dir(git_dir: &Path, names: &[(Vec<u8>, Vec<u8>)], path: &[u8]) -> Op
     )
 }
 
-/// Refuse a rebase in the worktree `at` while a submodule there, at a gitlink
+/// Refuse a rebase or merge in the worktree `at` while a submodule there, at a gitlink
 /// the index or `revs` record, has a `.git` other than a gitfile naming the git
 /// directory git keeps for it. A merge meeting the submodule looks inside it
 /// through that `.git`, which whoever writes the checkout can point at a
@@ -3176,7 +3181,7 @@ fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
                 return Err(m);
             }
             return Err(format!(
-                "submodule {shown}: its .git is over 1 MB, not a gitfile git reads; {}, then retry the rebase",
+                "submodule {shown}: its .git is over 1 MB, not a gitfile git reads; {}, then retry",
                 by_hand(&w, false)
             ));
         }
@@ -3195,7 +3200,7 @@ fn subs_kept(at: &Loc, revs: &[&str]) -> Res<()> {
                 return Err(m);
             }
             return Err(format!(
-                "submodule {shown}: its .git is not a gitfile naming {}; {}, then retry the rebase",
+                "submodule {shown}: its .git is not a gitfile naming {}; {}, then retry",
                 kept.map_or("modules/<name>".into(), |k| esc_path(&k)),
                 by_hand(&w, false)
             ));
@@ -3967,6 +3972,35 @@ pub fn rebase(dir: &Path, onto: &str) -> Res<Out> {
     )
 }
 
+/// Merge `commit` into the branch checked out in `dir`'s worktree, always as a merge
+/// commit, by git's own strategy whatever git config names, unsigned. A conflict's
+/// markers name `commit` as it is given.
+pub fn merge(dir: &Path, commit: &str, message: &str) -> Res<Out> {
+    let args = [
+        "merge",
+        "--no-ff",
+        "--commit",
+        "--no-edit",
+        "--no-stat",
+        "--no-log",
+        "--no-verify",
+        "--no-verify-signatures",
+        "--no-gpg-sign",
+        "--no-autostash",
+        "--strategy=ort",
+        "-m",
+        message,
+        commit,
+    ];
+    let env = [("LC_ALL", "C"), ("GIT_REFLOG_ACTION", "merge")];
+    raw(dir, &args, &env, None)
+}
+
+/// Drop the state of the merge under way in `dir`'s worktree, and nothing else.
+pub fn merge_quit(dir: &Path, shut: &Shut) -> Res<()> {
+    shut.run(dir, &["merge", "--quit"], None).map(|_| ())
+}
+
 /// Go on with the rebase stopped in `dir`'s worktree, the commit it stopped at made
 /// (`replay_commit`), so that git makes none of its own from the index.
 pub fn rebase_continue(dir: &Path) -> Res<Out> {
@@ -4555,8 +4589,8 @@ pub fn tree_with(dir: &Path, common: &Path, base: &str, files: &[(&str, &str)]) 
 // re-read one only to tell whether it changed) and read its attributes. Every
 // such call carries `Shut`: no hook, filter or fsmonitor runs.
 
-/// The hook events a call `5w commit` or `5w wt rebase` makes could fire.
-const COMMIT_EVENTS: [&str; 14] = [
+/// The hook events a call `5w commit`, `5w wt rebase` or `5w wt merge` makes could fire.
+const COMMIT_EVENTS: [&str; 15] = [
     "pre-commit",
     "prepare-commit-msg",
     "commit-msg",
@@ -4568,6 +4602,7 @@ const COMMIT_EVENTS: [&str; 14] = [
     "post-checkout",
     "pre-rebase",
     "post-merge",
+    "pre-merge-commit",
     "applypatch-msg",
     "pre-applypatch",
     "post-applypatch",
@@ -4640,6 +4675,32 @@ impl Shut {
         for name in drivers(dir, "merge")? {
             let name = settable("merge", name)?;
             v.extend(["-c".into(), format!("merge.{name}.driver=false")]);
+        }
+        Ok(Shut(v))
+    }
+
+    /// `for_rebase`, for a merge into the branch checked out in `dir`: no signature
+    /// is checked, which runs a program, no file is put through a filter to
+    /// compare it (`renormalize`), and the options git config gives merges into
+    /// that branch, a strategy's program among them, are none.
+    pub fn for_merge(dir: &Path) -> Res<Shut> {
+        let Shut(mut v) = Shut::for_rebase(dir)?;
+        let head = head_one_level(dir).ok_or("cannot read HEAD")?;
+        let branch = head.strip_prefix("refs/heads/").unwrap_or(&head);
+        // On git's command line the name would end at it.
+        if branch.contains('=') {
+            return Err(format!(
+                "{} holds a =, and 5w cannot switch off its branch.<name>.mergeOptions; use a branch without one",
+                esc_text(branch)
+            ));
+        }
+        for s in [
+            "merge.verifySignatures=false",
+            "merge.renormalize=false",
+            "merge.autoStash=false",
+            &format!("branch.{branch}.mergeOptions="),
+        ] {
+            v.extend(["-c".into(), s.into()]);
         }
         Ok(Shut(v))
     }

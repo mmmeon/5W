@@ -284,7 +284,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Res<()> {
     {
         return Err(undo(format!("5w's pre-commit check: {e}")));
     }
-    let commit = git::commit_tree_unsigned(&top, &tree, &tip, &message).map_err(|e| {
+    let commit = git::commit_tree_unsigned(&top, &tree, &[&tip], &message).map_err(|e| {
         undo(if e.trim_end().ends_with(':') {
             format!("{} (git gave no reason)", e.trim_end())
         } else {
@@ -579,6 +579,13 @@ pub fn allowed(repo: &Repo, who: &Who, branch: &str, top: &Path) -> Res<()> {
 
 /// The refusal while `what` is under way in the worktree at `top`.
 pub fn in_middle(repo: &Repo, top: &Path, what: &str) -> String {
+    let trial = (what == "merge").then(|| crate::merge::ways(repo, top));
+    if let Some(ways) = trial.flatten() {
+        return format!(
+            "{} is in the middle of a merge: {ways}; then run again",
+            git::esc_path(top)
+        );
+    }
     let end = match what {
         "rebase" => format!(
             "`{} rebase --continue` there finishes it, `--abort` drops it",
@@ -841,7 +848,7 @@ impl Lock {
         match f.try_lock() {
             Ok(()) => Ok(Lock { _held: f }),
             Err(fs::TryLockError::WouldBlock) => bail!(
-                "another 5w commit is running in this worktree, or a wt rebase (it holds {shown}); run again when it ends"
+                "another 5w commit is running in this worktree, or a wt rebase or merge (it holds {shown}); run again when it ends"
             ),
             Err(fs::TryLockError::Error(e)) => bail!("{shown}: {e}"),
         }

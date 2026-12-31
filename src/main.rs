@@ -7,6 +7,7 @@ mod commit;
 mod config;
 mod git;
 mod lint;
+mod merge;
 mod queue;
 mod rebase;
 mod report;
@@ -149,6 +150,7 @@ fn gated(args: &[String]) -> Option<&'static str> {
     match (word(0), word(1)) {
         (Some("commit"), _) => Some("5w commit"),
         (Some("wt"), Some("rebase")) => Some("5w wt rebase"),
+        (Some("wt"), Some("merge")) => Some("5w wt merge"),
         (Some("wt"), Some("unstage")) => Some("5w wt unstage"),
         _ => None,
     }

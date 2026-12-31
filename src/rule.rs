@@ -610,7 +610,7 @@ fn check(repo: &Repo, g: &Grant, id: u64, branch: &str, tip: &str) -> Res<String
         bail!("{branch} does not merge into {trunk} cleanly; rebase it, then submit again");
     }
     let tree = m.stdout.lines().next().unwrap_or_default().to_string();
-    let merged = git::commit_tree_unsigned(p, &tree, &base, "5w: a merge under check")?;
+    let merged = git::commit_tree_unsigned(p, &tree, &[&base], "5w: a merge under check")?;
     // Apart from the records. A run that was killed left its own here; `id` is
     // held, so whatever is there is no one's.
     let dir = g.made(".check")?.join(format!("{}-{id}", g.name));

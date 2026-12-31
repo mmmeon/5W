@@ -32,6 +32,11 @@ usage: 5w wt <command> [args]
                               cannot (hardened only). At a conflict it stops and names the files:
                               edit them, then --continue takes every change in the worktree;
                               --abort puts the branch back
+  merge [--into trial/<what>] (<branch>... | --continue | --abort)
+                              Merge branches, in order, into a trial branch's worktree, to test them
+                              together (hardened only). A trial branch is one named trial/<what>
+                              that no task names: 5w wt new trial/<what>. At a conflict it stops
+                              as rebase does; --abort drops the merge that stopped
   unstage [<branch>]          Put the worktree's index back to HEAD, its files untouched (hardened only)
   link [<branch>|<path>]      Re-link gitignored artifacts into a worktree of this repository
                               (default: the one you stand in; never the primary)
@@ -125,6 +130,7 @@ fn dispatch(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
             prune(repo, yes)
         }
         "rebase" => crate::rebase::run(repo, rest),
+        "merge" => crate::merge::run(repo, rest),
         "unstage" => crate::rebase::unstage(repo, rest),
         "link" => link(repo, &target(repo, cmd, rest)?).map(|_| ()),
         "install" => match install(repo, &target(repo, cmd, rest)?)? {

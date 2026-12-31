@@ -61,6 +61,7 @@ feedback about 5W itself
 branches
   wt <new|add|ls|path|rm|prune|link|install|setup|discard-copy>
   wt rebase [branch] [--continue|--abort]   replay a worktree's branch on its parent, from outside a sandbox
+  wt merge [--into trial/<what>] (<branch>... | --continue | --abort)   merge branches into a trial worktree
   wt unstage [branch]     put a worktree's index back to HEAD, from outside a sandbox
   commit [branch] -m <msg> (--all | -- <path>...)   commit in a worktree from outside a sandbox
   ship [branch] [--sync] [--ff | -m msg] [--discard-ignored] [--force]

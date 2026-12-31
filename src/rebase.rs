@@ -267,6 +267,24 @@ fn frees(repo: &Repo, t: &queue::Task, branch: &str) -> Option<Res<String>> {
     None
 }
 
+/// The trunk's queue, archive included, each task as its review has it. Refused
+/// where a submit of `branch` may be missed.
+pub(crate) fn reviewed_queue(repo: &Repo, branch: &str) -> Res<Vec<queue::Task>> {
+    let b = git::esc_text(branch);
+    let mut all = queue::parse(&repo.committed()?.unwrap_or_default());
+    all.extend(queue::parse(&repo.committed_archive()?));
+    // `overlay` leaves out what it cannot read: a submit missed would let the
+    // submitted commit be replaced.
+    crate::review::all_logs(repo).map_err(|e| {
+        format!(
+            "{}, so a submit of {b} may be missed — {}, then run again",
+            e.what, e.fix
+        )
+    })?;
+    crate::review::overlay(repo, &mut all);
+    Ok(all)
+}
+
 /// Refuse to move a branch another is stacked on, or one that holds a commit
 /// somebody was asked to review, or did. Returns the queue, archive included.
 fn movable(repo: &Repo, branch: &str) -> Res<Vec<queue::Task>> {
@@ -286,17 +304,7 @@ fn movable(repo: &Repo, branch: &str) -> Res<Vec<queue::Task>> {
             }
         );
     }
-    let mut all = queue::parse(&repo.committed()?.unwrap_or_default());
-    all.extend(queue::parse(&repo.committed_archive()?));
-    // `overlay` leaves out what it cannot read: a submit missed would let the
-    // submitted commit be replaced.
-    crate::review::all_logs(repo).map_err(|e| {
-        format!(
-            "{}, so a submit of {b} may be missed — {}, then run again",
-            e.what, e.fix
-        )
-    })?;
-    crate::review::overlay(repo, &mut all);
+    let all = reviewed_queue(repo, branch)?;
     for t in all.iter().filter(|t| t.branch.as_deref() == Some(branch)) {
         let Some(free) = frees(repo, t, branch) else {
             continue;
@@ -416,7 +424,8 @@ fn go_on(repo: &Repo, open: &Open, rerun: &str) -> Res<()> {
     // The commit it stopped at, whose resolution this is. Git records none for a
     // pick it was killed in, nor for one it is to try again.
     let stopped = commit_in("stopped-sha").ok();
-    let set = resolved(top, &held.shut, stopped.as_deref())?;
+    let label: Vec<&str> = stopped.as_deref().into_iter().collect();
+    let set = resolved(top, &held.shut, &label, REBASE.name)?;
     match stopped {
         None if !set.is_empty() || !git::staged_z(top, &held.shut)?.is_empty() => bail!(
             "the rebase of {} in {} did not stop at a conflict, and the changes left in it belong to no commit; `{} rebase {} --abort` puts the branch back",
@@ -483,11 +492,11 @@ fn not_ours(read: &dyn Fn(&str) -> std::io::Result<String>) -> Option<String> {
         .map(|w| format!("it has the step {}", git::esc_text(w)))
 }
 
-/// Every change in the worktree of a rebase that stopped, as index entries read as
-/// `5w commit` reads them. The worktree was clean when the rebase began, so
-/// they are the resolution, new files included. Refused while a file git left
-/// in conflict still holds its markers.
-fn resolved(top: &Path, shut: &Shut, stopped: Option<&str>) -> Res<Vec<Change>> {
+/// Every change in the worktree of a rebase or merge (run by `cmd`) that stopped, as
+/// index entries read as `5w commit` reads them. The worktree was clean when it
+/// began, so they are the resolution, new files included. Refused while a file git
+/// left in conflict still holds its markers, which name one of `stopped`.
+pub(crate) fn resolved(top: &Path, shut: &Shut, stopped: &[&str], cmd: &str) -> Res<Vec<Change>> {
     let (index, unmerged) = index(top, shut)?;
     let filemode = commit::filemode(top);
     let mut set = Vec::new();
@@ -506,17 +515,16 @@ fn resolved(top: &Path, shut: &Shut, stopped: Option<&str>) -> Res<Vec<Change>> 
         if was.is_none() && git::placeholder(&top.join(OsStr::from_bytes(path))) {
             continue;
         }
-        if conflict.is_some()
-            && let Some(sha) = stopped
-            && holds_marker(top, path, sha)?
-        {
+        if conflict.is_some() && holds_marker(top, path, stopped)? {
             bail!(
                 "{} still holds the conflict's markers; resolve it, then run again",
                 git::esc_bytes(path)
             );
         }
-        let way = "5w wt rebase does not record one — move it out of the worktree, or the owner finishes the rebase";
-        let entry = commit::read_entry(top, shut, path, was, filemode, way)?;
+        let way = format!(
+            "{cmd} does not record one — move it out of the worktree, or the owner finishes this"
+        );
+        let entry = commit::read_entry(top, shut, path, was, filemode, &way)?;
         set.push((path.to_vec(), entry));
     }
     Ok(set)
@@ -526,7 +534,7 @@ type Entries = BTreeMap<Vec<u8>, Entry>;
 
 /// The index: the merged entries, and those in conflict, by our side's where
 /// there is one.
-fn index(top: &Path, shut: &Shut) -> Res<(Entries, Entries)> {
+pub(crate) fn index(top: &Path, shut: &Shut) -> Res<(Entries, Entries)> {
     let (mut merged, mut unmerged) = (Entries::new(), Entries::new());
     for e in commit::split_z(&git::index_z(top, shut)?) {
         let Some(tab) = e.iter().position(|b| *b == b'\t') else {
@@ -558,18 +566,18 @@ fn index(top: &Path, shut: &Shut) -> Res<(Entries, Entries)> {
 }
 
 /// Whether the file at `path` holds the line git ends a conflict with while it
-/// replays `sha`: `>>>>>>> <short sha> (<subject>)`. Not any marker, which a
-/// file may hold for its own reasons.
-fn holds_marker(top: &Path, path: &[u8], sha: &str) -> Res<bool> {
+/// replays one of `names`, `>>>>>>> <short sha> (<subject>)`, or merges it, by the
+/// name it was given. Not any marker, which a file may hold for its own reasons.
+fn holds_marker(top: &Path, path: &[u8], names: &[&str]) -> Res<bool> {
     let Got::File(f, _) = commit::open_in(top, path)? else {
         return Ok(false);
     };
-    marked(BufReader::new(f), sha).map_err(|e| format!("{}: {e}", git::esc_bytes(path)))
+    marked(BufReader::new(f), names).map_err(|e| format!("{}: {e}", git::esc_bytes(path)))
 }
 
 /// `holds_marker` of what `r` reads. Only the start of a line is kept: a marker is
 /// there, and the caller's line may be as long as the disk is large.
-fn marked(mut r: impl BufRead, sha: &str) -> std::io::Result<bool> {
+fn marked(mut r: impl BufRead, names: &[&str]) -> std::io::Result<bool> {
     const KEPT: u64 = 1024;
     let mut line = Vec::new();
     loop {
@@ -586,7 +594,11 @@ fn marked(mut r: impl BufRead, sha: &str) -> std::io::Result<bool> {
             .filter(|n| *n > 0)
             .and_then(|n| line[n..].strip_prefix(b" "));
         let named = label.and_then(|l| l.split(|b| b" \r\n:".contains(b)).next());
-        if named.is_some_and(|n| n.len() >= 4 && sha.as_bytes().starts_with(n)) {
+        if named.is_some_and(|n| {
+            names
+                .iter()
+                .any(|s| s.as_bytes() == n || (n.len() >= 4 && s.as_bytes().starts_with(n)))
+        }) {
             return Ok(true);
         }
     }
@@ -630,12 +642,12 @@ fn ended(repo: &Repo, open: &Open, shut: &Shut, o: &git::Out, tip: &str, onto: &
     )
 }
 
-fn reason(o: &git::Out) -> String {
+pub(crate) fn reason(o: &git::Out) -> String {
     git::esc_text(&crate::util::one_line(&o.stderr))
 }
 
 /// `all`, or the first of them and how many more.
-fn some(all: &[String]) -> String {
+pub(crate) fn some(all: &[String]) -> String {
     let more = match all.len().saturating_sub(NAMED) {
         0 => String::new(),
         n => format!(" (+{n} more)"),
