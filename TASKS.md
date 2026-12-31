@@ -103,6 +103,8 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
 - [ ] #274 Default worktree root: ../.<repo> instead of ../<repo>-wt @wt !3
 - [ ] #276 ship --sync: a conflicting branch with another stacked on it still gets "rebase by hand" @ship !2
   Found by the review of #270. The sequence ship names for a conflict (reject or open, wt rebase, resolve, --continue, submit) is offered only where wt rebase would take the branch. With another branch stacked on it, ship still says to rebase by hand, and wt rebase points back to ship --sync, so a sandboxed session is stuck. Name a way that works, or say plainly that the owner does it.
+- [ ] #277 wt merge --abort after the commit was made names --abort again as a way out @wt !1
+  Found by the second review of #275, a nit. When a run was killed between the merge commit and the end of git's state, wt merge --abort refuses rightly, then prints both ways out, one of them the --abort just refused. Name only --continue there, which ends it (src/merge.rs, abort).
 
 ## Done
 
