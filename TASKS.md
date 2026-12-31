@@ -101,6 +101,9 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   Found by the review of #270. The sequence ship names for a conflict (reject or open, wt rebase, resolve, --continue, submit) is offered only where wt rebase would take the branch. With another branch stacked on it, ship still says to rebase by hand, and wt rebase points back to ship --sync, so a sandboxed session is stuck. Name a way that works, or say plainly that the owner does it.
 - [ ] #277 wt merge --abort after the commit was made names --abort again as a way out @wt !1
   Found by the second review of #275, a nit. When a run was killed between the merge commit and the end of git's state, wt merge --abort refuses rightly, then prints both ways out, one of them the --abort just refused. Name only --continue there, which ends it (src/merge.rs, abort).
+- [ ] #278 ship --sync --ff: a child of a parent that landed with --ff over a file the trunk had changed is refused as another @ship !2
+  change
+  Found and reproduced by the review of #272, which handles the squashed case only. With the parent landed by --ff the reviewed commit is an ancestor of the trunk, so landed_parents (src/ship.rs, held) does not cut at the commit the child sits on, and the child is refused as not the change submitted. Safe, not a regression, but the changelog line and the manual sentence of #272 promise it without that limit. Measure the reviewed commit from where it landed, or state the limit. Also add the test the review missed: a parent submitted at s1, changed, accepted --at s2 and shipped must not have s1 cut.
 
 ## Done
 
