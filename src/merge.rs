@@ -321,9 +321,10 @@ fn abort(repo: &Repo, t: &Trial, rerun: &str) -> Res<()> {
     // A run killed once the commit was made: there is no going back to before it.
     if git::is_ancestor(&repo.primary, &theirs, &head) {
         bail!(
-            "{b} holds that merge already, at {}; {}",
+            "{b} holds that merge already, at {}; `{} merge --into {} --continue` ends it",
             short(&head),
-            ways(repo, &t.top).unwrap_or_default()
+            repo.cfg.cmd_wt,
+            shell_word(&t.branch)
         );
     }
     // Not `merge --abort`: that refuses over an edit to a file merged cleanly.

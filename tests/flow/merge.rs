@@ -486,7 +486,12 @@ fn wt_merge_continue_knows_the_markers_of_a_merge_begun_by_hand() {
     let state = r.main.join(".git/worktrees/trial-x/MERGE_HEAD");
     std::fs::write(&state, format!("{}\n", tip_of(&r, "w/b"))).unwrap();
     let err = r.refuses(&wt, &["wt", "merge", "--abort"]);
-    assert!(err.contains("holds that merge already"), "{err}");
+    assert!(
+        err.contains("holds that merge already")
+            && err.contains("`5w wt merge --into trial/x --continue` ends it")
+            && !err.contains("--abort"),
+        "{err}"
+    );
     r.ok(&wt, &["wt", "merge", "--continue"]);
     assert!(!state.exists());
     assert_eq!(tip_of(&r, "trial/x"), now);
