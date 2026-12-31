@@ -104,6 +104,8 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
 - [ ] #278 ship --sync --ff: a child of a parent that landed with --ff over a file the trunk had changed is refused as another @ship !2
   change
   Found and reproduced by the review of #272, which handles the squashed case only. With the parent landed by --ff the reviewed commit is an ancestor of the trunk, so landed_parents (src/ship.rs, held) does not cut at the commit the child sits on, and the child is refused as not the change submitted. Safe, not a regression, but the changelog line and the manual sentence of #272 promise it without that limit. Measure the reviewed commit from where it landed, or state the limit. Also add the test the review missed: a parent submitted at s1, changed, accepted --at s2 and shipped must not have s1 cut.
+- [ ] #279 wt rebase --continue: leave a rebase begun with --trailer to the owner @wt !1
+  Found and reproduced by the review of #269. After git rebase --trailer X stops at a conflict, 5w wt rebase --continue makes the stopped commit without the trailer that git puts on the others. Refuse it like --signoff: the file rebase-merge/trailer, in not_ours (src/rebase.rs), with a test row (needs a git that has --trailer) and the word in the manual.
 
 ## Done
 
