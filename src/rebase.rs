@@ -486,6 +486,7 @@ fn not_ours(read: &dyn Fn(&str) -> std::io::Result<String>) -> Option<String> {
         ("signoff", "it signs off"),
         ("cdate_is_adate", "it sets the dates of its commits"),
         ("ignore_date", "it sets the dates of its commits"),
+        ("trailer", "it adds a trailer"),
     ] {
         if there(f) {
             return Some(what.into());

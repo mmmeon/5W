@@ -16,7 +16,8 @@ What changes for someone who runs 5W. The queue's own history is in [DONE.md](DO
   itself rebased as it shipped.
 - `5w wt merge` merges branches into a trial worktree, `trial/<what>`, from a sandbox too, to test
   them together before they land. See the manual's *Committing from a sandbox*.
-- `wt rebase --continue` refuses a rebase begun with `--signoff` or a date option, which it dropped.
+- `wt rebase --continue` refuses a rebase begun with `--signoff`, `--trailer` or a date option, which it
+  dropped.
 - `ship` names the submodule when the uncommitted files are only in one.
 - `init` ends by naming `5w hook install` where the hook is missing, or why it cannot be installed.
 

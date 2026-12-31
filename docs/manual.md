@@ -1837,7 +1837,7 @@ without any (a binary file, one side's deletion) is taken as it stands. `--abort
 its tracked files back as they were, dropping the edits; a new untracked file made meanwhile stays,
 and the next `wt rebase` wants it committed or removed. `--continue` goes on with a rebase you began
 too, unless it does more than pick commits (an `exec` line would run in files the caller wrote) or
-was begun with `--signoff` or a date option, which the commit 5w makes itself would lack.
+was begun with `--signoff`, `--trailer` or a date option, which the commit 5w makes itself would lack.
 
 A run that is killed leaves git's own rebase state, which the next `wt rebase` sees. `--abort` ends
 it, and `--continue` goes on where it had stopped at a conflict or between two commits; killed

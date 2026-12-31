@@ -4852,8 +4852,10 @@ fn wt_rebase_continue_leaves_to_the_owner_a_rebase_that_does_more_than_pick() {
     r.git(&r.main, &["branch", "side", "s/r~1"]);
     let before = tip_of(&r, "s/r");
     let edit = "sequence.editor=sed -i -e 1s/pick/edit/";
+    let trailer = ["rebase", "--trailer", "Tested-by: t", "main"];
     for (args, says) in [
-        (&["rebase", "--apply", "main"][..], "begun with --apply"),
+        (&trailer[..], "adds a trailer"),
+        (&["rebase", "--apply", "main"], "begun with --apply"),
         (&["rebase", "--autostash", "main"], "holds a stash"),
         (&["rebase", "--update-refs", "main"], "moves other branches"),
         (&["rebase", "-s", "resolve", "main"], "a merge strategy"),
@@ -4868,6 +4870,14 @@ fn wt_rebase_continue_leaves_to_the_owner_a_rebase_that_does_more_than_pick() {
         ),
         (&["-c", edit, "rebase", "-i", "main"], "the step edit"),
     ] {
+        // `rebase --trailer` is newer than the oldest git 5w runs on.
+        let known = || {
+            let o = Command::new("git").args(["rebase", "-h"]).output();
+            String::from_utf8_lossy(&o.unwrap().stdout).contains("trailer <")
+        };
+        if args == trailer && !known() {
+            continue;
+        }
         let stash = args.contains(&"--autostash");
         if stash {
             std::fs::write(wt.join("own"), "dirt\n").unwrap();
