@@ -1234,7 +1234,8 @@ pub fn landing_commit(repo: &Repo, c: &str) -> bool {
 /// record (#136). `None` when either commit is not here.
 ///
 /// The submitted side is measured from `parent` — or, for a stacked child
-/// whose parent landed squashed, from that parent's `reviewed:` in `tasks`:
+/// whose parent landed squashed, from that parent's `reviewed:` in `tasks`, or its
+/// `submitted:` where it was rebased as it shipped:
 /// the very cut `ship --sync` replays the child from (`ship::landed_parents`).
 /// The child's submitted tip still holds the parent's old commits, which the
 /// trunk has only as the squash; measured from `parent` they count as the

@@ -6,6 +6,8 @@ What changes for someone who runs 5W. The queue's own history is in [DONE.md](DO
 
 - `ship --sync` that conflicts names the commands that resolve it from a sandbox, and `wt rebase`
   names the one that frees a submitted or accepted branch.
+- `ship --sync` and `wt rebase` replay only a stacked branch's own commits when its parent was
+  itself rebased as it shipped.
 - `5w wt merge` merges branches into a trial worktree, `trial/<what>`, from a sandbox too, to test
   them together before they land. See the manual's *Committing from a sandbox*.
 - `ship` names the submodule when the uncommitted files are only in one.

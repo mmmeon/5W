@@ -994,6 +994,67 @@ fn sync_after_a_squashed_parent_replays_only_the_childs_commits() {
     );
 }
 
+/// A parent and its stacked child, both submitted, with the trunk moved on by
+/// `file`; the parent shipped, which rebases it first (#272).
+fn parent_rebased_as_it_shipped(name: &str, file: (&str, &str)) -> Repo {
+    let r = Repo::new(name);
+    r.commit_in(&r.main, "a", TEN);
+    r.ok(&r.main, &["add", "bottom"]);
+    r.ok(&r.main, &["add", "top"]);
+    r.ok(&r.main, &["wt", "new", "s/a"]);
+    let a = r.wt("s/a");
+    // Two commits on one line: replayed over their squash, the first conflicts.
+    r.commit_in(&a, "a", &TEN.replace("1\n", "one\n"));
+    r.commit_in(&a, "a", &TEN.replace("1\n", "two\n"));
+    r.ok(&a, &["wt", "new", "s/b"]);
+    r.commit_in(&r.wt("s/b"), "b", "b\n");
+    r.ok(&r.main, &["submit", "1", "s/a"]);
+    r.ok(&r.main, &["submit", "2", "s/b"]);
+    if file.0.is_empty() {
+        r.ok(&r.main, &["add", "moves main"]);
+    } else {
+        r.commit_in(&r.main, file.0, file.1);
+    }
+    let was = r.git(&r.main, &["rev-parse", "s/a"]);
+    r.ok(&r.main, &["ship", "s/a", "--sync"]);
+    let row = r.tasks();
+    let row = row.lines().find(|l| l.contains("#1 ")).unwrap();
+    assert!(
+        row.contains(&format!("submitted:{was}")) && !row.contains(&format!("reviewed:{was}")),
+        "{row}"
+    );
+    r
+}
+
+fn ships_only_the_childs_own(r: &Repo) {
+    let out = r.ok(&r.main, &["ship", "s/b", "--sync"]);
+    assert!(out.contains("closed in the landing"), "{out}");
+    assert_eq!(
+        r.git(&r.main, &["diff", "--name-only", "main~1", "main"]),
+        "TASKS.md\nb"
+    );
+    // The close in the landing is one lint can check.
+    r.lint_history();
+}
+
+#[test]
+fn sync_after_a_parent_rebased_as_it_shipped_replays_only_the_childs_commits() {
+    let r = parent_rebased_as_it_shipped("rebasedstack", ("", ""));
+    ships_only_the_childs_own(&r);
+}
+
+/// The trunk then holds no version of the file the parent's submitted commit had.
+#[test]
+fn sync_after_a_parent_rebased_over_a_file_it_changed_replays_only_the_childs_commits() {
+    let theirs = TEN.replace("10\n", "ten\n");
+    let r = parent_rebased_as_it_shipped("rebasedover", ("a", &theirs));
+    ships_only_the_childs_own(&r);
+    assert_eq!(
+        r.git(&r.main, &["show", "main:a"]),
+        theirs.replace("1\n", "two\n").trim_end()
+    );
+}
+
 #[test]
 fn an_unreviewed_ship_says_so_only_once_it_lands() {
     let r = Repo::new("unreviewed");

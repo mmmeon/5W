@@ -850,7 +850,10 @@ before.
 default — or was rebased as it shipped, still holds the parent's old commits, which are not on the
 trunk; replaying them onto the trunk that has their change conflicts with itself. So when an
 accepted parent has landed (by the rule above: its branch gone, the trunk holding its version of
-every path it changed), `--sync` runs `git rebase --onto <trunk> <parent's reviewed commit>`. The
+every path it changed), `--sync` runs `git rebase --onto <trunk> <parent's reviewed commit>`. For a
+parent rebased as it shipped, its row's `reviewed:` is the rebased commit, which the child does not
+hold; the cut is then its `submitted:`, if the trunk holds that one's paths, or if it is the same
+change as the reviewed one and the trunk holds that one's. The
 reviewed commit is the parent's last known tip that the queue itself records, and the one the gate
 compares the child against; with no such parent the rebase is a plain `git rebase <trunk>`. The gate
 runs after the rebase as before, so cutting away a parent can never land less, or more, than was

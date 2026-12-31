@@ -1267,10 +1267,12 @@ pub fn landed_under(
     Ok(None)
 }
 
-/// Accepted parents of `commit` that have landed: (task id, reviewed commit) for
-/// each accepted row whose branch is gone, whose reviewed commit is below
-/// `commit` but not on the trunk, and whose every changed path the trunk holds
-/// at that commit's version.
+/// Accepted parents of `commit` that have landed: (task id, the parent's commit below
+/// `commit`) for each accepted row whose branch is gone. That commit is the row's
+/// reviewed one, or, for a parent rebased as it shipped, the submitted one, which is
+/// what `commit` sits on. It is not on the trunk, and the trunk holds its version
+/// of every path it changed; or the submitted one is the same change as the
+/// reviewed one, whose paths the trunk so holds.
 pub(crate) fn landed_parents(
     repo: &Repo,
     all: &[queue::Task],
@@ -1279,6 +1281,31 @@ pub(crate) fn landed_parents(
     gone: bool,
 ) -> Res<Vec<(u64, String)>> {
     let p = &repo.primary;
+    // Names are compared here, never handed back to git: as pathspecs a
+    // quoted non-ASCII name or a `:`-magic name would match nothing and pass.
+    // Submodules are listed whatever diff.ignoreSubmodules says.
+    let names = |from: &str, to: &str| -> Res<HashSet<String>> {
+        let o = git::diff_names(p, from, to)?;
+        Ok(o.split('\0')
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+            .collect())
+    };
+    // Off the trunk, which holds what it changed.
+    let held = |base: &str| -> Res<bool> {
+        if git::is_ancestor(p, base, trunk) {
+            return Ok(false);
+        }
+        let Some(mb) = git::merge_base_opt(p, trunk, base) else {
+            return Ok(false);
+        };
+        let changed = names(&mb, base)?;
+        Ok(changed.is_empty() || names(base, trunk)?.is_disjoint(&changed))
+    };
+    let below = |r: &str| match git::recorded(p, r) {
+        git::Recorded::Commit(c) if c != commit && git::is_ancestor(p, &c, commit) => Some(c),
+        _ => None,
+    };
     let mut found = Vec::new();
     for t in all.iter().filter(|t| t.state == State::Done) {
         let (Some(r), Some(b)) = (&t.reviewed, &t.branch) else {
@@ -1287,33 +1314,32 @@ pub(crate) fn landed_parents(
         if gone && git::branch_exists(p, b) {
             continue;
         }
-        let git::Recorded::Commit(base) = git::recorded(p, r) else {
-            continue;
-        };
-        if base == commit
-            || !git::is_ancestor(p, &base, commit)
-            || git::is_ancestor(p, &base, trunk)
-        {
+        if let Some(base) = below(r) {
+            if held(&base)? {
+                found.push((t.id, base));
+            }
             continue;
         }
-        let Some(mb) = git::merge_base_opt(p, trunk, &base) else {
+        let Some(base) = t
+            .submitted
+            .as_ref()
+            .filter(|s| *s != r)
+            .and_then(|s| below(s))
+        else {
             continue;
         };
-        // Names are compared here, never handed back to git: as pathspecs a
-        // quoted non-ASCII name or a `:`-magic name would match nothing and pass.
-        // Submodules are listed whatever diff.ignoreSubmodules says.
-        let names = |from: &str, to: &str| -> Res<HashSet<String>> {
-            let o = git::diff_names(p, from, to)?;
-            Ok(o.split('\0')
-                .filter(|n| !n.is_empty())
-                .map(String::from)
-                .collect())
+        let rebased = || -> Res<bool> {
+            let git::Recorded::Commit(r) = git::recorded(p, r) else {
+                return Ok(false);
+            };
+            // Below `commit` by one parent at least, so this ends.
+            Ok(!git::is_ancestor(p, &base, trunk)
+                && held(&r)?
+                && crate::lint::same_change(repo, Some(trunk), &r, &base, all) == Some(true))
         };
-        let changed = names(&mb, &base)?;
-        if !changed.is_empty() && !names(&base, trunk)?.is_disjoint(&changed) {
-            continue;
+        if held(&base)? || rebased()? {
+            found.push((t.id, base));
         }
-        found.push((t.id, base));
     }
     Ok(found)
 }
@@ -1337,13 +1363,13 @@ pub(crate) fn rebase_refused(w: &Path, o: &git::Out) -> Option<String> {
     Some(git::esc_text(&crate::util::one_line(&o.stderr)))
 }
 
-/// Where `--sync` rebases `branch` from: the reviewed commit of the nearest
+/// Where `--sync` rebases `branch` from: the commit it holds of the nearest
 /// accepted parent that has landed (`landed_parents`), so only the branch's own
 /// commits are replayed — a parent landed squashed, or rebased as it
 /// shipped, is not on the trunk as the commits the branch holds, and replaying
 /// those conflicts with itself. None: rebase as plain `git rebase <trunk>` does.
 ///
-/// The reviewed commit, not a remembered tip or a merge-base: it is in the
+/// The reviewed or submitted commit, not a remembered tip or a merge-base: it is in the
 /// committed queue rather than local config, it is the very commit the gate
 /// compares the branch's change against, and a merge-base with a branch that is
 /// gone cannot be computed. A parent that did not land is never cut away here.
