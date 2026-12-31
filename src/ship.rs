@@ -1272,7 +1272,9 @@ pub fn landed_under(
 /// reviewed one, or, for a parent rebased as it shipped, the submitted one, which is
 /// what `commit` sits on. It is not on the trunk, and the trunk holds its version
 /// of every path it changed; or the submitted one is the same change as the
-/// reviewed one, whose paths the trunk so holds.
+/// reviewed one, whose paths the trunk so holds. Landed by `--ff`, the reviewed one
+/// is on the trunk itself, and its change is the last commits up to it, as many as
+/// the submitted one added.
 pub(crate) fn landed_parents(
     repo: &Repo,
     all: &[queue::Task],
@@ -1332,10 +1334,36 @@ pub(crate) fn landed_parents(
             let git::Recorded::Commit(r) = git::recorded(p, r) else {
                 return Ok(false);
             };
-            // Below `commit` by one parent at least, so this ends.
-            Ok(!git::is_ancestor(p, &base, trunk)
-                && held(&r)?
-                && crate::lint::same_change(repo, Some(trunk), &r, &base, all) == Some(true))
+            if git::is_ancestor(p, &base, trunk) {
+                return Ok(false);
+            }
+            // Below `commit` by one parent at least, so each of these ends.
+            if !git::is_ancestor(p, &r, trunk) {
+                return Ok(held(&r)?
+                    && crate::lint::same_change(repo, Some(trunk), &r, &base, all) == Some(true));
+            }
+            let landed_from = |from: &str| -> Res<bool> {
+                let n = git::count(p, &format!("{from}..{base}"))?;
+                let Some(onto) = git::rev(p, &format!("{r}~{n}")) else {
+                    return Ok(false);
+                };
+                Ok(names(&r, trunk)?.is_disjoint(&names(&onto, &r)?)
+                    && git::change_id(p, from, &base)? == git::change_id(p, &onto, &r)?)
+            };
+            // What the submitted one added starts where it left the trunk, or at the
+            // parent it was stacked on, landed too: asked second, as it asks all this
+            // of each row below again.
+            if let Some(mb) = git::merge_base_opt(p, &r, &base)
+                && landed_from(&mb)?
+            {
+                return Ok(true);
+            }
+            for (_, cut) in landed_parents(repo, all, &base, trunk, false)? {
+                if landed_from(&cut)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         };
         if held(&base)? || rebased()? {
             found.push((t.id, base));

@@ -997,6 +997,12 @@ fn sync_after_a_squashed_parent_replays_only_the_childs_commits() {
 /// A parent and its stacked child, both submitted, with the trunk moved on by
 /// `file`; the parent shipped, which rebases it first (#272).
 fn parent_rebased_as_it_shipped(name: &str, file: (&str, &str)) -> Repo {
+    let r = parent_and_child_submitted(name, file);
+    ship_the_rebased_parent(&r, &[]);
+    r
+}
+
+fn parent_and_child_submitted(name: &str, file: (&str, &str)) -> Repo {
     let r = Repo::new(name);
     r.commit_in(&r.main, "a", TEN);
     r.ok(&r.main, &["add", "bottom"]);
@@ -1015,15 +1021,18 @@ fn parent_rebased_as_it_shipped(name: &str, file: (&str, &str)) -> Repo {
     } else {
         r.commit_in(&r.main, file.0, file.1);
     }
+    r
+}
+
+fn ship_the_rebased_parent(r: &Repo, flags: &[&str]) {
     let was = r.git(&r.main, &["rev-parse", "s/a"]);
-    r.ok(&r.main, &["ship", "s/a", "--sync"]);
+    r.ok(&r.main, &[&["ship", "s/a", "--sync"], flags].concat());
     let row = r.tasks();
     let row = row.lines().find(|l| l.contains("#1 ")).unwrap();
     assert!(
         row.contains(&format!("submitted:{was}")) && !row.contains(&format!("reviewed:{was}")),
         "{row}"
     );
-    r
 }
 
 fn ships_only_the_childs_own(r: &Repo) {
@@ -1053,6 +1062,67 @@ fn sync_after_a_parent_rebased_over_a_file_it_changed_replays_only_the_childs_co
         r.git(&r.main, &["show", "main:a"]),
         theirs.replace("1\n", "two\n").trim_end()
     );
+}
+
+/// Landed by `--ff`, the parent's reviewed commit is on the trunk itself (#278). A
+/// third branch on the child: its cut is found by way of the child's own.
+#[test]
+fn sync_after_a_parent_rebased_and_landed_by_ff_replays_only_the_childs_commits() {
+    let theirs = TEN.replace("10\n", "ten\n");
+    let r = parent_and_child_submitted("rebasedff", ("a", &theirs));
+    r.ok(&r.main, &["add", "third"]);
+    r.ok(&r.wt("s/b"), &["wt", "new", "s/c"]);
+    r.commit_in(&r.wt("s/c"), "c", "c\n");
+    r.ok(&r.main, &["submit", "3", "s/c"]);
+    ship_the_rebased_parent(&r, &["--ff"]);
+    for (b, id) in [("s/b", "2"), ("s/c", "3")] {
+        let out = r.ok(&r.main, &["ship", b, "--sync", "--ff"]);
+        assert!(
+            out.contains(&format!("rebasing {b}'s own commits"))
+                && out.contains(&format!("closing #{id} as submitted")),
+            "{out}"
+        );
+    }
+    assert_eq!(
+        r.git(&r.main, &["show", "main:a"]),
+        theirs.replace("1\n", "two\n").trim_end()
+    );
+    for (f, n) in [("a", "4"), ("b", "1"), ("c", "1")] {
+        let count = ["rev-list", "--count", "main", "--", f];
+        assert_eq!(r.git(&r.main, &count), n, "{f}");
+    }
+    r.lint_history();
+}
+
+/// What landed is not what the child sits on: nothing is cut. The child's old copy of
+/// the parent conflicts, or, left out by git as on the trunk already, is missed.
+#[test]
+fn a_parent_changed_after_its_submit_is_not_cut_at_the_submitted_commit() {
+    for (flags, says) in [
+        (&[][..], "conflicts (aborted)"),
+        (&["--ff"], "is not the change #2 submitted"),
+    ] {
+        let theirs = TEN.replace("10\n", "ten\n");
+        let r = parent_and_child_submitted("changedparent", ("a", &theirs));
+        r.commit_in(&r.wt("s/a"), "a", &TEN.replace("1\n", "three\n"));
+        r.ok(&r.main, &["accept", "1", "--at", "s/a"]);
+        r.ok(&r.main, &[&["ship", "s/a", "--sync"], flags].concat());
+        let before = r.git(&r.main, &["rev-parse", "s/b"]);
+        let out = r.refuses(&r.main, &["ship", "s/b", "--sync"]);
+        assert!(out.contains(says), "{flags:?}: {out}");
+        assert_eq!(r.git(&r.main, &["rev-parse", "s/b"]), before);
+    }
+}
+
+/// The trunk took the parent's change back: the child's copy of it is not cut as landed.
+#[test]
+fn a_parent_landed_by_ff_and_reverted_is_not_cut() {
+    let theirs = TEN.replace("10\n", "ten\n");
+    let r = parent_and_child_submitted("revertedff", ("a", &theirs));
+    ship_the_rebased_parent(&r, &["--ff"]);
+    r.commit_in(&r.main, "a", &theirs);
+    let out = r.refuses(&r.main, &["ship", "s/b", "--sync", "--ff"]);
+    assert!(out.contains("is not the change #2 submitted"), "{out}");
 }
 
 #[test]

@@ -857,7 +857,11 @@ accepted parent has landed (by the rule above: its branch gone, the trunk holdin
 every path it changed), `--sync` runs `git rebase --onto <trunk> <parent's reviewed commit>`. For a
 parent rebased as it shipped, its row's `reviewed:` is the rebased commit, which the child does not
 hold; the cut is then its `submitted:`, if the trunk holds that one's paths, or if it is the same
-change as the reviewed one and the trunk holds that one's. The
+change as the reviewed one and the trunk holds that one's (landed with `--ff`, that is the last
+commits up to the reviewed one, as many as were submitted; a merge among them, or one the rebase
+dropped as already on the trunk, makes them differ, and nothing is cut). Nor is anything cut once the
+trunk has changed those paths again, by another branch of the stack too: a third branch on two that
+edited one file may be refused as another change, to be read again and accepted `--at` its new tip. The
 reviewed commit is the parent's last known tip that the queue itself records, and the one the gate
 compares the child against; with no such parent the rebase is a plain `git rebase <trunk>`. The gate
 runs after the rebase as before, so cutting away a parent can never land less, or more, than was
