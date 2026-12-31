@@ -244,10 +244,8 @@ pub fn local_links(repo: &Repo, from: &str, to: &str) -> Res<Vec<String>> {
     let mut f = raw.split('\0');
     let mut found = Vec::new();
     // A root 5w refuses (hardened) holds no worktree of its own to link into.
-    let roots: Vec<_> = [Ok(repo.primary.clone()), repo.wt_root_to_read()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut roots = vec![repo.primary.clone()];
+    roots.extend(repo.wt_roots_to_read().unwrap_or_default());
     while let Some(meta) = f.next() {
         let Some(meta) = meta.strip_prefix(':') else {
             break;

@@ -796,6 +796,35 @@ impl Repo {
     /// environment, or (not hardened) the checkout's own config.
     pub fn wt_root(&self) -> Res<PathBuf> {
         let (root, from) = self.wt_root_named();
+        self.checked_wt_root(root, from)
+    }
+
+    /// Where a worktree 5w made may be: the root, and with none named both defaults
+    /// (`git::default_wt_roots`), whichever new ones go in now. Unchecked.
+    pub fn wt_roots_named(&self) -> Vec<PathBuf> {
+        let (root, from) = self.wt_root_named();
+        let mut all = vec![root];
+        if from.is_none() {
+            for r in git::default_wt_roots(&self.primary).into_iter().flatten() {
+                let r = normalize(&r);
+                if !all.contains(&r) {
+                    all.push(r);
+                }
+            }
+        }
+        all
+    }
+
+    /// `wt_roots_named`, checked: refused as `wt_root` is, the other default left out
+    /// where it would be refused.
+    pub fn wt_roots(&self) -> Res<Vec<PathBuf>> {
+        let mut all = vec![self.wt_root()?];
+        let more = self.wt_roots_named().into_iter().skip(1);
+        all.extend(more.filter_map(|r| self.checked_wt_root(r, None).ok()));
+        Ok(all)
+    }
+
+    fn checked_wt_root(&self, root: PathBuf, from: Option<&str>) -> Res<PathBuf> {
         let hardened = git::hardened().is_some();
         let parent = self.primary.parent().unwrap_or(&self.primary);
         let why = match resolve(&root) {
@@ -824,26 +853,46 @@ impl Repo {
         )
     }
 
-    /// The root a reader of existing worktrees compares them to (`wt prune`, the
-    /// committed-link check): checked as `wt_root` when hardened, as written otherwise.
-    pub fn wt_root_to_read(&self) -> Res<PathBuf> {
+    /// The roots a reader of existing worktrees compares them to (`wt prune`, the
+    /// committed-link check): checked as `wt_roots` when hardened, as written otherwise.
+    pub fn wt_roots_to_read(&self) -> Res<Vec<PathBuf>> {
         match git::hardened() {
-            Some(_) => self.wt_root(),
-            None => Ok(self.wt_root_named().0),
+            Some(_) => self.wt_roots(),
+            None => Ok(self.wt_roots_named()),
         }
     }
 
-    /// `../<repo>-wt`: beside the repository, named for it.
+    /// Where new worktrees go with no root named: `../.<repo>`, beside the repository
+    /// and hidden. `../<repo>-wt`, the default until #274, while git records a worktree
+    /// in it, or where `../.<repo>` is there for something else: nothing is moved, and
+    /// nothing is put among files that are not 5w's.
     fn default_wt_root(&self) -> PathBuf {
-        let name = self
-            .primary
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or("repo".into());
-        self.primary
-            .parent()
-            .unwrap_or(&self.primary)
-            .join(format!("{name}-wt"))
+        let Some([new, old]) = git::default_wt_roots(&self.primary) else {
+            return self.primary.join("repo-wt");
+        };
+        // Below it, not a worktree that is the directory itself; git records real paths.
+        let holds = |root: &Path, trees: &[PathBuf]| {
+            let real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            trees
+                .iter()
+                .any(|p| p.is_dir() && [root, &real].iter().any(|r| p != r && p.starts_with(r)))
+        };
+        let Ok(all) = git::worktrees(&self.primary) else {
+            return old;
+        };
+        let linked: Vec<PathBuf> = all.into_iter().skip(1).map(|w| w.path).collect();
+        let free = match new.symlink_metadata() {
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            Ok(m) => {
+                m.is_dir()
+                    && (fs::read_dir(&new).is_ok_and(|mut d| d.next().is_none())
+                        || holds(&new, &git::sound_worktrees().unwrap_or_default()))
+            }
+        };
+        match free && !holds(&old, &linked) {
+            true => new,
+            false => old,
+        }
     }
 
     pub fn is_perennial(&self, branch: &str) -> bool {

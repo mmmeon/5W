@@ -1479,8 +1479,10 @@ fn with_an_allowlist_an_entry_inside_another_listed_checkout_admits_nothing() {
     let vendor_marker = fsmonitor_repo(&r, &vendor);
     let in_wt_dir = r.root.join("wt/other");
     let wt_dir_marker = fsmonitor_repo(&r, &in_wt_dir);
-    let in_default = r.root.join("repo-wt/other");
+    let in_default = r.root.join(".repo/other");
     let default_marker = fsmonitor_repo(&r, &in_default);
+    let in_old_default = r.root.join("repo-wt/other");
+    let old_default_marker = fsmonitor_repo(&r, &in_old_default);
     allowlist(
         &r,
         &[
@@ -1488,9 +1490,10 @@ fn with_an_allowlist_an_entry_inside_another_listed_checkout_admits_nothing() {
             vendor.to_str().unwrap(),
             in_wt_dir.to_str().unwrap(),
             in_default.to_str().unwrap(),
+            in_old_default.to_str().unwrap(),
         ],
     );
-    for dir in [&vendor, &in_wt_dir, &in_default] {
+    for dir in [&vendor, &in_wt_dir, &in_default, &in_old_default] {
         let err = refused_before_git(&r, dir, &["wt", "new", "core/y"]);
         assert!(
             err.contains("lies inside") && err.contains("the owner moves it out"),
@@ -1511,12 +1514,18 @@ fn with_an_allowlist_an_entry_inside_another_listed_checkout_admits_nothing() {
             );
         }
     }
-    for m in [&marker, &vendor_marker, &wt_dir_marker, &default_marker] {
+    for m in [
+        &marker,
+        &vendor_marker,
+        &wt_dir_marker,
+        &default_marker,
+        &old_default_marker,
+    ] {
         assert!(!m.exists(), "{m:?}");
     }
     // The outer repository runs, and its doctor names each such entry.
     let out = r.ok(&r.main, &["doctor"]);
-    for e in [&vendor, &in_wt_dir, &in_default] {
+    for e in [&vendor, &in_wt_dir, &in_default, &in_old_default] {
         assert!(
             out.contains(&format!(
                 "note: {} in {}",

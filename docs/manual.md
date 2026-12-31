@@ -42,7 +42,7 @@ To uninstall: `cargo uninstall fivew` (the package is `fivew`, the binary `5w`),
 binary from wherever you put it. A repository keeps its committed `.5w.toml`, `TASKS.md`,
 `PROTOCOL.md` (and `DONE.md` once archived); `5w hook uninstall` (`5w hook uninstall pre-receive` on
 a server) removes the hooks. Also left behind: worktrees under `worktrees.root` (default
-`../<repo>-wt`), and git config from `5w wt setup` (`rebase.updateRefs`, `git-town.*` when git-town
+`../.<repo>`), and git config from `5w wt setup` (`rebase.updateRefs`, `git-town.*` when git-town
 is present) and per branch (`git-town-branch.<b>.parent` / `.branchtype`).
 
 **Which repository 5w runs in.** Git finds a repository through files — a `.git` directory or
@@ -116,8 +116,8 @@ repository outside, and list it there. An entry is judged by every path its syml
 not only as written and where it ends: `~/a`, your symlink to `<root>/vendor/n`, admits nothing
 wherever `vendor/n` leads now ("passes through"), as does one that enters `<root>` and leaves it by
 `..`. A symlink that passes through no other entry's territory admits what it leads to. An entry's
-territory is its root, each worktree its `.git` records, `$FIVEW_WT_ROOT` and the default
-`../<repo>-wt`, each both as written and as real path: a directory of the caller's that is swapped
+territory is its root, each worktree its `.git` records, `$FIVEW_WT_ROOT` and the defaults
+`../.<repo>` and `../<repo>-wt`, each both as written and as real path: a directory of the caller's that is swapped
 for a symlink claims where it leads, and can have an entry there refused. Every entry claims its
 territory, whether or not it admits anything itself. One written inside another's checkout is
 reached through directories the caller writes, so a caller who swaps it for a symlink can have your
@@ -190,7 +190,7 @@ While the file exists 5w is also *hardened*: the worktree settings that pick whe
 what it runs are read only from git config (the repository's own `.git/config`, which the owner
 keeps) — never from `.5w.toml`, which a branch landed with `ship --force` can change, nor from the
 links file in the checkout, which the caller edits. **From the moment the file exists until you set
-these keys, worktrees go in the default `../<repo>-wt` (or `$FIVEW_WT_ROOT`, which still wins when
+these keys, worktrees go in the default `../.<repo>` (or `$FIVEW_WT_ROOT`, which still wins when
 set), nothing is linked and nothing is installed.** Before or right after creating it, run in the
 primary checkout, as your `.5w.toml` and links file had them:
 
@@ -501,7 +501,7 @@ An accept is the owner's word. The owner can instead grant one rule, once, and l
 
 **5w takes nobody's word for it.** The grant is `/etc/5w/grants`, which counts only while root owns
 it and nobody else can write it; no variable moves it. Its `path` counts only where no session could
-have led it: not through a listed repository's checkout, its recorded worktrees or `../<repo>-wt`,
+have led it: not through a listed repository's checkout, its recorded worktrees, `../.<repo>` or `../<repo>-wt`,
 whose sessions could swap a directory there for a symlink to another repository (a worktree root set
 elsewhere is not seen: keep the path out of it). 5w prints it and never installs it: root should not
 run a binary your sessions may be able to replace. Which session submitted and which reviewed comes
@@ -1502,9 +1502,22 @@ time still running is measured to now.
 5w wt prune [--yes]       # list, then remove, branches and worktrees left with nothing in them
 ```
 
-Worktrees go in `worktrees.root` (default `../<repo>-wt`, or `$FIVEW_WT_ROOT`; an empty value of
-either counts as unset; `<repo>` is the name of the repository's directory, a bare one's own, so
-`hub/.git-wt` for `hub/.git`); a relative root, from either, is read from the primary checkout whatever
+Worktrees go in `worktrees.root`, or `$FIVEW_WT_ROOT` (an empty value of either counts as unset).
+The default is `../.<repo>`, `<repo>` being the name of the repository's directory (a bare one's
+own). It is `../<repo>-wt` instead:
+
+- while a worktree is in that directory, the default up to 0.1.4: new ones go beside it until the
+  last is gone, and 5w moves none;
+- where `../.<repo>` is there already and holds something other than this repository's worktrees;
+- where the repository is directly in your home directory (`~/config` would give `~/.config`), is
+  called `git`, or has a name that starts with a dot (`hub/.git-wt` for `hub/.git`). A hidden
+  directory there is one other programs read, and a branch would put its files in it. The same goes
+  for any `../.<repo>` a tool of yours looks for, `.claude` or `.github` say: name a root there.
+
+With no root named, 5w takes a worktree in either of the two for one of its own. To stay with
+`../<repo>-wt`, or to change over earlier, name the root (hardened: `git config 5w.worktreeRoot`);
+worktrees outside it go on as described above (*Worktrees already made under another root*). A
+relative root, from the setting or the variable, is read from the primary checkout whatever
 directory 5w runs in (a subdirectory, another worktree), and its `..` is resolved as written
 (symlinks are kept) so every path 5w prints is clean. `wt new` and `wt add` refuse a root that is
 `/` or leads through a symlink to nothing or one that cannot be followed (a target in a directory 5w

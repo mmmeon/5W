@@ -341,7 +341,7 @@ struct Entry {
 /// real path alone would not do: after the swap it is wherever the caller
 /// chose. An entry's territory is its root, as written and real; the
 /// worktrees its git directory records; `FIVEW_WT_ROOT`; and the default
-/// worktree root `../<repo>-wt`. A `5w.worktreeRoot` is not: reading it is a
+/// worktree roots, `../.<repo>` and `../<repo>-wt`. A `5w.worktreeRoot` is not: reading it is a
 /// git process per entry, in config the owner of another entry may have
 /// broken, on every run. `doctor` names an entry under the current
 /// repository's configured root instead (`inner_entry_notes`).
@@ -596,11 +596,29 @@ fn walk(p: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
     }
 }
 
-/// The default worktree root of a checkout at `root`: `../<repo>-wt`.
-fn default_wt_root(root: &Path) -> Option<PathBuf> {
-    let mut n = root.file_name()?.to_os_string();
-    n.push("-wt");
-    Some(root.parent()?.join(n))
+/// The default worktree root of a checkout at `root`, `../.<repo>`, and the one it
+/// was before (#274), `../<repo>-wt`, which a repository with worktrees there keeps
+/// (`Repo::wt_root_named`). The second for both where a hidden directory of that name
+/// means something to other programs, which would run or read what a branch puts there:
+/// anything in the home directory (`~/config` would give `~/.config`), and a repository
+/// called `git`. Also for a name that starts with a dot.
+pub fn default_wt_roots(root: &Path) -> Option<[PathBuf; 2]> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = root.file_name()?;
+    let beside = root.parent()?;
+    let mut old = name.to_os_string();
+    old.push("-wt");
+    let mut new = std::ffi::OsString::from(".");
+    new.push(name);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let in_home = home.filter(|h| h.is_absolute()).is_some_and(|h| {
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or(lexical(p));
+        real(&h) == real(beside)
+    });
+    if in_home || name.eq_ignore_ascii_case("git") || name.as_bytes().starts_with(b".") {
+        new.clone_from(&old);
+    }
+    Some([beside.join(new), beside.join(old)])
 }
 
 /// The real path of `p`, `None` when nothing is there: any other error is not
@@ -672,7 +690,7 @@ fn territory(e: &Entry) -> Territory {
         {
             claims.push(lexical(&r.join(v)));
         }
-        claims.extend(default_wt_root(r));
+        claims.extend(default_wt_roots(r).into_iter().flatten());
     }
     // As spelled, and where that leads now.
     for c in claims {
@@ -754,7 +772,7 @@ fn config_out(mut c: Command, at: &Path) -> Res<Option<std::ffi::OsString>> {
 /// `wt_root`, or passes through it, the root this repository's worktrees go
 /// in, which 5w cannot see when admitting without reading every listed
 /// repository's config.
-pub fn inner_entry_notes(wt_root: &Path) -> Vec<String> {
+pub fn inner_entry_notes(wt_roots: &[PathBuf]) -> Vec<String> {
     let (Some(file), Ok(c)) = (hardened(), ctx()) else {
         return Vec::new();
     };
@@ -779,10 +797,10 @@ pub fn inner_entry_notes(wt_root: &Path) -> Vec<String> {
             shown(&file),
         ));
     }
-    let roots = [
-        lexical(wt_root),
-        std::fs::canonicalize(wt_root).unwrap_or(wt_root.to_path_buf()),
-    ];
+    let roots: Vec<PathBuf> = wt_roots
+        .iter()
+        .flat_map(|r| [lexical(r), std::fs::canonicalize(r).unwrap_or(r.clone())])
+        .collect();
     let within = |p: &Path| roots.iter().any(|r| p.starts_with(r));
     for a in l.admitted.iter().filter(|a| a.g != c.common) {
         let (how, fix) = if within(&a.entry) || within(&a.g) {

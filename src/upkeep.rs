@@ -181,11 +181,8 @@ impl HookAt {
         // The worktree root folder too, ahead of every worktree below it: a
         // worktree replaced by a link (or gone, its place taken by one) is
         // then a link below a root, which `judge` refuses, not a root of its own.
-        let mut roots = vec![
-            repo.primary.clone(),
-            repo.common.clone(),
-            repo.wt_root_named().0,
-        ];
+        let mut roots = vec![repo.primary.clone(), repo.common.clone()];
+        roots.extend(repo.wt_roots_named());
         roots.extend(trees.into_iter().map(|w| w.path));
         let roots: Vec<PathBuf> = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
         // Only `<common>/hooks` is the owner's: the rest of `.git` (`.git/5w`

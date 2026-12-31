@@ -1897,7 +1897,7 @@ pub fn doctor_findings(repo: &Repo) -> Res<Doctor> {
     notes.extend(crate::wt::copy_notes(repo));
     notes.extend(crate::wt::stack_notes(repo));
     notes.extend(crate::wt::moved_note(repo));
-    notes.extend(crate::git::inner_entry_notes(&repo.wt_root_named().0));
+    notes.extend(crate::git::inner_entry_notes(&repo.wt_roots_named()));
     notes.extend(crate::writable::open_worktree_notes(&repo.common));
     notes.extend(crate::writable::config_lock_note(&repo.common));
     // Nobody is briefed from a server, a bare repository with no worktree.

@@ -4,6 +4,11 @@ What changes for someone who runs 5W. The queue's own history is in [DONE.md](DO
 
 ## Unreleased
 
+- New worktrees go in `../.<repo>` by default, not `../<repo>-wt`. A root set in `5w.worktreeRoot`,
+  `worktrees.root` or `$FIVEW_WT_ROOT` stands, and a repository with worktrees in `../<repo>-wt`
+  keeps that default until the last of them is gone. So does one directly in your home directory, or
+  whose `../.<repo>` is something else already. Nothing is moved. With an allowlist, a listed
+  repository at or below the `../.<repo>` of another listed one is now refused as inside it.
 - `ship --sync` that conflicts names the commands that resolve it from a sandbox, and `wt rebase`
   names the one that frees a submitted or accepted branch.
 - `ship --sync` and `wt rebase` replay only a stacked branch's own commits when its parent was

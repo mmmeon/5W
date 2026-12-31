@@ -197,12 +197,14 @@ fn linkable(repo: &Repo, dest: &Path, cmd: &str) -> Res<PathBuf> {
     // Its `.git` links back, and nothing on the way is a symlink 5w refuses.
     git::worktree_git_dir(&real)?;
     if git::hardened().is_some() {
-        let root = repo.wt_root()?;
-        let under = fs::canonicalize(&root).is_ok_and(|r| real.starts_with(&r) && real != r);
+        let roots = repo.wt_roots()?;
+        let under = roots
+            .iter()
+            .any(|r| fs::canonicalize(r).is_ok_and(|r| real.starts_with(&r) && real != r));
         if !under {
             bail!(
                 "{shown} is not under the worktree root {}; move it there with `git worktree move`, or name another (`{w} ls`)",
-                git::esc_path(&root)
+                git::esc_path(&roots[0])
             );
         }
     }
@@ -760,8 +762,11 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
     // Hardened, a root 5w refuses locates no worktree as 5w's: each is kept, and
     // branches with none still go. Said on stderr, failing the run if a worktree was
     // kept for it, so a scheduled `prune --yes` notices.
-    let (root, refused) = match repo.wt_root_to_read() {
-        Ok(root) => (Some(fs::canonicalize(&root).unwrap_or(root)), None),
+    let (roots, refused) = match repo.wt_roots_to_read() {
+        Ok(roots) => {
+            let real = |r: PathBuf| fs::canonicalize(&r).unwrap_or(r);
+            (Some(roots.into_iter().map(real).collect::<Vec<_>>()), None)
+        }
         Err(e) => (None, Some(e)),
     };
     let key = repo.wt_root_named().1.unwrap_or("the default");
@@ -819,9 +824,9 @@ fn prune(repo: &Repo, yes: bool) -> Res<()> {
         if dir == primary {
             continue;
         }
-        let why = match &root {
+        let why = match &roots {
             None => ROOT_REFUSED.to_string(),
-            Some(r) if !dir.starts_with(r) => {
+            Some(all) if !all.iter().any(|r| dir.starts_with(r)) => {
                 format!("worktree outside the worktree root ({key})")
             }
             _ if w.held => "worktree is locked or missing — `git worktree list`".to_string(),

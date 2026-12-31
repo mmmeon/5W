@@ -1749,7 +1749,7 @@ fn empty_wt_root_env_is_treated_as_unset() {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let slug = branch.replace('/', "-");
         // The default root beside the primary, never inside it.
-        assert!(r.root.join("repo-wt").join(&slug).join("README").exists());
+        assert!(r.root.join(".repo").join(&slug).join("README").exists());
         assert!(!r.main.join(&slug).exists());
         assert!(!r.main.join(val).join(&slug).exists());
     }

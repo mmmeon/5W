@@ -566,11 +566,11 @@ pub fn allowed(repo: &Repo, who: &Who, branch: &str, top: &Path) -> Res<()> {
     if git::symbolic_ref(top, &format!("refs/heads/{branch}")).is_some() {
         bail!("{b} is a symbolic ref to another branch; the owner replaces it with a branch");
     }
-    let root = repo.wt_root()?;
-    if !real(top).starts_with(real(&root)) {
+    let roots = repo.wt_roots()?;
+    if !roots.iter().any(|r| real(top).starts_with(real(r))) {
         bail!(
             "{shown} is not under the worktree root {}; {cmd} acts only in a worktree `{} new` made",
-            git::esc_path(&root),
+            git::esc_path(&roots[0]),
             repo.cfg.cmd_wt
         );
     }

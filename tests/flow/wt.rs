@@ -1438,11 +1438,11 @@ fn hardened_a_committed_root_does_not_move_where_worktrees_go() {
         "{err}"
     );
     // The default, beside the repository: not where the checkout says.
-    assert!(r.root.join("repo-wt/core-x").is_dir(), "{err}");
+    assert!(r.root.join(".repo/core-x").is_dir(), "{err}");
     assert!(!r.root.join("moved").exists(), "{err}");
     r.git(&r.main, &["branch", "core/y"]);
     r.ok_with_relative_wt(&r.main, &["wt", "add", "core/y"]);
-    assert!(r.root.join("repo-wt/core-y").is_dir());
+    assert!(r.root.join(".repo/core-y").is_dir());
     assert!(!r.root.join("moved").exists());
     let out = r.ok(&r.main, &["doctor"]);
     assert!(
@@ -1691,13 +1691,118 @@ fn a_root_through_a_symlink_that_cannot_be_followed_is_not_called_a_symlink_to_n
     );
 }
 
+/// #274: a repository with worktrees in the default there was before goes on there,
+/// hardened too, until the last is gone; nothing is moved, and a root named stands.
+#[test]
+fn the_old_default_root_stays_while_a_worktree_is_in_it() {
+    let r = Repo::new("rootold");
+    let old = r.root.join("repo-wt/w-a");
+    let add = ["worktree", "add", "-q", "-b", "w/a"];
+    r.git(&r.main, &[&add[..], &[old.to_str().unwrap()]].concat());
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    // Commands that act only under the root act there.
+    std::fs::write(old.join("own"), "o\n").unwrap();
+    r.ok_with_relative_wt(&r.main, &["commit", "w/a", "-m", "own", "--all"]);
+    r.commit_in(&r.main, "trunk", "t\n");
+    r.ok_with_relative_wt(&r.main, &["wt", "rebase", "w/a"]);
+    let out = r.ok_with_relative_wt(&r.main, &["wt", "new", "w/b"]);
+    assert!(r.root.join("repo-wt/w-b").is_dir(), "{out}");
+    assert!(!r.root.join(".repo").exists(), "{out}");
+    let out = r.ok_with_relative_wt(&r.main, &["wt", "prune"]);
+    assert!(!out.contains("outside the worktree root"), "{out}");
+    // A root the owner names stands over either default.
+    r.git(&r.main, &["config", "5w.worktreeRoot", "../named"]);
+    r.ok_with_relative_wt(&r.main, &["wt", "new", "w/c"]);
+    assert!(r.root.join("named/w-c").is_dir());
+    r.git(&r.main, &["config", "--unset", "5w.worktreeRoot"]);
+    for b in ["w/a", "w/b"] {
+        r.ok_with_relative_wt(&r.main, &["wt", "rm", b]);
+    }
+    // The directory left behind is no worktree.
+    std::fs::create_dir_all(r.root.join("repo-wt/loose")).unwrap();
+    let out = r.ok_with_relative_wt(&r.main, &["wt", "new", "w/d"]);
+    assert!(r.root.join(".repo/w-d").is_dir(), "{out}");
+}
+
+/// #274: a hidden directory other programs read is never the default root, nor is one
+/// that is there for something else.
+#[test]
+fn the_hidden_default_root_is_not_a_directory_of_something_else() {
+    // `<home>/repo` would give `<home>/.repo`, as `~/config` gives `~/.config`.
+    let r = Repo::new("roothome");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    let mut c = Command::new(bin5w());
+    c.args(["wt", "new", "w/a"]).current_dir(&r.main);
+    env_with_relative_wt_root(&mut c, &r.root);
+    c.env("HOME", &r.root);
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(r.root.join("repo-wt/w-a").is_dir());
+    assert!(!r.root.join(".repo").exists());
+
+    let r = Repo::new("rootother");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    std::fs::create_dir_all(r.root.join(".repo/theirs")).unwrap();
+    r.ok_with_relative_wt(&r.main, &["wt", "new", "w/a"]);
+    assert!(r.root.join("repo-wt/w-a").is_dir());
+    assert!(!r.root.join(".repo/w-a").exists());
+
+    // `../.git` would be the git directory of what is above.
+    let r = Repo::new("rootgit");
+    let git = r.root.join("git");
+    std::fs::rename(&r.main, &git).unwrap();
+    r.ok_with_relative_wt(&git, &["wt", "new", "w/a"]);
+    assert!(r.root.join("git-wt/w-a").is_dir());
+    assert!(!r.root.join(".git").exists());
+}
+
+/// #274: with no root named, a worktree in either default is 5w's, whichever new ones
+/// go in: one made by hand in the other does not strand it.
+#[test]
+fn a_worktree_in_either_default_root_goes_on_working() {
+    let r = Repo::new("rootboth");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    r.ok_with_relative_wt(&r.main, &["wt", "new", "w/a"]);
+    let a = r.root.join(".repo/w-a");
+    let add = |b: &str, at: &str| {
+        let at = r.root.join(at);
+        let at = at.to_str().unwrap();
+        r.git(&r.main, &["worktree", "add", "-q", "-b", b, at]);
+    };
+    // One that is the old default itself holds none, so new ones do not go inside it.
+    add("w/hand", "repo-wt");
+    r.ok_with_relative_wt(&r.main, &["wt", "new", "w/b"]);
+    assert!(r.root.join(".repo/w-b").is_dir());
+    let hand = r.root.join("repo-wt");
+    r.git(&r.main, &["worktree", "remove", hand.to_str().unwrap()]);
+    add("w/old", "repo-wt/w-old");
+    std::fs::write(a.join("own"), "o\n").unwrap();
+    r.ok_with_relative_wt(&r.main, &["commit", "w/a", "-m", "own", "--all"]);
+    r.commit_in(&r.main, "trunk", "t\n");
+    r.ok_with_relative_wt(&r.main, &["wt", "rebase", "w/a"]);
+    r.ok_with_relative_wt(&r.main, &["wt", "link", a.to_str().unwrap()]);
+    let out = r.ok_with_relative_wt(&r.main, &["wt", "prune"]);
+    assert!(!out.contains("outside the worktree root"), "{out}");
+
+    // An absolute link into either is local, whatever is there now.
+    r.ok_with_relative_wt(&r.main, &["add", "x", "@w"]);
+    let old = r.root.join("repo-wt/w-old");
+    r.git(&r.main, &["worktree", "remove", old.to_str().unwrap()]);
+    std::os::unix::fs::symlink(r.root.join("repo-wt/other/x"), a.join("l")).unwrap();
+    r.git(&a, &["add", "l"]);
+    r.git(&a, &["commit", "-qm", "link"]);
+    let o = r.cli_with_relative_wt(&r.main, &["submit", "1", "w/a"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("local symlinks committed: l"), "{err}");
+}
+
 #[test]
 fn an_empty_committed_root_counts_as_unset() {
     let r = Repo::new("rootempty");
     commit_worktrees_settings(&r, "root = \"\"");
     let out = r.ok_with_relative_wt(&r.main, &["wt", "new", "core/x"]);
     // The default beside the repository, not the primary checkout itself.
-    assert!(r.root.join("repo-wt/core-x").is_dir(), "{out}");
+    assert!(r.root.join(".repo/core-x").is_dir(), "{out}");
     assert!(!r.main.join("core-x").exists(), "{out}");
     // Hardened, an empty value is nothing to move into git config.
     allowlist(&r, &[r.main.to_str().unwrap()]);
@@ -1731,7 +1836,7 @@ fn hardened_wt_prune_with_a_refused_root_keeps_worktrees_and_drops_the_rest() {
     let r = Repo::new("hardprune");
     allowlist(&r, &[r.main.to_str().unwrap()]);
     r.ok_with_relative_wt(&r.main, &["wt", "new", "core/a"]);
-    let a = r.root.join("repo-wt/core-a");
+    let a = r.root.join(".repo/core-a");
     r.git(&r.main, &["branch", "core/b"]);
     r.git(&r.main, &["config", "5w.worktreeRoot", "../far/away"]);
     let args = ["wt", "prune", "--yes"];

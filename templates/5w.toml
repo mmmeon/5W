@@ -51,7 +51,7 @@ kind = "decision"
 # With an allowlist in ~/.config/5w/repos (hardened), root, install, install_marker and the
 # links file are not read from here: `git config 5w.worktreeRoot`, `5w.install`,
 # `5w.installMarker`, and `git config --add 5w.link <pattern>` a pattern each.
-# root = "../myrepo-wt"
+# root = "../.myrepo"
 links_file = ".worktree-links"
 # install = "pnpm install --prefer-offline"
 # install_marker = "pnpm-lock.yaml"
