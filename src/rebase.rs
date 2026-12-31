@@ -475,6 +475,17 @@ fn not_ours(read: &dyn Fn(&str) -> std::io::Result<String>) -> Option<String> {
             return Some(what.into());
         }
     }
+    // Each there only when asked for, its content git's own matter. The commit 5w
+    // makes itself would lack what git gives the others.
+    for (f, what) in [
+        ("signoff", "it signs off"),
+        ("cdate_is_adate", "it sets the dates of its commits"),
+        ("ignore_date", "it sets the dates of its commits"),
+    ] {
+        if there(f) {
+            return Some(what.into());
+        }
+    }
     let steps = |f: &str| match read(f) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
         r => r,

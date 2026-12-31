@@ -4712,6 +4712,15 @@ fn wt_rebase_continue_leaves_to_the_owner_a_rebase_that_does_more_than_pick() {
         (&["rebase", "--autostash", "main"], "holds a stash"),
         (&["rebase", "--update-refs", "main"], "moves other branches"),
         (&["rebase", "-s", "resolve", "main"], "a merge strategy"),
+        (&["rebase", "--signoff", "main"], "it signs off"),
+        (
+            &["rebase", "--committer-date-is-author-date", "main"],
+            "it sets the dates",
+        ),
+        (
+            &["rebase", "--reset-author-date", "main"],
+            "it sets the dates",
+        ),
         (&["-c", edit, "rebase", "-i", "main"], "the step edit"),
     ] {
         let stash = args.contains(&"--autostash");
