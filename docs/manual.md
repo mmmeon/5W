@@ -786,7 +786,11 @@ the trunk's checkout (uncommitted queue rows excepted). Untracked strays do not 
 (hardened, in a worktree it acts in, with no hook, driver or signing it refuses, nothing stacked on
 the branch, the task not archived) the refusal names the commands that resolve it, in order:
 `5w reject` or `5w open`, `5w wt rebase`, its `--continue`, `5w submit`.
-Elsewhere it says to rebase by hand in the worktree.
+Elsewhere it says to rebase by hand in the worktree. With another branch stacked on this one that is
+the owner's to do, outside any sandbox, since no 5w command moves both: this branch first, then each
+one on it with `git rebase --onto <branch> <this branch's old tip>`, which the refusal spells out,
+and so on up the stack, each from its parent's old tip. Then submit each again, or
+`5w accept <id> --at <branch>` an accepted one.
 
 **Behind by queue commits alone, ship syncs itself.** A branch carries no queue changes, so
 replaying it over an accept, an archive or another task's row can conflict with nothing (its own

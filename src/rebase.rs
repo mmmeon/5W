@@ -234,12 +234,20 @@ fn under_way(repo: &Repo, branch: Option<&str>) -> Res<Option<Open>> {
 }
 
 /// The branches stacked on `branch` that exist, printable.
-fn stacked_on(repo: &Repo, branch: &str) -> Vec<String> {
+pub(crate) fn stacked_on(repo: &Repo, branch: &str) -> Vec<String> {
     crate::wt::children(repo, branch)
         .into_iter()
         .filter(|c| git::branch_exists(&repo.primary, c))
         .map(|c| git::esc_text(&c))
         .collect()
+}
+
+/// `b is stacked`, or `b, c are stacked`.
+pub(crate) fn stacked_are(all: &[String]) -> String {
+    match all {
+        [one] => format!("{one} is stacked"),
+        all => format!("{} are stacked", some(all)),
+    }
 }
 
 /// The command that ends the review holding `branch` at the commit `t` submitted or
@@ -297,11 +305,8 @@ fn movable(repo: &Repo, branch: &str) -> Res<Vec<queue::Task>> {
     let stacked = stacked_on(repo, branch);
     if !stacked.is_empty() {
         bail!(
-            "{} stacked on {b}, which would keep its old commits; {sync}",
-            match &stacked[..] {
-                [one] => format!("{one} is"),
-                all => format!("{} are", some(all)),
-            }
+            "{} on {b}, which would keep its old commits; {sync}, and where that conflicts the owner rebases them by hand",
+            stacked_are(&stacked)
         );
     }
     let all = reviewed_queue(repo, branch)?;

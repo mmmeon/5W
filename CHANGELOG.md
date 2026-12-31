@@ -10,7 +10,8 @@ What changes for someone who runs 5W. The queue's own history is in [DONE.md](DO
   whose `../.<repo>` is something else already. Nothing is moved. With an allowlist, a listed
   repository at or below the `../.<repo>` of another listed one is now refused as inside it.
 - `ship --sync` that conflicts names the commands that resolve it from a sandbox, and `wt rebase`
-  names the one that frees a submitted or accepted branch.
+  names the one that frees a submitted or accepted branch. With another branch stacked on it, they
+  say what the owner runs.
 - `ship --sync` and `wt rebase` replay only a stacked branch's own commits when its parent was
   itself rebased as it shipped.
 - `5w wt merge` merges branches into a trial worktree, `trial/<what>`, from a sandbox too, to test

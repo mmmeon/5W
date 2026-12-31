@@ -614,6 +614,17 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
             if let Some(way) = crate::rebase::way_back(repo, &rows, &branch, w) {
                 bail!("rebase onto {trunk} conflicts (aborted); to resolve it: {way}");
             }
+            // No command of 5w's moves a branch and what is stacked on it.
+            let stacked = crate::rebase::stacked_on(repo, &branch);
+            if !stacked.is_empty() {
+                bail!(
+                    "rebase onto {trunk} conflicts (aborted), and {} on {branch}: the owner rebases {branch} by hand in {}, then each branch on it (`git rebase --onto {} {}` in its worktree) and so on up the stack, each from its parent's old tip, then re-review",
+                    crate::rebase::stacked_are(&stacked),
+                    git::esc_path(w),
+                    shell_word(&branch),
+                    short(&before)
+                );
+            }
             bail!(
                 "rebase onto {trunk} conflicts (aborted); rebase by hand in {}, then re-review",
                 w.display()

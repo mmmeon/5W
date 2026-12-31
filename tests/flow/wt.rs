@@ -4331,7 +4331,10 @@ fn ship_sync_in_conflict_says_by_hand_where_wt_rebase_would_refuse() {
     r.ok(&wt, &["submit", "1"]);
     r.ok(&r.main, &["wt", "new", "s/kid", "--from", "s/r"]);
     let err = r.refuses(&r.main, &["ship", "s/r", "--sync"]);
-    assert!(err.contains("rebase by hand in"), "{err}");
+    assert!(
+        err.contains("s/kid is stacked on s/r: the owner rebases s/r by hand in"),
+        "{err}"
+    );
     r.ok(&r.main, &["wt", "rm", "s/kid"]);
     r.git(&r.main, &["update-ref", "-d", "refs/heads/s/kid"]);
     let by_hand = |why: &str| {
@@ -4364,6 +4367,43 @@ fn ship_sync_in_conflict_says_by_hand_where_wt_rebase_would_refuse() {
     std::fs::remove_file(r.root.join("config/5w/repos")).unwrap();
     let err = r.refuses(&r.main, &["ship", "s/r", "--sync"]);
     assert!(err.contains("rebase by hand in"), "{err}");
+}
+
+/// #276: what the refusal has the owner run, run as written, lands both branches.
+#[test]
+fn ship_sync_in_conflict_names_the_owners_way_for_a_branch_with_one_stacked_on_it() {
+    let (r, wt) = conflicted("sync-way-stacked");
+    r.ok(&r.main, &["wt", "new", "s/kid", "--from", "s/r"]);
+    let kid = r.wt("s/kid");
+    r.commit_in(&kid, "kid", "k\n");
+    for (id, b) in [("1", "s/r"), ("2", "s/kid")] {
+        r.ok(&r.main, &["add", b]);
+        r.ok(&r.main, &["submit", id, b]);
+    }
+    let err = r.refuses(&r.main, &["wt", "rebase", "s/r"]);
+    assert!(
+        err.contains("where that conflicts the owner rebases them by hand"),
+        "{err}"
+    );
+    let err = r.refuses(&r.main, &["ship", "s/r", "--sync"]);
+    assert_eq!(err.trim().lines().count(), 1, "{err}");
+    assert!(!err.contains("wt rebase"), "{err}");
+    assert!(!git_may_conflict(&r, &wt, &["rebase", "main"]));
+    std::fs::write(wt.join("README"), "both\n").unwrap();
+    r.git(&wt, &["add", "README"]);
+    r.git(&wt, &["-c", "core.editor=true", "rebase", "--continue"]);
+    let cmd = err.split('`').nth(1).unwrap();
+    let args: Vec<&str> = cmd.split(' ').skip(1).collect();
+    assert_eq!(args[..3], ["rebase", "--onto", "s/r"], "{err}");
+    r.git(&kid, &args);
+    for (id, b) in [("1", "s/r"), ("2", "s/kid")] {
+        r.ok(&r.main, &["submit", id, b]);
+    }
+    for b in ["s/r", "s/kid"] {
+        r.ok(&r.main, &["ship", b, "--sync"]);
+    }
+    assert_eq!(r.git(&r.main, &["show", "main:README"]), "both");
+    assert_eq!(r.git(&r.main, &["show", "main:kid"]), "k");
 }
 
 #[test]
