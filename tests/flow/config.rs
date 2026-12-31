@@ -53,6 +53,45 @@ fn init_takes_the_checked_out_branch_as_the_trunk() {
     assert!(cfg.contains("trunk = \"master\""), "{cfg}");
 }
 
+/// #248: init installs no hook, and says so with the command, or why it would not work.
+#[test]
+fn init_ends_by_naming_the_hook_it_did_not_install() {
+    let last = |r: &Repo| {
+        let out = r.ok(&r.main, &["init"]);
+        out.trim_end().lines().last().unwrap().to_string()
+    };
+    let r = Repo::uninit("init-hook", "main");
+    let hooks = r.main.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let line = last(&r);
+    assert!(
+        line.contains("the pre-commit hook") && line.contains("`5w hook install`"),
+        "{line}"
+    );
+    assert!(!hooks.join("pre-commit").exists());
+    // Not 5w's: the install would refuse.
+    std::fs::write(hooks.join("pre-commit"), "#!/bin/sh\n").unwrap();
+    let line = last(&r);
+    assert!(line.contains("exists and is not ours"), "{line}");
+    std::fs::remove_file(hooks.join("pre-commit")).unwrap();
+    r.ok(&r.main, &["hook", "install"]);
+    let line = last(&r);
+    assert!(!line.contains("hook"), "{line}");
+
+    // A sandbox's read-only hooks directory: init succeeds, and says who installs it.
+    let r = Repo::uninit("init-hook-ro", "main");
+    let hooks = r.main.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let _ro = ReadOnly::new(hooks);
+    let line = last(&r);
+    assert!(
+        line.contains("is not installed: ")
+            && line.contains("cannot be written")
+            && line.contains("5w hook install` where it can be"),
+        "{line}"
+    );
+}
+
 #[test]
 fn a_clone_finds_a_non_main_trunk_from_committed_config() {
     // `5w.trunk` is local: a clone has no pin, and its primary checkout is on a

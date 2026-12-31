@@ -745,6 +745,41 @@ pub fn notes(repo: &Repo) -> Res<Vec<String>> {
     Ok(out)
 }
 
+/// The line `init` ends with where 5w's hook is not installed: the command that installs
+/// it, or why that would not work here. `init` leaves hooks alone: they are local, and
+/// run at every commit, so whoever works in the clone chooses them.
+pub fn hook_missing(repo: &Repo) -> Option<String> {
+    let bare = repo.bare && !git::has_linked_worktree(&repo.primary).unwrap_or(false);
+    let kind = HOOK_KINDS[bare as usize];
+    let not = |why: String| Some(format!("the {kind} hook is not installed: {why}"));
+    let hook = match HookAt::new(repo, kind) {
+        Ok(h) => h,
+        Err(e) => return not(e),
+    };
+    match hook.judge().and_then(|()| hook.read()) {
+        Err(e) => return not(e),
+        Ok(Some(t)) if HookAt::ours(&t) => return None,
+        Ok(Some(_)) => {
+            return not(format!(
+                "{} exists and is not ours; call 5w from it instead (see `5w hook` in the README)",
+                hook.path.display()
+            ));
+        }
+        Ok(None) => {}
+    }
+    let mut args = vec!["hook".into(), "install".into()];
+    if bare {
+        args.push(kind.into());
+    }
+    let cmd = crate::writable::command_line(&repo.cfg.cmd_tasks, &args);
+    match crate::writable::unwritable(repo, &hook.write_parts()) {
+        Some(why) => not(why.refusal(&cmd)),
+        None => Some(format!(
+            "the {kind} hook, which checks queue edits, is not installed — `{cmd}`"
+        )),
+    }
+}
+
 /// The hooks 5w installs.
 const HOOK_KINDS: [&str; 2] = ["pre-commit", "pre-receive"];
 

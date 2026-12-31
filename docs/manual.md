@@ -34,6 +34,10 @@ then `origin/`, counting only a `trunk` that names an existing branch. Where the
 as `origin/<trunk>` (no local branch), reads show the queue committed there and writes, `submit` and
 `ship` refuse, naming `git branch <trunk> origin/<trunk>`.
 
+`init` installs no hook: hooks are local to a clone and run at every commit, so that is your choice.
+Where 5w's is missing, its last line names `5w hook install`, or says why that would not work here
+(a `.git/hooks` that cannot be written, a hook that is not 5w's).
+
 To uninstall: `cargo uninstall fivew` (the package is `fivew`, the binary `5w`), or delete the release
 binary from wherever you put it. A repository keeps its committed `.5w.toml`, `TASKS.md`,
 `PROTOCOL.md` (and `DONE.md` once archived); `5w hook uninstall` (`5w hook uninstall pre-receive` on

@@ -260,7 +260,13 @@ fn run_command(repo: &Repo, cmd: &str, rest: &[String]) -> Res<()> {
         "ship" => ship::run(repo, rest),
         "init" => match rest.iter().find(|a| a.starts_with("--")) {
             Some(f) => Err(tasks::unknown_flag(repo, "init", f)),
-            None => init(repo),
+            None => {
+                init(repo)?;
+                if let Some(n) = upkeep::hook_missing(repo) {
+                    println!("init: {n}");
+                }
+                Ok(())
+            }
         },
         "lint" => lint::run(repo, rest),
         "audit" => audit::run(repo, rest),

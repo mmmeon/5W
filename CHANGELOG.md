@@ -12,6 +12,7 @@ What changes for someone who runs 5W. The queue's own history is in [DONE.md](DO
   them together before they land. See the manual's *Committing from a sandbox*.
 - `wt rebase --continue` refuses a rebase begun with `--signoff` or a date option, which it dropped.
 - `ship` names the submodule when the uncommitted files are only in one.
+- `init` ends by naming `5w hook install` where the hook is missing, or why it cannot be installed.
 
 ## 0.1.4
 
