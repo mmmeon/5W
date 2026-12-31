@@ -2277,13 +2277,7 @@ fn submit(repo: &Repo, args: &[String]) -> Res<()> {
     if let Some(wt) = git::worktree_of(&repo.primary, &branch)? {
         let subs = git::submodules(&wt)?;
         if git::dirty_deep(&wt, &subs)? {
-            // In a submodule alone, which a commit here passes over: say where.
-            let own = git::dirty(&wt)?;
-            let sub = subs
-                .iter()
-                .filter(|_| !own)
-                .find(|s| git::dirty_deep(&wt, std::slice::from_ref(*s)).unwrap_or(true));
-            if let Some(s) = sub {
+            if let Some(s) = git::dirty_only_in(&wt, &subs)? {
                 bail!(
                     "{branch} has uncommitted files in its submodule {} (in {}); clean them there, then submit",
                     s.path,

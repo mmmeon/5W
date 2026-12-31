@@ -775,8 +775,14 @@ first; children are reparented after); behind the trunk by anything but queue co
 `--sync`); a branch a rebase (`--update-refs` included) or bisect in any worktree is working on
 (finish or abort it first; `--force` does not skip it); a trunk mid-rebase, which could not finish
 once the trunk has moved (a queue edit refuses then too, a bisect of the trunk stops neither); a
-dirty branch worktree; tracked changes in the trunk's checkout (uncommitted queue rows excepted).
-Untracked strays do not block it.
+dirty branch worktree (files only inside a submodule: it names the submodule); tracked changes in
+the trunk's checkout (uncommitted queue rows excepted). Untracked strays do not block it.
+
+**A `--sync` that conflicts is aborted**, the branch as it was. Where `5w wt rebase` can run
+(hardened, in a worktree it acts in, with no hook, driver or signing it refuses, nothing stacked on
+the branch, the task not archived) the refusal names the commands that resolve it, in order:
+`5w reject` or `5w open`, `5w wt rebase`, its `--continue`, `5w submit`.
+Elsewhere it says to rebase by hand in the worktree.
 
 **Behind by queue commits alone, ship syncs itself.** A branch carries no queue changes, so
 replaying it over an accept, an archive or another task's row can conflict with nothing (its own
@@ -1815,9 +1821,11 @@ without a conflict, and records a message in another encoding in `i18n.commitEnc
 
 It never replaces a commit somebody was asked to read: a branch whose task is submitted, or accepted
 and not landed, is refused, also by `--continue` when the submit came in between, and `ship --sync`
-brings it up to date as it lands. After a `reject` it runs again. A branch another one is stacked on
-is refused, naming it; `rebase.updateRefs` is off for the run, so no other branch moves. Nothing git
-config names runs: no hook, filter, merge driver, editor or diff program. A hook that would have run,
+brings it up to date as it lands. Where that conflicts, the review ends first: `5w reject` for a
+submitted task, `5w open` for an accepted one, then `wt rebase` runs, and the result is submitted
+again. The refusals of `wt rebase` and of `ship --sync` name these commands. A branch another one is
+stacked on is refused, naming it; `rebase.updateRefs` is off for the run, so no other branch moves.
+Nothing git config names runs: no hook, filter, merge driver, editor or diff program. A hook that would have run,
 or a filter or merge driver the worktree's attributes name, is refused as `5w commit` refuses it; a
 merge driver only the parent's attributes name leaves a conflict, and `--continue` refuses it, for
 you to finish. A filter only the parent's attributes name is skipped without a word: after a clean

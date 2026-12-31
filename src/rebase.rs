@@ -46,6 +46,46 @@ pub fn acts_in(repo: &Repo, branch: &str, top: &Path) -> bool {
     commit::gate(ABORT.name).is_ok() && commit::allowed(repo, &ABORT, branch, top).is_ok()
 }
 
+/// How a caller who cannot rebase by hand resolves the conflict that stopped the
+/// `ship --sync` of `branch`, whose tasks are `rows`: the review ends first, since
+/// `movable` keeps a commit under review where it is. `None` where that is not to
+/// be had: `5w wt rebase` would refuse the worktree at `top` (asked all it asks, as
+/// ending a review for nothing costs one) or the branch, for one stacked on it, or
+/// the task is archived.
+pub fn way_back(repo: &Repo, rows: &[queue::Task], branch: &str, top: &Path) -> Option<String> {
+    if !acts_in(repo, branch, top) || !stacked_on(repo, branch).is_empty() {
+        return None;
+    }
+    let git_dir = git::worktree_git_dir(top).ok()?;
+    commit::hold(repo, &REBASE, branch, top, &git_dir, "").ok()?;
+    let (tasks, b) = (&repo.cfg.cmd_tasks, shell_word(branch));
+    let rebase = format!("{} rebase {b}", repo.cfg.cmd_wt);
+    let mut held = Vec::new();
+    for t in rows {
+        match frees(repo, t, branch) {
+            Some(Ok(free)) => held.push((t.id, free)),
+            Some(Err(_)) => return None,
+            None => {}
+        }
+    }
+    let mut steps: Vec<String> = held.iter().map(|(_, free)| free.clone()).collect();
+    steps.push(format!("`{rebase}`"));
+    steps.push("edit the files it names".into());
+    steps.push(format!("`{rebase} --continue`"));
+    if held.is_empty() {
+        steps.push("ship again".into());
+    }
+    for (id, _) in &held {
+        steps.push(format!("`{tasks} submit {id} {b}`"));
+    }
+    let review = if held.is_empty() {
+        ""
+    } else {
+        " for a new review"
+    };
+    Some(steps.join(", ") + review)
+}
+
 /// The most paths a refusal names.
 const NAMED: usize = 20;
 
@@ -193,20 +233,50 @@ fn under_way(repo: &Repo, branch: Option<&str>) -> Res<Option<Open>> {
     }))
 }
 
+/// The branches stacked on `branch` that exist, printable.
+fn stacked_on(repo: &Repo, branch: &str) -> Vec<String> {
+    crate::wt::children(repo, branch)
+        .into_iter()
+        .filter(|c| git::branch_exists(&repo.primary, c))
+        .map(|c| git::esc_text(&c))
+        .collect()
+}
+
+/// The command that ends the review holding `branch` at the commit `t` submitted or
+/// had accepted, or `None` where `t` holds nothing there. `Err`: no command does,
+/// the task being archived, and what does.
+fn frees(repo: &Repo, t: &queue::Task, branch: &str) -> Option<Res<String>> {
+    let (p, tasks) = (&repo.primary, &repo.cfg.cmd_tasks);
+    if t.state == State::Review {
+        return Some(Ok(format!("`{tasks} reject {} <reason>`", t.id)));
+    }
+    // Accepted and not landed yet: a landing takes the branch away, and a
+    // new one of its name does not hold the commit.
+    if t.state == State::Done
+        && let Some(git::Recorded::Commit(r)) = t.reviewed.as_ref().map(|r| git::recorded(p, r))
+        && git::is_ancestor(p, &r, &format!("refs/heads/{branch}"))
+        && !git::is_ancestor(p, &r, &format!("refs/heads/{}", repo.trunk))
+    {
+        // Not to be read is as good as archived: the branch is held either way.
+        let live = repo.committed().ok().flatten().unwrap_or_default();
+        return Some(match queue::parse(&live).iter().any(|l| l.id == t.id) {
+            true => Ok(format!("`{tasks} open {}`", t.id)),
+            false => Err(crate::store::archived(repo, t.id)),
+        });
+    }
+    None
+}
+
 /// Refuse to move a branch another is stacked on, or one that holds a commit
 /// somebody was asked to review, or did. Returns the queue, archive included.
 fn movable(repo: &Repo, branch: &str) -> Res<Vec<queue::Task>> {
-    let (p, b) = (&repo.primary, git::esc_text(branch));
+    let b = git::esc_text(branch);
     let sync = format!(
         "`{} {} --sync` brings it up to date as it lands",
         repo.cfg.cmd_ship,
         shell_word(branch)
     );
-    let stacked: Vec<String> = crate::wt::children(repo, branch)
-        .into_iter()
-        .filter(|c| git::branch_exists(p, c))
-        .map(|c| git::esc_text(&c))
-        .collect();
+    let stacked = stacked_on(repo, branch);
     if !stacked.is_empty() {
         bail!(
             "{} stacked on {b}, which would keep its old commits; {sync}",
@@ -227,27 +297,24 @@ fn movable(repo: &Repo, branch: &str) -> Res<Vec<queue::Task>> {
         )
     })?;
     crate::review::overlay(repo, &mut all);
-    let tip = format!("refs/heads/{branch}");
     for t in all.iter().filter(|t| t.branch.as_deref() == Some(branch)) {
-        if t.state == State::Review {
-            bail!(
-                "#{} is submitted on {b} and waits for review, so {b} stays as it is; {sync}",
-                t.id
-            );
-        }
-        // Accepted and not landed yet: a landing takes the branch away, and a
-        // new one of its name does not hold the commit.
-        if t.state == State::Done
-            && let Some(git::Recorded::Commit(r)) = t.reviewed.as_ref().map(|r| git::recorded(p, r))
-            && git::is_ancestor(p, &r, &tip)
-            && !git::is_ancestor(p, &r, &format!("refs/heads/{}", repo.trunk))
-        {
-            bail!(
-                "#{} is accepted on {b} at {}, so {b} stays as it is; {sync}",
-                t.id,
-                short(&r)
-            );
-        }
+        let Some(free) = frees(repo, t, branch) else {
+            continue;
+        };
+        let how = match (t.state, &t.reviewed) {
+            (State::Done, Some(r)) => format!("accepted on {b} at {}", short(r)),
+            _ => format!("submitted on {b} and waits for review"),
+        };
+        let before = match free {
+            Ok(free) => {
+                format!("to rebase it before that, {free} first, and submit it again after")
+            }
+            Err(archived) => archived,
+        };
+        bail!(
+            "#{} is {how}, so {b} stays as it is; {sync}; {before}",
+            t.id
+        );
     }
     Ok(all)
 }

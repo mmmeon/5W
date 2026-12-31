@@ -1986,7 +1986,8 @@ fn submit_and_ship_refuse_uncommitted_files_inside_a_submodule_before_anything_l
         ] {
             let err = r.refuses(&r.main, args);
             assert!(
-                err.contains("has uncommitted files in"),
+                err.contains("has uncommitted files in its submodule sub (in ")
+                    && err.contains("clean them there, then "),
                 "{what}, 5w {args:?}: {err}"
             );
             assert_eq!(r.git(&r.main, &["rev-parse", "main"]), trunk, "{what}");
@@ -4140,7 +4141,9 @@ fn wt_rebase_never_moves_a_submitted_or_accepted_commit() {
     let before = tip_of(&r, "s/r");
     let err = r.refuses(&r.main, &["wt", "rebase", "s/r"]);
     assert!(
-        err.contains("#1 is submitted on s/r") && err.contains("`5w ship s/r --sync`"),
+        err.contains("#1 is submitted on s/r")
+            && err.contains("`5w ship s/r --sync`")
+            && err.contains("`5w reject 1 <reason>` first"),
         "{err}"
     );
     r.ok(&r.main, &["reject", "1", "behind"]);
@@ -4154,8 +4157,101 @@ fn wt_rebase_never_moves_a_submitted_or_accepted_commit() {
     r.ok(&wt, &["wt", "rebase", "--abort"]);
     r.ok(&r.main, &["accept", "1"]);
     let err = r.refuses(&r.main, &["wt", "rebase", "s/r"]);
-    assert!(err.contains("#1 is accepted on s/r at"), "{err}");
+    assert!(
+        err.contains("#1 is accepted on s/r at") && err.contains("`5w open 1` first"),
+        "{err}"
+    );
     assert_eq!(tip_of(&r, "s/r"), before);
+}
+
+/// Runs the commands a `ship --sync` in conflict names, as they are written, and
+/// ships what they leave.
+fn ship_by_the_way_it_names(name: &str, accepted: bool) {
+    let (r, wt) = conflicted(name);
+    r.ok(&r.main, &["add", "code"]);
+    r.ok(&wt, &["submit", "1"]);
+    let free = match accepted {
+        true => "`5w open 1`",
+        false => "`5w reject 1 <reason>`",
+    };
+    if accepted {
+        r.ok(&r.main, &["accept", "1"]);
+    }
+    let before = tip_of(&r, "s/r");
+    let err = r.refuses(&r.main, &["ship", "s/r", "--sync"]);
+    assert!(
+        err.contains(&format!("conflicts (aborted); to resolve it: {free}, `"))
+            && !err.contains("by hand"),
+        "{err}"
+    );
+    assert_eq!(err.trim().lines().count(), 1, "{err}");
+    assert_eq!(tip_of(&r, "s/r"), before);
+    let cmds: Vec<&str> = err.split('`').skip(1).step_by(2).collect();
+    assert_eq!(cmds.len(), 4, "{err}");
+    for (n, c) in cmds.iter().enumerate() {
+        let args: Vec<&str> = c.split(' ').skip(1).collect();
+        if n != 1 {
+            r.ok(&r.main, &args);
+            continue;
+        }
+        let err = r.refuses(&r.main, &args);
+        assert!(err.contains("in conflict: README"), "{err}");
+        std::fs::write(wt.join("README"), "both\n").unwrap();
+    }
+    r.ok(&r.main, &["ship", "s/r", "--sync"]);
+    assert_eq!(r.git(&r.main, &["show", "main:README"]), "both");
+}
+
+#[test]
+fn ship_sync_in_conflict_names_a_way_that_lands_a_submitted_branch() {
+    ship_by_the_way_it_names("sync-way-submitted", false);
+}
+
+#[test]
+fn ship_sync_in_conflict_names_a_way_that_lands_an_accepted_branch() {
+    ship_by_the_way_it_names("sync-way-accepted", true);
+}
+
+#[test]
+fn ship_sync_in_conflict_says_by_hand_where_wt_rebase_would_refuse() {
+    let (r, wt) = conflicted("sync-way-none");
+    r.ok(&r.main, &["add", "code"]);
+    r.ok(&wt, &["submit", "1"]);
+    r.ok(&r.main, &["wt", "new", "s/kid", "--from", "s/r"]);
+    let err = r.refuses(&r.main, &["ship", "s/r", "--sync"]);
+    assert!(err.contains("rebase by hand in"), "{err}");
+    r.ok(&r.main, &["wt", "rm", "s/kid"]);
+    r.git(&r.main, &["update-ref", "-d", "refs/heads/s/kid"]);
+    let by_hand = |why: &str| {
+        let err = r.refuses(&r.main, &["ship", "s/r", "--sync"]);
+        assert!(err.contains("rebase by hand in"), "{why}: {err}");
+    };
+    // A hook `wt rebase` would not skip, and a filter it would not run.
+    let hook = r.main.join(".git/hooks/post-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    write_script(&hook, "#!/bin/sh\nexit 0\n");
+    by_hand("a hook");
+    std::fs::remove_file(&hook).unwrap();
+    std::fs::create_dir_all(r.main.join(".git/info")).unwrap();
+    let attributes = r.main.join(".git/info/attributes");
+    r.git(&r.main, &["config", "filter.f.clean", "cat"]);
+    std::fs::write(&attributes, "own filter=f\n").unwrap();
+    by_hand("a filter");
+    std::fs::remove_file(&attributes).unwrap();
+    // Nothing of that left, it names the way; not for a task in the archive.
+    let err = r.refuses(&r.main, &["ship", "s/r", "--sync"]);
+    assert!(err.contains("to resolve it: `5w reject 1"), "{err}");
+    r.ok(&r.main, &["accept", "1"]);
+    r.ok(&r.main, &["archive"]);
+    by_hand("archived");
+    let err = r.refuses(&r.main, &["wt", "rebase", "s/r"]);
+    assert!(
+        err.contains("#1 is accepted on s/r at") && err.contains("unarchive #1"),
+        "{err}"
+    );
+    std::fs::remove_file(r.root.join("config/5w/repos")).unwrap();
+    let err = r.refuses(&r.main, &["ship", "s/r", "--sync"]);
+    assert!(err.contains("rebase by hand in"), "{err}");
 }
 
 #[test]

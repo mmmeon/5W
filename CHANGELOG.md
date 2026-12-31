@@ -2,6 +2,12 @@
 
 What changes for someone who runs 5W. The queue's own history is in [DONE.md](DONE.md).
 
+## Unreleased
+
+- `ship --sync` that conflicts names the commands that resolve it from a sandbox, and `wt rebase`
+  names the one that frees a submitted or accepted branch.
+- `ship` names the submodule when the uncommitted files are only in one.
+
 ## 0.1.4
 
 ### Before you upgrade

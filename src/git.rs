@@ -3270,6 +3270,17 @@ pub fn dirty_deep(dir: &Path, subs: &[Sub]) -> Res<bool> {
     Ok(dirty(dir)? || any(dir, subs)?)
 }
 
+/// The submodule that makes `dirty_deep` true of `dir`, when `dir` itself has
+/// nothing uncommitted: a commit there passes over it, so a refusal names it.
+pub fn dirty_only_in<'a>(dir: &Path, subs: &'a [Sub]) -> Res<Option<&'a Sub>> {
+    if dirty(dir)? {
+        return Ok(None);
+    }
+    Ok(subs
+        .iter()
+        .find(|s| dirty_deep(dir, std::slice::from_ref(*s)).unwrap_or(true)))
+}
+
 /// The refusal for a submodule 5w cannot read through the git directory git
 /// keeps for it, naming the state and, in words, what to do by hand — no command
 /// is printed, for a path whoever wrote the checkout chose is not one to build

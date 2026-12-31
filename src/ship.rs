@@ -461,6 +461,13 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
         wt::refuse_locked(w)?;
         let subs = git::submodules(w)?;
         if git::dirty_deep(w, &subs)? {
+            if let Some(s) = git::dirty_only_in(w, &subs)? {
+                bail!(
+                    "{branch} has uncommitted files in its submodule {} (in {}); clean them there, then ship again",
+                    s.path,
+                    w.display()
+                );
+            }
             bail!(
                 "{branch} has uncommitted files in {}; commit or clean them",
                 w.display()
@@ -604,6 +611,9 @@ fn ship(repo: &Repo, branch: &str, o: &Opts) -> Res<()> {
                 );
             }
             let _ = git::rebase_abort(w);
+            if let Some(way) = crate::rebase::way_back(repo, &rows, &branch, w) {
+                bail!("rebase onto {trunk} conflicts (aborted); to resolve it: {way}");
+            }
             bail!(
                 "rebase onto {trunk} conflicts (aborted); rebase by hand in {}, then re-review",
                 w.display()
