@@ -792,11 +792,48 @@ impl Repo {
     /// the fix when it is `/`, or leads through a symlink to nothing or one that cannot be
     /// followed (none can hold a worktree). Hardened, also unless it is a directory directly inside the repository's
     /// parent directory — `..` taken by name, then symlinks resolved — and not the
-    /// repository itself. The refusal echoes the root, which comes from git config, the
-    /// environment, or (not hardened) the checkout's own config.
+    /// repository itself. Also when it is `../.claude` or `../.github` (#282), which only
+    /// new worktrees are kept out of: `wt_roots` takes those already there. The refusal
+    /// echoes the root, which comes from git config, the environment, or (not hardened)
+    /// the checkout's own config.
     pub fn wt_root(&self) -> Res<PathBuf> {
         let (root, from) = self.wt_root_named();
+        if self.read_by_others(&root) {
+            let name = self.primary.file_name().unwrap_or_default();
+            let fix = match (from, git::hardened()) {
+                (None, None) => "set worktrees.root in .5w.toml to another directory",
+                _ => &self.wt_root_fix(from),
+            };
+            bail!(
+                "worktree root {} ({}) is a folder other programs read; {fix} (../{}-wt, say)",
+                root.display(),
+                from.unwrap_or("the default"),
+                name.display()
+            );
+        }
         self.checked_wt_root(root, from)
+    }
+
+    /// Whether `root` is `../.claude` or `../.github`, which other programs read and run
+    /// things from: by name in any case, as some disks take it, or through symlinks, its
+    /// own or theirs.
+    fn read_by_others(&self, root: &Path) -> bool {
+        const NAMES: [&str; 2] = [".claude", ".github"];
+        let Some(beside) = self.primary.parent().and_then(resolve) else {
+            return false;
+        };
+        let named = |p: &Path| {
+            p.file_name()
+                .is_some_and(|f| NAMES.iter().any(|n| f.eq_ignore_ascii_case(n)))
+                && p.parent().and_then(resolve).as_ref() == Some(&beside)
+        };
+        named(root)
+            || resolve(root).is_some_and(|real| {
+                named(&real)
+                    || NAMES
+                        .iter()
+                        .any(|n| resolve(&beside.join(n)).as_ref() == Some(&real))
+            })
     }
 
     /// Where a worktree 5w made may be: the root, and with none named both defaults
@@ -815,10 +852,11 @@ impl Repo {
         all
     }
 
-    /// `wt_roots_named`, checked: refused as `wt_root` is, the other default left out
-    /// where it would be refused.
+    /// `wt_roots_named`, checked: refused as `wt_root` is, but for a folder other
+    /// programs read, and the other default left out where it would be refused.
     pub fn wt_roots(&self) -> Res<Vec<PathBuf>> {
-        let mut all = vec![self.wt_root()?];
+        let (root, from) = self.wt_root_named();
+        let mut all = vec![self.checked_wt_root(root, from)?];
         let more = self.wt_roots_named().into_iter().skip(1);
         all.extend(more.filter_map(|r| self.checked_wt_root(r, None).ok()));
         Ok(all)
@@ -837,20 +875,27 @@ impl Repo {
             }
             _ => return Ok(root),
         };
-        let fix = match (from, hardened) {
+        bail!(
+            "worktree root {} ({}) {why}; {}",
+            root.display(),
+            from.unwrap_or("the default"),
+            self.wt_root_fix(from)
+        )
+    }
+
+    fn wt_root_fix(&self, from: Option<&str>) -> String {
+        match (from, git::hardened()) {
             (Some("FIVEW_WT_ROOT"), _) => "unset FIVEW_WT_ROOT, or point it at another directory",
             (Some("worktrees.root"), _) => "point worktrees.root in .5w.toml at another directory",
-            (_, true) => &format!(
-                "name a directory beside the repository: {}",
-                crate::writable::config_fix(self, "git config 5w.worktreeRoot <dir>")
-            ),
-            (_, false) => "fix or remove it, or set worktrees.root in .5w.toml",
-        };
-        bail!(
-            "worktree root {} ({}) {why}; {fix}",
-            root.display(),
-            from.unwrap_or("the default")
-        )
+            (_, Some(_)) => {
+                return format!(
+                    "name a directory beside the repository: {}",
+                    crate::writable::config_fix(self, "git config 5w.worktreeRoot <dir>")
+                );
+            }
+            (_, None) => "fix or remove it, or set worktrees.root in .5w.toml",
+        }
+        .to_string()
     }
 
     /// The roots a reader of existing worktrees compares them to (`wt prune`, the

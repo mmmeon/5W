@@ -207,7 +207,8 @@ root (the default)" — naming whichever key set the root — until `5w.worktree
 The root, wherever it comes from (the default, `5w.worktreeRoot`, `$FIVEW_WT_ROOT`), must be a
 directory directly inside the repository's parent directory — `..` taken by name, then symlinks
 resolved — and not the repository itself; any other is refused in one line naming the fix, by `wt
-new` and `wt add` before the branch is made, and by `doctor` as a problem. `wt prune` then removes
+new` and `wt add` before the branch is made, and by `doctor` as a problem. (`../.claude` and
+`../.github` are refused too, but only to new worktrees: see *Worktrees*.) `wt prune` then removes
 no worktree and keeps each such branch, saying why, but still removes branches that have none: it
 cannot tell which worktrees are 5w's without a root it trusts. It says so on stderr, and exits 1
 when it kept a worktree for that reason (`wt prune kept 1 worktree: worktree root …`), so a
@@ -1520,7 +1521,18 @@ own). It is `../<repo>-wt` instead:
 - where the repository is directly in your home directory (`~/config` would give `~/.config`), is
   called `git`, or has a name that starts with a dot (`hub/.git-wt` for `hub/.git`). A hidden
   directory there is one other programs read, and a branch would put its files in it. The same goes
-  for any `../.<repo>` a tool of yours looks for, `.claude` or `.github` say: name a root there.
+  for any `../.<repo>` a tool of yours looks for: name a root there.
+
+`../.claude` and `../.github` are such folders too, so `wt new` and `wt add` refuse either as the
+root, whether it is the default (a repository called `claude` or `github`) or a setting names it, in
+any letter case or through a symlink, and `doctor` reports it. Name another, `../claude-wt` say.
+Only the two folders themselves are refused, not one below them (hardened, that is refused as not
+beside the repository). Worktrees already there go on working until another root is named. From then
+on they are worktrees under another root, as after any change of it: `wt ls`, `wt path`, `wt rm` and
+`ship` take them, and `wt prune` keeps them. Hardened, the commands that act inside a worktree (`5w
+commit`, `wt rebase`, `wt merge`, `wt unstage`, `wt link`, `wt install`) refuse them. Finish them
+first, or make the new root and move each into it: `git worktree move ../.claude/<name>
+../claude-wt/<name>`.
 
 With no root named, 5w takes a worktree in either of the two for one of its own. To stay with
 `../<repo>-wt`, or to change over earlier, name the root (hardened: `git config 5w.worktreeRoot`);

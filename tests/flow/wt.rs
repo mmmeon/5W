@@ -1796,6 +1796,182 @@ fn a_worktree_in_either_default_root_goes_on_working() {
     assert!(err.contains("local symlinks committed: l"), "{err}");
 }
 
+/// #282: `../.claude` and `../.github` are folders other programs read, so no root,
+/// however a setting spells it, and with or without the allowlist.
+#[test]
+fn a_root_that_is_dot_claude_or_dot_github_beside_the_repository_is_refused() {
+    let r = Repo::new("rootreserved");
+    r.git(&r.main, &["branch", "core/y"]);
+    let link = |to: &str, at: &str| {
+        std::os::unix::fs::symlink(r.root.join(to), r.root.join(at)).unwrap();
+    };
+    std::fs::create_dir(r.root.join(".claude")).unwrap();
+    std::fs::create_dir(r.root.join("gh-real")).unwrap();
+    link(".claude", "lnk");
+    link("gh-real", ".github");
+    link("", "alias");
+    let alias = r.root.join("alias/.CLAUDE");
+    let run = |args: &[&str], var: Option<&str>| {
+        let mut c = Command::new(bin5w());
+        c.args(args).current_dir(&r.main);
+        env_with_relative_wt_root(&mut c, &r.root);
+        if let Some(v) = var {
+            c.env("FIVEW_WT_ROOT", v);
+        }
+        c.output().unwrap()
+    };
+    let refused = |root: &str, var: Option<&str>, fix: &str| {
+        for args in [["wt", "new", "core/x"], ["wt", "add", "core/y"]] {
+            let err = refusal(&run(&args, var), &args);
+            assert!(
+                err.contains("is a folder other programs read")
+                    && err.contains(fix)
+                    && err.contains("../repo-wt"),
+                "{root}: {err}"
+            );
+        }
+        let made = r.git(&r.main, &["branch", "--list", "core/x"]);
+        assert!(!made.contains("core/x"), "{root}");
+    };
+    let roots = [
+        "../.claude",
+        "../.github",
+        "../.claude//",
+        "../.Claude",
+        "../.GITHUB/.",
+        "../none/../.claude",
+        "../repo/../.github/",
+        // Through a symlink to it, and the directory it is itself a symlink to.
+        "../lnk",
+        "../gh-real",
+        alias.to_str().unwrap(),
+    ];
+    for root in roots {
+        refused(root, Some(root), "FIVEW_WT_ROOT");
+    }
+    commit_worktrees_settings(&r, "root = \"../.claude/\"");
+    refused("committed", None, "point worktrees.root in .5w.toml");
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    for root in roots {
+        r.git(&r.main, &["config", "5w.worktreeRoot", root]);
+        refused(root, None, "`git config 5w.worktreeRoot <dir>`");
+    }
+    let o = run(&["doctor"], None);
+    let out = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+    let why = "(5w.worktreeRoot) is a folder other programs read";
+    assert!(!o.status.success() && out.contains(why), "{out}");
+    let held = std::fs::read_dir(r.root.join(".claude")).unwrap().count();
+    assert_eq!(held, 0);
+    // A name that only starts or ends like it is another folder.
+    for (root, branch) in [("../.claude-wt", "core/a"), ("../claude", "core/b")] {
+        let o = run(&["wt", "new", branch], Some(root));
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+/// #282: so is the default, `../.<repo>`, of a repository called `claude` or `github`.
+#[test]
+fn the_default_root_of_a_repository_called_claude_or_github_is_refused() {
+    for name in ["claude", "GitHub"] {
+        let r = Repo::new("rootnamed");
+        let main = r.root.join(name);
+        std::fs::rename(&r.main, &main).unwrap();
+        r.git(&main, &["branch", "core/y"]);
+        let other = format!("../{name}-wt");
+        let refused = |fix: &str| {
+            let said = |err: &str| {
+                err.contains("(the default) is a folder other programs read")
+                    && err.contains(fix)
+                    && err.contains(&other)
+            };
+            for args in [["wt", "new", "core/x"], ["wt", "add", "core/y"]] {
+                let err = refusal(&r.cli_with_relative_wt(&main, &args), &args);
+                assert!(said(&err), "{err}");
+            }
+            let o = r.cli_with_relative_wt(&main, &["doctor"]);
+            let out = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+            assert!(!o.status.success() && said(&out), "{out}");
+        };
+        refused("set worktrees.root in .5w.toml");
+        allowlist(&r, &[main.to_str().unwrap()]);
+        refused("`git config 5w.worktreeRoot <dir>`");
+        assert!(!r.root.join(format!(".{name}")).exists());
+        // What the refusal says to set.
+        r.git(&main, &["config", "5w.worktreeRoot", &other]);
+        r.ok_with_relative_wt(&main, &["wt", "new", "core/x"]);
+        assert!(r.root.join(format!("{name}-wt/core-x")).is_dir());
+    }
+}
+
+/// #282: worktrees already in such a folder are worked in, landed and removed as before.
+#[test]
+fn worktrees_already_in_a_refused_dot_claude_go_on_working() {
+    for hardened in [false, true] {
+        let mut r = Repo::new("rootstays");
+        let main = r.root.join("claude");
+        std::fs::rename(&r.main, &main).unwrap();
+        r.main.clone_from(&main);
+        if hardened {
+            allowlist(&r, &[main.to_str().unwrap()]);
+        }
+        let trees = r.root.join(".claude");
+        for b in ["a", "b", "c"] {
+            let (at, branch) = (trees.join(b), format!("w/{b}"));
+            let at = at.to_str().unwrap();
+            r.git(&main, &["worktree", "add", "-q", "-b", &branch, at]);
+        }
+        let a = trees.join("a");
+        let ok = |args: &[&str]| r.ok_with_relative_wt(&main, args);
+        assert!(ok(&["wt", "ls"]).contains("w/a"));
+        assert!(ok(&["wt", "path", "w/a"]).contains(".claude/a"));
+        ok(&["add", "x", "@w"]);
+        std::fs::write(a.join("own"), "o\n").unwrap();
+        // `commit` and `wt rebase` run only hardened.
+        if hardened {
+            ok(&["commit", "w/a", "-m", "own", "--all"]);
+            r.commit_in(&main, "trunk", "t\n");
+            ok(&["wt", "rebase", "w/a"]);
+        } else {
+            r.git(&a, &["add", "own"]);
+            r.git(&a, &["commit", "-qm", "own"]);
+        }
+        ok(&["wt", "link", a.to_str().unwrap()]);
+        ok(&["submit", "1", "w/a"]);
+        ok(&["accept", "1"]);
+        ok(&["ship", "w/a"]);
+        assert!(!a.exists());
+        let out = ok(&["wt", "prune", "--yes"]);
+        assert!(!trees.join("b").exists(), "{out}");
+        assert!(!trees.join("c").exists(), "{out}");
+
+        // Nor does naming the root the refusal asks for strand one.
+        let d = trees.join("d");
+        let add = ["worktree", "add", "-q", "-b", "w/d", d.to_str().unwrap()];
+        r.git(&main, &add);
+        if hardened {
+            r.git(&main, &["config", "5w.worktreeRoot", "../claude-wt"]);
+        } else {
+            commit_worktrees_settings(&r, "root = \"../claude-wt\"");
+        }
+        ok(&["wt", "new", "w/e"]);
+        assert!(r.root.join("claude-wt/w-e").is_dir());
+        assert!(ok(&["wt", "ls"]).contains("w/d"));
+        assert!(ok(&["wt", "path", "w/d"]).contains(".claude/d"));
+        // It is under another root now, which these two go by.
+        let out = ok(&["wt", "prune", "--yes"]);
+        assert!(out.contains("kept w/d — worktree outside"), "{out}");
+        if hardened {
+            std::fs::write(d.join("more"), "o\n").unwrap();
+            let args = ["commit", "w/d", "-m", "more", "--all"];
+            let err = refusal(&r.cli_with_relative_wt(&main, &args), &args);
+            assert!(err.contains("is not under the worktree root"), "{err}");
+            std::fs::remove_file(d.join("more")).unwrap();
+        }
+        ok(&["wt", "rm", "w/d"]);
+        assert!(!d.exists());
+    }
+}
+
 #[test]
 fn an_empty_committed_root_counts_as_unset() {
     let r = Repo::new("rootempty");
