@@ -105,6 +105,8 @@ Ids are permanent — never renumber, never reuse. Edit this file through `5w`; 
   Done when: a test in tests/flow/ship.rs ships a branch with a worktree and finds the branch gone and no "kept" claim for it in the output, failing without the fix; wt rm still reports the branch as kept.
 - [ ] #282 Refuse ../.claude and ../.github as worktree folders @wt !2
   Approved by the owner on 2026-12-31, by way of the overseeing session. Since #274 worktrees go in ../.<repo>, so a repository named claude or github gets them in ../.claude or ../.github, folders other tools read; a setting (worktrees.root, 5w.worktreeRoot, FIVEW_WT_ROOT) can name them too. Fix: wt new and wt add refuse that root, however it is spelled (letter case, trailing slash, .. parts, symlinks), in one line that says what to set instead, and doctor reports it. Commands that only read or remove worktrees already there keep working. Tests in tests/flow/wt.rs, failing first; docs/manual.md and CHANGELOG.md.
+- [ ] #283 Refuse folders below ../.claude and ../.github as the worktree root too @wt !2 from:#282 needs:#282
+  Asked for on 2027-01-01 by way of the overseeing session, which relays the owner's yes. #282 refuses only the two folders themselves; without an allowlist, ../.claude/agents or ../.github/workflows is still taken, where other programs would read a branch's files. Fix: wt new and wt add refuse any root at or below the two, in the same spellings (letter case, trailing slash, .. parts, symlinks), and doctor reports it. Worktrees already there keep working as in #282. Tests in tests/flow/wt.rs, failing first; docs/manual.md and CHANGELOG.md. Stacked on wt/task-282.
 
 ## Done
 
