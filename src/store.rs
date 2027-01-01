@@ -792,7 +792,7 @@ impl Repo {
     /// the fix when it is `/`, or leads through a symlink to nothing or one that cannot be
     /// followed (none can hold a worktree). Hardened, also unless it is a directory directly inside the repository's
     /// parent directory — `..` taken by name, then symlinks resolved — and not the
-    /// repository itself. Also when it is `../.claude` or `../.github` (#282), which only
+    /// repository itself. Also at or below `../.claude` or `../.github` (#282), which only
     /// new worktrees are kept out of: `wt_roots` takes those already there. The refusal
     /// echoes the root, which comes from git config, the environment, or (not hardened)
     /// the checkout's own config.
@@ -805,7 +805,7 @@ impl Repo {
                 _ => &self.wt_root_fix(from),
             };
             bail!(
-                "worktree root {} ({}) is a folder other programs read; {fix} (../{}-wt, say)",
+                "worktree root {} ({}) is a folder other programs read, or in one; {fix} (../{}-wt, say)",
                 root.display(),
                 from.unwrap_or("the default"),
                 name.display()
@@ -814,9 +814,9 @@ impl Repo {
         self.checked_wt_root(root, from)
     }
 
-    /// Whether `root` is `../.claude` or `../.github`, which other programs read and run
-    /// things from: by name in any case, as some disks take it, or through symlinks, its
-    /// own or theirs.
+    /// Whether `root` is at or below `../.claude` or `../.github`, which other programs read
+    /// and run things from: by name in any case, as some disks take it, or through symlinks,
+    /// its own or theirs.
     fn read_by_others(&self, root: &Path) -> bool {
         const NAMES: [&str; 2] = [".claude", ".github"];
         let Some(beside) = self.primary.parent().and_then(resolve) else {
@@ -827,12 +827,12 @@ impl Repo {
                 .is_some_and(|f| NAMES.iter().any(|n| f.eq_ignore_ascii_case(n)))
                 && p.parent().and_then(resolve).as_ref() == Some(&beside)
         };
-        named(root)
+        root.ancestors().any(named)
             || resolve(root).is_some_and(|real| {
-                named(&real)
+                real.ancestors().any(named)
                     || NAMES
                         .iter()
-                        .any(|n| resolve(&beside.join(n)).as_ref() == Some(&real))
+                        .any(|n| resolve(&beside.join(n)).is_some_and(|d| real.starts_with(d)))
             })
     }
 

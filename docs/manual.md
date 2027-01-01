@@ -1523,16 +1523,17 @@ own). It is `../<repo>-wt` instead:
   directory there is one other programs read, and a branch would put its files in it. The same goes
   for any `../.<repo>` a tool of yours looks for: name a root there.
 
-`../.claude` and `../.github` are such folders too, so `wt new` and `wt add` refuse either as the
-root, whether it is the default (a repository called `claude` or `github`) or a setting names it, in
-any letter case or through a symlink, and `doctor` reports it. Name another, `../claude-wt` say.
-Only the two folders themselves are refused, not one below them (hardened, that is refused as not
-beside the repository). Worktrees already there go on working until another root is named. From then
-on they are worktrees under another root, as after any change of it: `wt ls`, `wt path`, `wt rm` and
-`ship` take them, and `wt prune` keeps them. Hardened, the commands that act inside a worktree (`5w
-commit`, `wt rebase`, `wt merge`, `wt unstage`, `wt link`, `wt install`) refuse them. Finish them
-first, or make the new root and move each into it: `git worktree move ../.claude/<name>
-../claude-wt/<name>`.
+`../.claude` and `../.github` are such folders too, so `wt new` and `wt add` refuse either, and any
+folder below it, as the root, whether it is the default (a repository called `claude` or `github`)
+or a setting names it, in any letter case or through a symlink, and `doctor` reports it. Name
+another, `../claude-wt` say. A repository that is itself `.claude` or `.github` cannot have its root
+inside itself for the same reason. Worktrees already there go on working until another root is named
+(hardened, only those directly in the two: a root below them is not beside the repository, which the
+commands that act inside a worktree refuse as well). From then on they are worktrees under another
+root, as after any change of it: `wt ls`, `wt path`, `wt rm` and `ship` take them, and `wt prune`
+keeps them. Hardened, the commands that act inside a worktree (`5w commit`, `wt rebase`, `wt merge`,
+`wt unstage`, `wt link`, `wt install`) refuse them. Finish them first, or make the new root and move
+each into it: `git worktree move ../.claude/<name> ../claude-wt/<name>`.
 
 With no root named, 5w takes a worktree in either of the two for one of its own. To stay with
 `../<repo>-wt`, or to change over earlier, name the root (hardened: `git config 5w.worktreeRoot`);

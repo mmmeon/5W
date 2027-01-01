@@ -9,10 +9,10 @@ What changes for someone who runs 5W. The queue's own history is in [DONE.md](DO
   keeps that default until the last of them is gone. So does one directly in your home directory, or
   whose `../.<repo>` is something else already. Nothing is moved. With an allowlist, a listed
   repository at or below the `../.<repo>` of another listed one is now refused as inside it.
-- `wt new` and `wt add` refuse `../.claude` and `../.github` as the worktree root, folders other
-  programs read, and `doctor` reports such a root. A repository called `claude` or `github` names
-  another, `../claude-wt` say. Worktrees already there go on working until it does; with an
-  allowlist, finish or move them first (the manual's *Worktrees*).
+- `wt new` and `wt add` refuse `../.claude`, `../.github` and any folder below them as the worktree
+  root, since other programs read them, and `doctor` reports such a root. A repository called
+  `claude` or `github` names another, `../claude-wt` say. Worktrees already there go on working
+  until it does; with an allowlist, finish or move them first (the manual's *Worktrees*).
 - `ship --sync` that conflicts names the commands that resolve it from a sandbox, and `wt rebase`
   names the one that frees a submitted or accepted branch. With another branch stacked on it, they
   say what the owner runs.

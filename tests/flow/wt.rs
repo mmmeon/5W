@@ -1869,6 +1869,89 @@ fn a_root_that_is_dot_claude_or_dot_github_beside_the_repository_is_refused() {
     }
 }
 
+/// #283: so is any root below either, however deep and whether it is there or not.
+#[test]
+fn a_root_below_dot_claude_or_dot_github_is_refused() {
+    let r = Repo::new("rootbelow");
+    r.git(&r.main, &["branch", "core/y"]);
+    let link = |to: &str, at: &str| {
+        std::os::unix::fs::symlink(r.root.join(to), r.root.join(at)).unwrap();
+    };
+    std::fs::create_dir_all(r.root.join(".claude/agents")).unwrap();
+    std::fs::create_dir_all(r.root.join("gh-real/workflows")).unwrap();
+    std::fs::create_dir(r.root.join("away")).unwrap();
+    std::fs::create_dir_all(r.root.join(".Claude/agents")).unwrap();
+    link(".claude/agents", "lnk");
+    link(".Claude/agents", "lnk-case");
+    link("gh-real", ".github");
+    link("away", ".claude/out");
+    link("", "alias");
+    let alias = r.root.join("alias/.claude/new/deep");
+    let run = |args: &[&str], var: Option<&str>| {
+        let mut c = Command::new(bin5w());
+        c.args(args).current_dir(&r.main);
+        env_with_relative_wt_root(&mut c, &r.root);
+        if let Some(v) = var {
+            c.env("FIVEW_WT_ROOT", v);
+        }
+        c.output().unwrap()
+    };
+    let refused = |root: &str, var: Option<&str>, fix: &str| {
+        for args in [["wt", "new", "core/x"], ["wt", "add", "core/y"]] {
+            let err = refusal(&run(&args, var), &args);
+            assert!(
+                err.contains("is a folder other programs read, or in one")
+                    && err.contains(fix)
+                    && err.contains("../repo-wt"),
+                "{root}: {err}"
+            );
+        }
+        let made = r.git(&r.main, &["branch", "--list", "core/x"]);
+        assert!(!made.contains("core/x"), "{root}");
+    };
+    let roots = [
+        "../.claude/agents",
+        "../.github/workflows/",
+        "../.Claude/new/deep",
+        "../none/../.GITHUB/./new",
+        // Through a symlink into it, out of it, and by what it is a symlink to.
+        "../lnk",
+        "../lnk/new",
+        "../lnk-case",
+        "../.claude/out",
+        "../gh-real/workflows",
+        alias.to_str().unwrap(),
+    ];
+    for root in roots {
+        refused(root, Some(root), "FIVEW_WT_ROOT");
+    }
+    commit_worktrees_settings(&r, "root = \"../.claude/agents\"");
+    refused("committed", None, "point worktrees.root in .5w.toml");
+    let o = run(&["doctor"], None);
+    let out = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+    let why = "(worktrees.root) is a folder other programs read, or in one";
+    assert!(!o.status.success() && out.contains(why), "{out}");
+    // A worktree already there is still found and removed.
+    let old = r.root.join(".claude/agents/w-a");
+    let add = ["worktree", "add", "-q", "-b", "w/a", old.to_str().unwrap()];
+    r.git(&r.main, &add);
+    let found = String::from_utf8(run(&["wt", "path", "w/a"], None).stdout).unwrap();
+    assert!(found.contains(".claude/agents/w-a"), "{found}");
+    let o = run(&["wt", "rm", "w/a"], None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!old.exists());
+    // Below another folder, and in the repository's own `.claude`, is fine.
+    for (root, branch) in [("../away/.claude/wt", "core/a"), (".claude/wt", "core/b")] {
+        let o = run(&["wt", "new", branch], Some(root));
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    allowlist(&r, &[r.main.to_str().unwrap()]);
+    for root in roots {
+        r.git(&r.main, &["config", "5w.worktreeRoot", root]);
+        refused(root, None, "`git config 5w.worktreeRoot <dir>`");
+    }
+}
+
 /// #282: so is the default, `../.<repo>`, of a repository called `claude` or `github`.
 #[test]
 fn the_default_root_of_a_repository_called_claude_or_github_is_refused() {
